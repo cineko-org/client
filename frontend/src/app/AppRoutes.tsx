@@ -4,6 +4,7 @@ import { reservationStatus } from '../api/resources';
 import { HomePage } from './HomePage';
 import { MonitorDetailPageView } from '../features/monitors/ui/MonitorDetailPageView';
 import { useApplicationState } from '../features/application/useApplicationState';
+import { useServerRuntime } from '../features/application/useServerRuntime';
 import { useMonitors } from '../features/monitors/useMonitors';
 import { monitorPresentation, runtimeCanStart } from '../features/monitors/runtime';
 import { usePresets } from '../features/presets/usePresets';
@@ -27,13 +28,14 @@ interface AppRoutesProps {
   reservations: ReturnType<typeof useReservations>;
   network: ReturnType<typeof useNetworkSettings>;
   hooks: ReturnType<typeof useHookSettings>;
+  serverRuntime: ReturnType<typeof useServerRuntime>;
   onNavigate: (route: Route) => void;
   onMonitors: () => void;
   onPresets: () => void;
 }
 
 export function AppRoutes({
-  route, application, monitors, presets, reservations, network, hooks,
+  route, application, monitors, presets, reservations, network, hooks, serverRuntime,
   onNavigate, onMonitors, onPresets,
 }: AppRoutesProps) {
   const monitoringRuntime = application.runtime;
@@ -161,7 +163,16 @@ export function AppRoutes({
           onChange={network.setForm}
           onReload={() => void network.load()}
           onSave={() => void network.save()}
-          onAuthenticate={() => void application.openAuthentication()}
+          onAuthenticate={() => {
+            // The login window opens on the server, so show its screen with the same click.
+            serverRuntime.openBrowserView?.();
+            void application.openAuthentication();
+          }}
+          serverRuntime={serverRuntime.active ? {
+            bookingEgress: serverRuntime.bookingEgress,
+            onOpenBrowserView: serverRuntime.openBrowserView,
+            onSoxySaved: () => void serverRuntime.reload(),
+          } : undefined}
           hookAvailable={hooks.available}
           hookForms={hooks.forms}
           hookLoadState={hooks.loadState}

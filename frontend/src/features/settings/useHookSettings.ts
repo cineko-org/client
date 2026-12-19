@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useState } from 'react';
 import { create } from '@bufbuild/protobuf';
-import { desktopBridge, errorMessage } from '../../api/client';
+import { errorMessage, settingsBridge } from '../../api/client';
 import { decodeDesktopProto, encodeDesktopProto } from '../../api/desktop';
 import { SettingsSchema } from '../../api/proto';
 import type { Notify } from '../../components/core/feedback';
@@ -12,7 +12,7 @@ export function useHookSettings(opened: boolean, notify: Notify) {
   const [forms, setForms] = useState<HookTargetForm[]>([]);
   const { active, start, isRunning } = useExclusiveOperation();
   const saving = active === 'save';
-  const bridge = desktopBridge();
+  const bridge = settingsBridge();
   const [loadState, setLoadState] = useState<SettingsLoadState>(bridge ? 'idle' : 'unavailable');
 
   const load = useCallback(async () => {

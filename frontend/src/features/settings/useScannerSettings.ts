@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from 'react';
-import { desktopBridge, errorMessage } from '../../api/client';
+import { errorMessage, settingsBridge } from '../../api/client';
 import { useExclusiveOperation } from '../../shared/useExclusiveOperation';
 
 import { decodeScannerSettings, type ScannerForm, type ScannerState } from './scannerModel';
@@ -12,7 +12,7 @@ function scannerError(error: unknown): string {
 }
 
 export function useScannerSettings() {
-  const bridge = desktopBridge();
+  const bridge = settingsBridge();
   const available = Boolean(bridge?.GetScannerSettings && bridge?.SaveScannerSettings);
   const [form, updateForm] = useState<ScannerForm>({ url: '', token: '' });
   const [state, setState] = useState<ScannerState>({ phase: 'loading', hasToken: false, message: '' });

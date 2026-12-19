@@ -1,14 +1,21 @@
 import { Group, Stack, Text } from '@mantine/core';
 import { PrimaryButton, SecondaryButton } from '../../../components/core/Actions';
 import { PasswordField, TextField } from '../../../components/core/Fields';
-import type { ScannerSettingsController } from '../scannerModel';
+import type { BookingEgress } from '../../../api/server';
+import { scannerUsageDescription, type ScannerSettingsController } from '../scannerModel';
 
-export function ScannerSettingsView({ controller }: { controller: ScannerSettingsController }) {
+interface ScannerSettingsViewProps {
+  controller: ScannerSettingsController;
+  /** Set by the server build, where Soxy can also carry the booking browser. */
+  bookingEgress?: BookingEgress;
+}
+
+export function ScannerSettingsView({ controller, bookingEgress }: ScannerSettingsViewProps) {
   const { available, form, state, setForm, load, save } = controller;
   const busy = state.phase === 'loading' || state.phase === 'saving';
   return <Stack gap="md">
     <Text fw={600}>SOXY</Text>
-    <Text size="sm" c="dimmed">일정·영화·포스터 수집에 사용합니다. 로그인·좌석 선택·결제에는 사용하지 않습니다.</Text>
+    <Text size="sm" c={bookingEgress === 'blocked' ? 'yellow' : 'dimmed'}>{scannerUsageDescription(bookingEgress)}</Text>
     {!available ? <Text size="sm" c="dimmed">데스크톱 앱에서 설정할 수 있습니다.</Text> : null}
     <TextField label="SOXY 주소" placeholder="http://soxy.example:8080" value={form.url}
       onChange={event => setForm({ ...form, url: event.currentTarget.value })} disabled={!available || busy} />

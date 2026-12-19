@@ -1,7 +1,8 @@
 import { fromJson, toJson, type JsonValue, type Message } from '@bufbuild/protobuf';
 import type { GenMessage } from '@bufbuild/protobuf/codegenv2';
 import { APIErrorResponseSchema, WebUISeatMapResponseSchema, type WebUISeatMapResponse } from './proto';
-import type { DesktopBridge } from './desktop';
+import type { DesktopBridge, SettingsBridge } from './desktop';
+import { isServerRuntime, serverBridge, watchServerEvent } from './server';
 
 const requestIDHeader = 'X-Request-Id';
 
@@ -275,6 +276,19 @@ export function isRevisionConflict(error: unknown): boolean {
 
 export function desktopBridge(): DesktopBridge | null {
 	return window.go?.main?.DesktopApp ?? null;
+}
+
+/** Returns the settings calls of the running build: Wails bindings or the server's HTTP API. */
+export function settingsBridge(): SettingsBridge | null {
+	return desktopBridge() ?? serverBridge();
+}
+
+/** Subscribes to stored-data changes over Wails events or the server change stream. */
+export function watchDataChanged(callback: () => void): (() => void) | undefined {
+	const eventsOn = window.runtime?.EventsOn;
+	if (eventsOn) return eventsOn('data:changed', callback);
+	if (isServerRuntime() && typeof EventSource === 'function') return watchServerEvent('data:changed', callback);
+	return undefined;
 }
 
 export function errorMessage(error: unknown): string {

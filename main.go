@@ -21,9 +21,6 @@ import (
 	"github.com/cineko-org/client/internal/platform"
 	clientpb "github.com/cineko-org/contracts/v3/gen/go/cineko/client"
 	"github.com/cineko-org/probe/v2/networkcapture"
-
-	"github.com/wailsapp/wails/v2"
-	"github.com/wailsapp/wails/v2/pkg/options"
 )
 
 const updateRequiredExitCode = 75
@@ -31,6 +28,18 @@ const updateRequiredExitCode = 75
 var errUpdateRequired = errors.New("client update required")
 
 var desktopVersion = "dev"
+
+// clientRuntime carries the wired dependencies into the build-specific
+// front end: the Wails window, or the HTTP listener of the server build.
+type clientRuntime struct {
+	app               *DesktopApp
+	server            *webui.Server
+	store             *localstore.Store
+	probe             *embeddedProbe
+	browsers          *browserfactory.Factory
+	dataDir           string
+	startupReadyNonce string
+}
 
 func main() {
 	if err := runDesktop(); err != nil {
@@ -48,7 +57,7 @@ func desktopExitCode(err error) int {
 
 func runDesktop() (runErr error) {
 	if bindingMode {
-		return wails.Run(&options.App{Bind: []interface{}{&DesktopApp{}}})
+		return runBindingGeneration()
 	}
 	dataDir, err := desktopDataDir()
 	if err != nil {
@@ -147,7 +156,10 @@ func runDesktop() (runErr error) {
 	app.scanner = embeddedProbe.scanner
 	app.setUserID(store.UserID())
 	app.monitor = &desktopMonitorWorker{store: store, server: server, scheduleChanged: scheduleChanged, summary: monitoringSummary}
-	err = runDesktopWindow(app, server, store, embeddedProbe, dataDir, startupReadyNonce)
+	err = runClientRuntime(clientRuntime{
+		app: app, server: server, store: store, probe: embeddedProbe, browsers: browsers,
+		dataDir: dataDir, startupReadyNonce: startupReadyNonce,
+	})
 	if app.updateNeeded.Load() {
 		return errors.Join(err, errUpdateRequired)
 	}

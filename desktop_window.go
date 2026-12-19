@@ -1,3 +1,5 @@
+//go:build !server
+
 package main
 
 import (
@@ -18,6 +20,15 @@ import (
 	"github.com/wailsapp/wails/v2/pkg/options/windows"
 	wailsruntime "github.com/wailsapp/wails/v2/pkg/runtime"
 )
+
+// runBindingGeneration lets the Wails CLI read the bound methods.
+func runBindingGeneration() error {
+	return wails.Run(&options.App{Bind: []interface{}{&DesktopApp{}}})
+}
+
+func runClientRuntime(deps clientRuntime) error {
+	return runDesktopWindow(deps.app, deps.server, deps.store, deps.probe, deps.dataDir, deps.startupReadyNonce)
+}
 
 // runDesktopWindow owns Wails lifecycle signals after domain dependencies are ready.
 func runDesktopWindow(
@@ -96,7 +107,10 @@ func startDesktopWindow(
 	startupReadyNonce string,
 	startupFailure chan<- error,
 ) {
-	app.startup(ctx)
+	app.startup(ctx,
+		func(name string, args ...any) { wailsruntime.EventsEmit(ctx, name, args...) },
+		func() { wailsruntime.Quit(ctx) },
+	)
 	go superviseEmbeddedProbe(ctx, embeddedProbe, func(_ error) {
 		server.RecordLocalSystemEvent(desktopErrorEvent(store.UserID(), "probe.runtime_failed",
 			"일정 스캐너가 중지되었습니다. 앱을 다시 시작하세요."))

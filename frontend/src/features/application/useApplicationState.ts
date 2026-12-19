@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { api, desktopBridge, errorMessage, logClientEvent } from '../../api/client';
+import { api, errorMessage, logClientEvent, settingsBridge, watchDataChanged } from '../../api/client';
 import {
 	WebUIAccountStateSchema, WebUIActionStatusSchema, WebUIStateSchema,
 	type WebUIState,
@@ -22,7 +22,7 @@ export function useApplicationState(notify: Notify, loadNotices: (userId: string
   const runtimeAbort = useRef<AbortController | null>(null);
   const runtimeFailureLogged = useRef(false);
   const lifecycle = useRef(0);
-  const bridge = desktopBridge();
+  const bridge = settingsBridge();
   const invalidateRequests = useCallback(() => {
     lifecycle.current++;
     stateRequest.current++;
@@ -127,20 +127,12 @@ export function useApplicationState(notify: Notify, loadNotices: (userId: string
     window.__cinekoAppBooted = true;
     let active = true;
     queueMicrotask(() => { if (active) void initialize(); });
-    const eventsOn = window.runtime?.EventsOn;
-    if (eventsOn) {
-      const unsubscribeData = eventsOn('data:changed', () => void initialize());
-      return () => {
-        active = false;
-        window.clearTimeout(pollTimer.current);
-        invalidateRequests();
-        unsubscribeData?.();
-      };
-    }
+    const unsubscribeData = watchDataChanged(() => void initialize());
     return () => {
       active = false;
       window.clearTimeout(pollTimer.current);
       invalidateRequests();
+      unsubscribeData?.();
     };
   }, [initialize, invalidateRequests]);
 

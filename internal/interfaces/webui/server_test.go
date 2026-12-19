@@ -549,6 +549,34 @@ func TestSecurityHeadersBindMantineStylesToDocumentNonce(t *testing.T) {
 	}
 }
 
+func TestServerHandlerServesTheUIWithTheServerRuntimeMarker(t *testing.T) {
+	t.Parallel()
+
+	const marker = `<meta name="cineko-runtime" content="server">`
+	handler := (&Server{}).ServerHandler()
+	page := httptest.NewRecorder()
+	handler.ServeHTTP(page, httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/", nil))
+	if page.Code != http.StatusOK || !strings.Contains(page.Body.String(), marker+"\n</head>") {
+		t.Fatalf("server page = %d, body = %s", page.Code, page.Body.String())
+	}
+	nonce := applicationStyleNonce(t, page.Body.String())
+	if !strings.Contains(page.Header().Get("Content-Security-Policy"), "'nonce-"+nonce+"'") {
+		t.Fatal("server page CSP does not authorize its style nonce")
+	}
+
+	script := httptest.NewRecorder()
+	handler.ServeHTTP(script, httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/app.js", nil))
+	if script.Code != http.StatusOK || script.Body.Len() == 0 || script.Header().Get("X-Content-Type-Options") != "nosniff" {
+		t.Fatalf("server asset = %d, %d bytes", script.Code, script.Body.Len())
+	}
+
+	desktop := httptest.NewRecorder()
+	SecurityHeaders(http.NotFoundHandler()).ServeHTTP(desktop, httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/", nil))
+	if strings.Contains(desktop.Body.String(), "cineko-runtime") {
+		t.Fatal("desktop page carries the server runtime marker")
+	}
+}
+
 func applicationStyleNonce(t *testing.T, page string) string {
 	t.Helper()
 	const marker = `name="cineko-style-nonce" content="`

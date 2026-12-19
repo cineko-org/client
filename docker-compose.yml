@@ -1,0 +1,38 @@
+# Cineko as a local server. Open http://localhost:8787 after `docker compose up -d`.
+#
+# The schedule scanner reaches CGV only through Soxy and stays off until Soxy
+# is configured. The login, seat, and payment browser connects directly, as in
+# the desktop app. Enter the Soxy address and token on the Settings page, or
+# set CINEKO_SOXY_URL in .env and put the token in ./secrets/soxy_api_token.
+
+services:
+  cineko:
+    build: .
+    image: cineko-server:local
+    restart: unless-stopped
+    # Closing browsers and releasing Soxy sessions takes longer than the default 10s.
+    stop_grace_period: 30s
+    # Chromium crashes with Docker's default 64 MB of shared memory.
+    shm_size: 1gb
+    ports:
+      # Loopback only: the UI has no login of its own.
+      - "127.0.0.1:${CINEKO_PORT:-8787}:8080"
+    environment:
+      CINEKO_SOXY_URL: ${CINEKO_SOXY_URL:-}
+      # Set only together with the address, so an unset address stays unset.
+      CINEKO_SOXY_API_TOKEN_FILE: ${CINEKO_SOXY_URL:+/run/cineko/soxy_api_token}
+      # "soxy" also sends the booking browser through Soxy. It then holds one
+      # Soxy slot and cannot open while Soxy is down. The scanner requires
+      # Soxy either way.
+      CINEKO_BOOKING_EGRESS: ${CINEKO_BOOKING_EGRESS:-direct}
+      # Change when several Cineko instances share one Soxy.
+      CINEKO_SOXY_CLIENT: ${CINEKO_SOXY_CLIENT:-cineko-booking}
+      # Extra names this server answers to, besides localhost. Comma-separated.
+      CINEKO_SERVER_ALLOWED_HOSTS: ${CINEKO_SERVER_ALLOWED_HOSTS:-}
+      CINEKO_DEBUG: ${CINEKO_DEBUG:-}
+    volumes:
+      - cineko-data:/data
+      - ./secrets:/run/cineko:ro
+
+volumes:
+  cineko-data:
