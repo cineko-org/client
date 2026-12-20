@@ -297,7 +297,7 @@ func TestTheBaselineListsScansInOrder(t *testing.T) {
 	if err := openings.SaveBaseline(t.Context()); err != nil {
 		t.Fatal(err)
 	}
-	var got []string
+	got := make([]string, 0, len(journal.baseline.Scans))
 	for _, scan := range journal.baseline.Scans {
 		got = append(got, scan.TheaterID+"/"+scan.MovieNo)
 	}
