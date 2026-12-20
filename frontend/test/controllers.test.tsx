@@ -218,6 +218,28 @@ describe('notification controller', () => {
 			'/api/events', '/api/events/read', '/api/events', '/api/events', '/api/events',
 		]);
 	});
+	it('saves a repeated important message once a minute, so a retry loop cannot fill the store', async () => {
+		vi.useFakeTimers({ toFake: ['Date'] });
+		try {
+			vi.setSystemTime(new Date('2026-12-20T00:00:00Z'));
+			const saved = create(AppEventSchema, { id: 'saved', userId: 'user', kind: 'ui.feedback', message: 'failed' });
+			const fetchMock = vi.fn<typeof fetch>()
+				.mockImplementation(async () => protoResponse(ResourceSchema, create(ResourceSchema, { resource: { case: 'appEvent', value: saved } })));
+			vi.stubGlobal('fetch', fetchMock);
+			const { result } = renderHook(() => useNotifications());
+
+			await act(async () => { result.current.notify('failed', { tone: 'error', important: true }); });
+			await act(async () => { result.current.notify('failed', { tone: 'error', important: true }); });
+			await act(async () => { result.current.notify('other', { important: true }); });
+			await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(2));
+			vi.setSystemTime(new Date('2026-12-20T00:01:01Z'));
+			await act(async () => { result.current.notify('other', { important: true }); });
+			await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(3));
+			expect(result.current.feedback?.message).toBe('other');
+		} finally {
+			vi.useRealTimers();
+		}
+	});
 });
 
 describe('preset catalog controller', () => {

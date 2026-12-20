@@ -124,7 +124,9 @@ export function useApplicationState(notify: Notify, loadNotices: (userId: string
       if (generation !== lifecycle.current) return;
       setRuntime(failedRuntime());
       markConnectionFailure(error);
-      notify(errorMessage(error), { tone: 'error', important: true });
+      // Shown, not saved: saving an event signals a data change, which runs
+      // initialize again, so a lasting failure would save events in a loop.
+      notify(errorMessage(error), { tone: 'error' });
     }
   }, [bridge, loadNotices, loadState, markConnectionFailure, notify, pollStatus]);
 

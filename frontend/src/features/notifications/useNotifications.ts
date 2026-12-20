@@ -10,6 +10,8 @@ import type { NotifyOptions } from '../../components/core/feedback';
 import { prependNotice, type Feedback, type Notice } from './model';
 import { refreshAfterMutation } from '../../shared/refreshAfterMutation';
 
+const repeatedNoticeWindowMs = 60_000;
+
 export function useNotifications() {
   const [notices, setNotices] = useState<Notice[]>([]);
   const [feedback, setFeedback] = useState<Feedback | null>(null);
@@ -17,6 +19,7 @@ export function useNotifications() {
 	const userId = useRef('');
 	const loadRequest = useRef(0);
   const writes = useRef(Promise.resolve());
+  const lastSaved = useRef<{ message: string; at: number } | null>(null);
 
   const invalidate = useCallback(() => { loadRequest.current++; window.clearTimeout(timer.current); }, []);
   useEffect(() => invalidate, [invalidate]);
@@ -42,7 +45,13 @@ export function useNotifications() {
 
   const notify = useCallback((message: string, options: NotifyOptions = {}) => {
     showFeedback(message, options);
-    if (options.important) {
+    // Saving an event tells every open page that data changed, and a page may
+    // answer that by retrying what just failed. Saving the same message again
+    // within a minute would let such a failure fill the store.
+    const now = Date.now();
+    const repeated = lastSaved.current?.message === message && now - lastSaved.current.at < repeatedNoticeWindowMs;
+    if (options.important && !repeated) {
+      lastSaved.current = { message, at: now };
 		const event = create(AppEventSchema, {
 			userId: userId.current, kind: 'ui.feedback', message,
 			tone: { case: options.tone ?? 'info', value: {} },
