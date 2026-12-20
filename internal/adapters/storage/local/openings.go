@@ -64,3 +64,35 @@ func (store *Store) PutOpeningHistory(_ context.Context, history application.Ope
 	}
 	return writeFileAtomic(filepath.Join(store.root, openingsFile), contents)
 }
+
+// openingBaselineFile holds what the scanner has seen of the schedules, so
+// that a restart does not hide the showtimes opened across it. It is
+// written apart from the history, which grows with every opening, because
+// it is rewritten about once a minute.
+const openingBaselineFile = "opening-baseline.json"
+
+// LoadOpeningBaseline reads the opening baseline. A baseline that was never
+// written is the zero baseline.
+func (store *Store) LoadOpeningBaseline(context.Context) (application.OpeningBaseline, error) {
+	contents, err := os.ReadFile(filepath.Join(store.root, openingBaselineFile))
+	if errors.Is(err, fs.ErrNotExist) {
+		return application.OpeningBaseline{}, nil
+	}
+	if err != nil {
+		return application.OpeningBaseline{}, err
+	}
+	var baseline application.OpeningBaseline
+	if err := json.Unmarshal(contents, &baseline); err != nil {
+		return application.OpeningBaseline{}, fmt.Errorf("decode %s: %w", openingBaselineFile, err)
+	}
+	return baseline, nil
+}
+
+// PutOpeningBaseline replaces the opening baseline.
+func (store *Store) PutOpeningBaseline(_ context.Context, baseline application.OpeningBaseline) error {
+	contents, err := json.Marshal(baseline)
+	if err != nil {
+		return err
+	}
+	return writeFileAtomic(filepath.Join(store.root, openingBaselineFile), contents)
+}

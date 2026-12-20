@@ -82,6 +82,8 @@ func runClient() (runErr error) {
 	stopMonitoringSummary := monitoringSummary.start(5 * time.Minute)
 	defer stopMonitoringSummary()
 	openings := loadShowtimeOpenings(context.Background(), store)
+	// Deferred before the probe closes, so it runs after the last read.
+	defer saveOpeningBaseline(context.Background(), openings)
 	embeddedProbe, err := startEmbeddedProbe(context.Background(), store, dataDir, scheduleChanged, networkCapture, monitoringSummary, openings)
 	if err != nil {
 		return err

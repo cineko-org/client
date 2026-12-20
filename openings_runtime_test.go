@@ -20,6 +20,11 @@ type openingStoreFake struct {
 	presets    []*clientpb.Resource
 	presetsErr error
 	theaterErr error
+
+	baseline        application.OpeningBaseline
+	baselineLoadErr error
+	baselinePutErr  error
+	baselinePuts    int
 }
 
 func (store *openingStoreFake) LoadOpeningHistory(context.Context) (application.OpeningHistory, error) {
@@ -31,6 +36,19 @@ func (store *openingStoreFake) PutOpeningHistory(_ context.Context, history appl
 		return store.putErr
 	}
 	store.history = history
+	return nil
+}
+
+func (store *openingStoreFake) LoadOpeningBaseline(context.Context) (application.OpeningBaseline, error) {
+	return store.baseline, store.baselineLoadErr
+}
+
+func (store *openingStoreFake) PutOpeningBaseline(_ context.Context, baseline application.OpeningBaseline) error {
+	if store.baselinePutErr != nil {
+		return store.baselinePutErr
+	}
+	store.baseline = baseline
+	store.baselinePuts++
 	return nil
 }
 
@@ -73,9 +91,11 @@ func TestAFirstRunSurveysThePresetTheaters(t *testing.T) {
 func TestSurveySeedingFailuresLeaveTheStatisticsRunning(t *testing.T) {
 	t.Parallel()
 	for name, store := range map[string]*openingStoreFake{
-		"unreadable history": {loadErr: errors.New("unreadable")},
-		"unreadable presets": {presetsErr: errors.New("unreadable")},
-		"unwritable history": {putErr: errors.New("disk full"), presets: []*clientpb.Resource{presetIn("yongsan")}},
+		"unreadable history":  {loadErr: errors.New("unreadable")},
+		"unreadable presets":  {presetsErr: errors.New("unreadable")},
+		"unwritable history":  {putErr: errors.New("disk full"), presets: []*clientpb.Resource{presetIn("yongsan")}},
+		"unreadable baseline": {baselineLoadErr: errors.New("unreadable"), presets: []*clientpb.Resource{presetIn("yongsan")}},
+		"unwritable baseline": {baselinePutErr: errors.New("disk full"), presets: []*clientpb.Resource{presetIn("yongsan")}},
 	} {
 		if got := loadShowtimeOpenings(t.Context(), store).SurveyTheaters(); got != nil {
 			t.Fatalf("%s: survey theaters = %v, want none", name, got)
@@ -131,5 +151,25 @@ func TestSurveyedTheatersTakeTurns(t *testing.T) {
 	}
 	if got := embedded.nextSurveyTheater(); got != "x" {
 		t.Fatalf("turn after shortening = %q", got)
+	}
+}
+
+func TestShutdownSavesTheOpeningBaseline(t *testing.T) {
+	t.Parallel()
+	store := &openingStoreFake{history: application.OpeningHistory{SurveyTheaterIDs: []string{}}}
+	openings := loadShowtimeOpenings(t.Context(), store)
+	openings.FinishScan(application.ScheduleScan{TheaterID: "theater", StartedAt: time.Now()})
+	saveOpeningBaseline(t.Context(), openings)
+	if store.baselinePuts != 1 || len(store.baseline.Scans) != 1 {
+		t.Fatalf("baseline writes = %d, baseline = %+v", store.baselinePuts, store.baseline)
+	}
+	store.baselinePutErr = errors.New("disk full")
+	openings.FinishScan(application.ScheduleScan{TheaterID: "theater", StartedAt: time.Now()})
+	saveOpeningBaseline(t.Context(), openings)
+
+	unread := &openingStoreFake{baselineLoadErr: errors.New("unreadable")}
+	saveOpeningBaseline(t.Context(), loadShowtimeOpenings(t.Context(), unread))
+	if unread.baselinePuts != 0 {
+		t.Fatal("shutdown wrote over an unreadable baseline")
 	}
 }
