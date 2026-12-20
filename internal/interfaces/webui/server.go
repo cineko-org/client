@@ -20,6 +20,7 @@ import (
 	"github.com/cineko-org/client/internal/logging"
 	catalogpb "github.com/cineko-org/contracts/v3/gen/go/cineko/catalog"
 	clientpb "github.com/cineko-org/contracts/v3/gen/go/cineko/client"
+	observationpb "github.com/cineko-org/contracts/v3/gen/go/cineko/observation"
 	seatmappb "github.com/cineko-org/contracts/v3/gen/go/cineko/seatmap"
 	"github.com/cineko-org/probe/v2/networkcapture"
 	"google.golang.org/protobuf/proto"
@@ -38,6 +39,7 @@ type Repository interface {
 	application.MonitorRepository
 	application.ReservationRepository
 	application.ExternalOperationRepository
+	DeleteReservation(context.Context, string) error
 }
 
 type seatMapResolver interface {
@@ -65,6 +67,30 @@ type lifetimeAutomation struct {
 	Automation
 	cancel context.CancelFunc
 	once   sync.Once
+}
+
+// refreshingLifetimeAutomation keeps the in-place seat refresh of the tab it
+// wraps. Embedding the Automation interface alone would hide that method, and
+// the booking worker would then give up after one look instead of watching
+// the open seat page.
+type refreshingLifetimeAutomation struct {
+	*lifetimeAutomation
+	refresher application.LiveSeatSelectionRefresher
+}
+
+func (automation *refreshingLifetimeAutomation) RefreshSeatSelection(
+	ctx context.Context,
+	task *observationpb.SeatAvailabilityTask,
+) (*seatmappb.LiveSeatObservation, error) {
+	return automation.refresher.RefreshSeatSelection(ctx, task)
+}
+
+func newLifetimeAutomation(opened Automation, cancel context.CancelFunc) Automation {
+	wrapped := &lifetimeAutomation{Automation: opened, cancel: cancel}
+	if refresher, ok := opened.(application.LiveSeatSelectionRefresher); ok {
+		return &refreshingLifetimeAutomation{lifetimeAutomation: wrapped, refresher: refresher}
+	}
+	return wrapped
 }
 
 func (automation *lifetimeAutomation) Close() {
@@ -119,6 +145,13 @@ type Dependencies struct {
 	BookingDemandChanged func(bool)
 	// BookingCapacityAvailable reports whether a ready booking slot exists.
 	BookingCapacityAvailable func() bool
+	// OpeningReport tells when auditoriums have opened showtimes. Nil
+	// serves an empty report.
+	OpeningReport func() application.OpeningReport
+	// SetSurveyTheaters replaces the theaters read in full for the opening
+	// statistics. It fails with application.ErrInvalidSurvey for a list it
+	// cannot keep. Nil refuses changes.
+	SetSurveyTheaters func(context.Context, []string) error
 }
 
 type Server struct {
@@ -142,6 +175,8 @@ type Server struct {
 	networkStatistics        func() networkcapture.Statistics
 	bookingPreparationError  string // protected by tasksMu
 	clearLogs                func(context.Context) error
+	openingReport            func() application.OpeningReport
+	setSurveyTheaters        func(context.Context, []string) error
 	observabilityMu          sync.RWMutex
 	observabilityStartedAt   time.Time
 	executionReady           chan struct{}
@@ -155,6 +190,14 @@ type Server struct {
 	account         *clientpb.WebUIAccountState
 	paymentMu       sync.Mutex
 	paymentSessions map[string]*paymentSession
+	appLink         string // protected by paymentMu
+	paymentLink     string // protected by paymentMu
+	// paymentAttendance reports whether a person has had the payment window
+	// on screen since the given time. Nil when that cannot be known.
+	paymentAttendance func(since time.Time) bool // protected by paymentMu
+	// unattendedHolds counts, per monitor, the holds in a row that nobody
+	// opened the payment window for.
+	unattendedHolds map[string]int // protected by paymentMu
 }
 
 func New(dependencies Dependencies) (*Server, error) {
@@ -185,6 +228,8 @@ func New(dependencies Dependencies) (*Server, error) {
 		networkCaptureDir:        strings.TrimSpace(dependencies.NetworkCaptureDir),
 		networkStatistics:        dependencies.NetworkStatistics,
 		clearLogs:                dependencies.ClearLogs,
+		openingReport:            dependencies.OpeningReport,
+		setSurveyTheaters:        dependencies.SetSurveyTheaters,
 		observabilityStartedAt:   dependencies.Clock.Now(),
 		executionReady:           make(chan struct{}, 1),
 		tasks:                    make(map[string]*clientpb.WebUITaskState), taskCancels: make(map[string]context.CancelFunc),
@@ -261,10 +306,13 @@ func (server *Server) apiRoutes() *http.ServeMux {
 	mux.HandleFunc("POST /api/monitors/retry", server.retryMonitor)
 	mux.HandleFunc("POST /api/monitors/stop", server.stopMonitor)
 	mux.HandleFunc("POST /api/reservations/cancel", server.cancelReservation)
+	mux.HandleFunc("DELETE /api/reservations", server.deleteReservation)
 	mux.HandleFunc("GET /api/events", server.events)
 	mux.HandleFunc("POST /api/events", server.createEvent)
 	mux.HandleFunc("POST /api/events/read", server.readEvents)
 	mux.HandleFunc("DELETE /api/events", server.clearEvents)
+	mux.HandleFunc("GET /api/openings", server.openings)
+	mux.HandleFunc("PUT /api/openings/survey", server.updateOpeningSurvey)
 	mux.HandleFunc("GET /api/logs", server.logs)
 	mux.HandleFunc("DELETE /api/logs", server.clearOperationLogs)
 	mux.HandleFunc("GET /api/logs/network", server.networkLogs)
@@ -303,6 +351,46 @@ func (server *Server) Start(ctx context.Context) {
 		}
 	}
 	server.refreshBookingDemand(ctx)
+	// Monitors wait for the account check before booking. A server nobody
+	// has opened a page on must still run it, and run it again after a
+	// check that could not finish.
+	server.startAccountCheck()
+	go server.retryFailedAccountChecks(ctx, accountRecheckInterval)
+}
+
+// accountRecheckInterval spaces checks after one that could not finish.
+const accountRecheckInterval = 5 * time.Minute
+
+// startAccountCheck starts the first account check unless one has started.
+func (server *Server) startAccountCheck() {
+	server.accountMu.Lock()
+	defer server.accountMu.Unlock()
+	if server.account != nil {
+		return
+	}
+	server.account = accountStateMessage("checking", "", server.clock.Now())
+	go func() { _, _ = server.checkAuthentication() }()
+}
+
+// retryFailedAccountChecks checks the account again while the last check
+// ended in an error. A check that found the account logged out waits for a
+// login instead.
+func (server *Server) retryFailedAccountChecks(ctx context.Context, interval time.Duration) {
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			server.accountMu.RLock()
+			failed := server.account.GetError() != nil
+			server.accountMu.RUnlock()
+			if failed {
+				_, _ = server.checkAuthentication()
+			}
+		}
+	}
 }
 
 // NotifyBookingCapacityChanged wakes the desktop execution worker after a
@@ -348,7 +436,14 @@ func (server *Server) NotifyBookingPreparationFailed(err error, authenticationFa
 	if previous != err.Error() {
 		// Persist after the account state changes: this wakes the App's
 		// data:changed listener, which must not see stale authenticated=true.
-		server.RecordLocalSystemEvent(appErrorEvent(server.userID, "booking.browser.prepare.failed", "예매 브라우저를 준비하지 못했습니다. "+publicErrorMessage(err)))
+		if authenticationFailure {
+			// Monitoring cannot continue until someone signs in again, so
+			// this one also goes to the external notification targets.
+			appLink, _ := server.remoteLinks()
+			server.addEvent(appErrorEvent(server.userID, loginLostEventKind, loginLostMessage(appLink)))
+		} else {
+			server.RecordLocalSystemEvent(appErrorEvent(server.userID, "booking.browser.prepare.failed", "예매 브라우저를 준비하지 못했습니다. "+publicErrorMessage(err)))
+		}
 	}
 	server.signalExecutionAvailable()
 }
@@ -434,6 +529,15 @@ func (server *Server) DesktopHandler() http.Handler {
 	return logging.HTTPMiddleware(SecurityHeaders(server.apiRoutes()))
 }
 
+// ServerHandler serves the API and the embedded UI over plain HTTP for the
+// server build. It opens no listener and applies no access rule of its own;
+// the caller guards the listener it attaches this handler to.
+func (server *Server) ServerHandler() http.Handler {
+	mux := server.apiRoutes()
+	mux.Handle("GET /", http.FileServer(http.FS(Assets())))
+	return logging.HTTPMiddleware(securityHeaders(serverRuntimeMarker, mux))
+}
+
 func Assets() fs.FS {
 	assetFS, _ := fs.Sub(assets, "assets")
 	return assetFS
@@ -461,6 +565,10 @@ func (server *Server) secure(next http.Handler) http.Handler {
 }
 
 func SecurityHeaders(next http.Handler) http.Handler {
+	return securityHeaders("", next)
+}
+
+func securityHeaders(runtimeMarker string, next http.Handler) http.Handler {
 	return http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
 		writer.Header().Set("X-Content-Type-Options", "nosniff")
 		writer.Header().Set("X-Frame-Options", "DENY")
@@ -475,7 +583,7 @@ func SecurityHeaders(next http.Handler) http.Handler {
 				return
 			}
 			writer.Header().Set("Content-Security-Policy", contentSecurityPolicy(styleNonce))
-			serveApplicationPage(writer, styleNonce)
+			serveApplicationPage(writer, styleNonce, runtimeMarker)
 			return
 		}
 		writer.Header().Set("Content-Security-Policy", contentSecurityPolicy(""))
@@ -484,6 +592,10 @@ func SecurityHeaders(next http.Handler) http.Handler {
 }
 
 const styleNoncePlaceholder = "__CINEKO_STYLE_NONCE__"
+
+// serverRuntimeMarker tells the UI to reach settings over HTTP, because the
+// server build has no Wails bridge in the page.
+const serverRuntimeMarker = `<meta name="cineko-runtime" content="server">`
 
 // newStyleNonce creates the per-document nonce used by Mantine style tags.
 func newStyleNonce() (string, error) {
@@ -504,8 +616,9 @@ func contentSecurityPolicy(styleNonce string) string {
 		"; style-src-attr 'unsafe-inline'; script-src 'self'; connect-src 'self'; frame-ancestors 'none'"
 }
 
-// serveApplicationPage binds the document CSP nonce to Mantine's generated styles.
-func serveApplicationPage(writer http.ResponseWriter, styleNonce string) {
+// serveApplicationPage binds the document CSP nonce to Mantine's generated
+// styles and adds the runtime marker, when there is one, to the document head.
+func serveApplicationPage(writer http.ResponseWriter, styleNonce, runtimeMarker string) {
 	page, err := assets.ReadFile("assets/index.html")
 	if err != nil {
 		http.Error(writer, "cannot load application", http.StatusInternalServerError)
@@ -517,6 +630,9 @@ func serveApplicationPage(writer http.ResponseWriter, styleNonce string) {
 		return
 	}
 	page = bytes.ReplaceAll(page, placeholder, []byte(styleNonce))
+	if runtimeMarker != "" {
+		page = bytes.Replace(page, []byte("</head>"), []byte("  "+runtimeMarker+"\n</head>"), 1)
+	}
 	writer.Header().Set("Content-Type", "text/html; charset=utf-8")
 	writer.Header().Set("Cache-Control", "no-store")
 	writer.WriteHeader(http.StatusOK)
@@ -576,13 +692,10 @@ func (server *Server) state(writer http.ResponseWriter, request *http.Request) {
 }
 
 func (server *Server) accountStatus(writer http.ResponseWriter, _ *http.Request) {
-	server.accountMu.Lock()
-	if server.account == nil {
-		server.account = accountStateMessage("checking", "", server.clock.Now())
-		go func() { _, _ = server.checkAuthentication() }()
-	}
+	server.startAccountCheck()
+	server.accountMu.RLock()
 	value := server.account
-	server.accountMu.Unlock()
+	server.accountMu.RUnlock()
 	writeProtoJSON(writer, http.StatusOK, value)
 }
 
@@ -769,6 +882,21 @@ func (server *Server) ExecuteAvailability(
 	showtime *catalogpb.Showtime,
 	watchCancellations bool,
 ) error {
+	return server.executeAvailability(ctx, monitorID, showtime, claimedSeatWatchPolicy(watchCancellations))
+}
+
+// ExecuteRotation looks at the showtime once and gives the tab back. The
+// local monitor calls it when it has more showtimes to watch than tabs.
+func (server *Server) ExecuteRotation(ctx context.Context, monitorID string, showtime *catalogpb.Showtime) error {
+	return server.executeAvailability(ctx, monitorID, showtime, application.SingleLookSeatWatchPolicy())
+}
+
+func (server *Server) executeAvailability(
+	ctx context.Context,
+	monitorID string,
+	showtime *catalogpb.Showtime,
+	watchPolicy application.ClaimedSeatWatchPolicy,
+) error {
 	if server.hasPaymentSession(monitorID) {
 		return nil
 	}
@@ -795,9 +923,7 @@ func (server *Server) ExecuteAvailability(
 		cancelBrowserLifetime()
 		return err
 	}
-	automation := Automation(&lifetimeAutomation{
-		Automation: openedAutomation, cancel: cancelBrowserLifetime,
-	})
+	automation := newLifetimeAutomation(openedAutomation, cancelBrowserLifetime)
 	stopAutomationFenceWatch := context.AfterFunc(ctx, automation.Close)
 	retained := false
 	defer func() {
@@ -808,7 +934,6 @@ func (server *Server) ExecuteAvailability(
 			automation.Close()
 		}
 	}()
-	watchPolicy := claimedSeatWatchPolicy(watchCancellations)
 	worker := application.NewBookingWorker(application.BookingWorkerDependencies{
 		Monitors: server.repository, Reservations: server.repository,
 		Booking: automation, Observations: server.repository,
@@ -821,7 +946,7 @@ func (server *Server) ExecuteAvailability(
 		return ctx.Err()
 	}
 	if err == nil && reservation.GetReservation().GetPrepared() != nil {
-		retained = server.retainPaymentSession(monitorID, reservation, automation)
+		retained = server.retainHeldSeats(monitorID, reservation, automation, theater, auditorium, showtime)
 	}
 	if err == nil && !retained {
 		return errors.New("booking finished without a retained payment session")

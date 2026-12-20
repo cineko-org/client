@@ -103,6 +103,23 @@ func TestPaymentWindowPlacementFitsSmallAndNegativeOriginMonitors(t *testing.T) 
 	}
 }
 
+func TestPaymentWindowFillsARemoteScreenAndKeepsItsPlaceOnADesktop(t *testing.T) {
+	t.Parallel()
+	placement := windowRectangle{Left: 24, Top: 57, Width: 1440, Height: 976}
+	if got := paymentWindowBounds(placement, true); len(got) != 1 || got["windowState"] != "maximized" {
+		t.Fatalf("bounds on a remote screen = %v, want the maximized state alone", got)
+	}
+	got := paymentWindowBounds(placement, false)
+	if _, stated := got["windowState"]; stated || got["left"] != 24 || got["top"] != 57 || got["width"] != 1440 || got["height"] != 976 {
+		t.Fatalf("bounds on a desktop = %v, want the placement", got)
+	}
+	var window browserWindowBounds
+	window.Bounds.Width, window.Bounds.Height, window.Bounds.WindowState = 500, 1082, "maximized"
+	if !paymentWindowFits(window, windowRectangle{Width: 500, Height: 1082}) {
+		t.Fatal("a window maximized on a phone-sized screen did not count as shown")
+	}
+}
+
 func TestPaymentPresentationSerializesQueuedHideCallbacks(t *testing.T) {
 	root := &Adapter{ctx: context.Background()}
 	tab := &Adapter{owner: root}

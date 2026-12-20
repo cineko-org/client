@@ -21,12 +21,18 @@ export interface MonitorListViewProps {
   onEdit: (id: string) => void;
 }
 
+/** The server stops a monitor that held seats twice in a row without anyone paying. */
+function stoppedForUnattendedPayment(monitor: Monitor): boolean {
+	const state = monitor.state?.state;
+	return state?.case === 'stopped' && state.value.reason === 'payment_unattended';
+}
+
 function executionDescription(monitor: Monitor): string {
 	const status = monitorStatus(monitor);
-	if (status === 'triggered') return '결제 화면을 열어 두었습니다 · 최대 15분 유지';
+	if (status === 'triggered') return '결제 화면을 열어 두었습니다 · CGV 좌석 선점은 약 5분';
 	if (status === 'payment_unknown') return 'CGV 예매 내역을 확인해야 합니다 · 자동 재실행 안 함';
 	if (status === 'failed') return '최근 실행에서 오류가 발생했습니다 · 다시 찾을 수 있습니다';
-	if (status === 'stopped') return '켜면 감시를 시작합니다';
+	if (status === 'stopped') return stoppedForUnattendedPayment(monitor) ? '좌석을 잡았지만 결제하지 않아 멈췄습니다 · 켜면 다시 찾습니다' : '켜면 감시를 시작합니다';
   return `${monitorTimeLabel(monitor)} · 결제 전까지 진행`;
 }
 

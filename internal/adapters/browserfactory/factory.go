@@ -85,6 +85,9 @@ func NewFromEnvironment(dataDir string, captures ...*networkcapture.Store) (*Fac
 	if chromePath := strings.TrimSpace(os.Getenv("CINEKO_CHROME_PATH")); chromePath != "" {
 		configuration.ChromePath = chromePath
 	}
+	// The server build sets this variable when its screen is shown through
+	// the remote view, which takes the size of the device looking at it.
+	configuration.FillScreenAtPayment = strings.TrimSpace(os.Getenv("CINEKO_BROWSER_VIEW_URL")) != ""
 	return New(configuration, egressManager)
 }
 

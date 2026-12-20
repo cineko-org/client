@@ -293,9 +293,7 @@ func (adapter *Adapter) restorePaymentWindow(windowID, pid int, placement window
 		return fmt.Errorf("restore payment browser window: %w", err)
 	}
 	if _, err := adapter.identitySession.Send("Browser.setWindowBounds", map[string]any{
-		"windowId": windowID, "bounds": map[string]any{
-			"left": placement.Left, "top": placement.Top, "width": placement.Width, "height": placement.Height,
-		},
+		"windowId": windowID, "bounds": paymentWindowBounds(placement, adapter.rootAdapter().fillScreenAtPayment),
 	}); err != nil {
 		return fmt.Errorf("position payment browser window: %w", err)
 	}
@@ -332,6 +330,18 @@ func paymentWindowPlacement(area windowRectangle) (windowRectangle, error) {
 	margin := min(24, min(area.Width, area.Height)/20)
 	width, height := min(1440, area.Width-2*margin), min(1000, area.Height-2*margin)
 	return windowRectangle{Left: area.Left + (area.Width-width)/2, Top: area.Top + (area.Height-height)/2, Width: width, Height: height}, nil
+}
+
+// paymentWindowBounds is what Chrome is asked for once the window is back in
+// its normal state. Chrome refuses a state together with a position, so a
+// maximized window is asked for by state alone.
+func paymentWindowBounds(placement windowRectangle, fillScreen bool) map[string]any {
+	if fillScreen {
+		return map[string]any{"windowState": "maximized"}
+	}
+	return map[string]any{
+		"left": placement.Left, "top": placement.Top, "width": placement.Width, "height": placement.Height,
+	}
 }
 
 func paymentWindowFits(window browserWindowBounds, area windowRectangle) bool {

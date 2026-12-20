@@ -8,9 +8,11 @@ import { accountIndicatorState } from '../../../shared/application';
 interface AccountSettingsViewProps {
 	account: WebUIAccountState;
   onAuthenticate: () => void;
+  /** Set by the server build: shows the booking browser that runs on the server. */
+  onOpenBrowserView?: () => void;
 }
 
-export function AccountSettingsView({ account, onAuthenticate }: AccountSettingsViewProps) {
+export function AccountSettingsView({ account, onAuthenticate, onOpenBrowserView }: AccountSettingsViewProps) {
 	const authenticated = accountAuthenticated(account);
 
   return (
@@ -21,8 +23,14 @@ export function AccountSettingsView({ account, onAuthenticate }: AccountSettings
           <Text size="xs" c="dimmed">
 			좌석 선택과 예매를 시작하려면 브라우저에서 CGV 로그인을 직접 완료하세요.
           </Text>
+          {onOpenBrowserView ? (
+            <Text size="xs" c="dimmed">로그인과 결제는 서버에서 실행 중인 브라우저의 원격 화면에서 진행합니다.</Text>
+          ) : null}
         </Stack>
-		<SecondaryButton onClick={onAuthenticate}>{authenticated ? '브라우저에서 확인' : '직접 로그인'}</SecondaryButton>
+        <Group gap="xs">
+          {onOpenBrowserView ? <SecondaryButton onClick={onOpenBrowserView}>원격 브라우저 열기</SecondaryButton> : null}
+		  <SecondaryButton onClick={onAuthenticate}>{authenticated ? '브라우저에서 확인' : '직접 로그인'}</SecondaryButton>
+        </Group>
       </Group>
     </Stack>
   );

@@ -8,6 +8,7 @@ import (
 
 	catalogpb "github.com/cineko-org/contracts/v3/gen/go/cineko/catalog"
 	clientpb "github.com/cineko-org/contracts/v3/gen/go/cineko/client"
+	commonpb "github.com/cineko-org/contracts/v3/gen/go/cineko/common"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
@@ -289,3 +290,34 @@ func (monitorWakeServer) ExecuteAvailability(context.Context, string, *catalogpb
 }
 
 func (monitorWakeServer) RecordLocalSystemEvent(*clientpb.AppEvent) {}
+
+func TestLocalMonitorLeavesOutShowtimesSoonerThanTheDaysAhead(t *testing.T) {
+	t.Parallel()
+	store := newMonitorExecutionStore(false)
+	monitor, preset := store.monitor.GetMonitor(), store.preset.GetPreset()
+	movieID, theaterID, auditoriumID := "movie", "theater", "auditorium"
+	// 10:00 on Sunday 2026-12-20 in Korea.
+	now := time.Date(2026, 12, 20, 1, 0, 0, 0, time.UTC)
+	showtime := func(day int32, startsAt time.Time) *catalogpb.Showtime {
+		year, month := int32(2026), int32(12)
+		return catalogpb.Showtime_builder{
+			Identity: catalogpb.ShowtimeIdentity_builder{Cgv: catalogpb.CgvShowtimeIdentity_builder{
+				ScheduleDate: commonpb.LocalDate_builder{Year: &year, Month: &month, Day: &day}.Build(),
+			}.Build()}.Build(),
+			Movie: catalogpb.Movie_builder{Id: &movieID}.Build(), TheaterId: &theaterID,
+			Auditorium: catalogpb.Auditorium_builder{Id: &auditoriumID, TheaterId: &theaterID}.Build(),
+			StartsAt:   timestamppb.New(startsAt), EndsAt: timestamppb.New(startsAt.Add(2 * time.Hour)),
+		}.Build()
+	}
+	tonight, tomorrow := showtime(20, now.Add(11*time.Hour)), showtime(21, now.Add(24*time.Hour))
+	if !localShowtimeMatches(monitor, preset, tonight, now) {
+		t.Fatal("a monitor without days ahead left out tonight")
+	}
+	monitor.SetMinDaysAhead(1)
+	if localShowtimeMatches(monitor, preset, tonight, now) {
+		t.Fatal("one day ahead kept tonight")
+	}
+	if !localShowtimeMatches(monitor, preset, tomorrow, now) {
+		t.Fatal("one day ahead left out tomorrow")
+	}
+}

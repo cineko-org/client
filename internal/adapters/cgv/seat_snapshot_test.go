@@ -133,23 +133,40 @@ func TestParseSeatSnapshotDoesNotTreatBookingCapacityAsPhysicalSeatCount(t *test
 	}
 }
 
-func TestIntersectAvailabilityRequiresSnapshotAndEnabledButton(t *testing.T) {
+func TestIntersectAvailabilityTrustsADisabledButtonOnlyForOneOrTwoSeats(t *testing.T) {
 	t.Parallel()
 
 	live := []domain.LiveSeat{
-		{Label: "A19", Available: true},
-		{Label: "A22", Available: true},
+		{Label: "D3", Available: true},
+		{Label: "D5", Available: true},  // middle of five free seats, disabled until an end pair is chosen
+		{Label: "D8", Available: false}, // sold
+		{Label: "D9", Available: true},  // offered by the snapshot, absent from the seat map
 	}
 	raw := []rawSeat{
-		{Label: "A19", Disabled: false},
-		{Label: "A22", Disabled: true},
+		{Label: "D3", Disabled: false},
+		{Label: "D5", Disabled: true},
+		{Label: "D8", Disabled: true},
 	}
-	result := intersectAvailability(live, raw)
-	if !result[0].Available || result[1].Available {
-		t.Fatalf("intersection = %+v", result)
+	for partySize, want := range map[int]struct{ available, source string }{
+		1: {"D3", "cgv-seat-snapshot+enabled-button"},
+		2: {"D3", "cgv-seat-snapshot+enabled-button"},
+		3: {"D3,D5", "cgv-seat-snapshot+seat-button"},
+		4: {"D3,D5", "cgv-seat-snapshot+seat-button"},
+	} {
+		result := intersectAvailability(live, raw, partySize)
+		var available []string
+		for _, seat := range result {
+			if seat.Available {
+				available = append(available, seat.Label)
+			}
+		}
+		if strings.Join(available, ",") != want.available || result[0].Source != want.source {
+			t.Fatalf("party of %d: available = %v from %q, want %s from %q",
+				partySize, available, result[0].Source, want.available, want.source)
+		}
 	}
-	if result[0].Source != "cgv-seat-snapshot+enabled-button" {
-		t.Fatalf("source = %q", result[0].Source)
+	if live[1].Source != "" {
+		t.Fatal("the snapshot's own seats were modified")
 	}
 }
 

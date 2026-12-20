@@ -64,16 +64,27 @@ func TestWinningOrClosedBookingHostDoesNotAcceptSpareCapacity(t *testing.T) {
 		t.Fatal("fake browser was not admitted")
 	}
 	host := &bookingAutomationHost{pool: pool}
-	if !host.CanAccept() {
+	if !host.CanAccept() || host.Hold() != "" {
 		t.Fatal("ready capacity unavailable")
 	}
+	host.queryPacer.paused = &bookingQueryPausedError{after: time.Now().Add(time.Minute)}
+	if host.Hold() != bookingHoldQueries {
+		t.Fatalf("paused queries reported as %q", host.Hold())
+	}
 	host.winner = &bookingTabAutomation{}
-	if host.CanAccept() {
+	if host.CanAccept() || host.Hold() != bookingHoldPayment {
 		t.Fatal("payment winner allowed another booking")
 	}
 	host.winner, host.closed = nil, true
-	if host.CanAccept() {
+	if host.CanAccept() || host.Hold() != bookingHoldClosed {
 		t.Fatal("closed host accepted spare capacity")
+	}
+	var missing *bookingAutomationHost
+	if missing.Hold() != bookingHoldClosed {
+		t.Fatal("missing host accepted a booking")
+	}
+	if starting := (&bookingAutomationHost{}); starting.Hold() != bookingHoldBrowser {
+		t.Fatalf("host without a browser reported %q", starting.Hold())
 	}
 }
 
@@ -99,8 +110,44 @@ func TestMonitorWaitingIsLoggedOnlyOnTransition(t *testing.T) {
 	for range 100 {
 		runtime.startExecutions(context.Background(), targets)
 	}
-	if strings.Count(output.String(), `"level":"WARN"`) != 1 {
-		t.Fatalf("waiting log not deduplicated: %s", output.String())
+	if strings.Count(output.String(), `"msg":"monitor.execution.waiting.started"`) != 1 || strings.Contains(output.String(), `"level":"WARN"`) {
+		t.Fatalf("a browser that is still starting must be logged once and not as a warning: %s", output.String())
+	}
+}
+
+func TestMonitorWaitingWarnsOnlyWhenBrowserStaysUnready(t *testing.T) {
+	var output strings.Builder
+	restore := logging.SetOutput(&output)
+	defer restore()
+	reason := bookingHoldPayment
+	worker := &desktopMonitorWorker{hold: func() string { return reason }}
+	runtime := &localMonitorRuntime{worker: worker}
+	runtime.noteWait(context.Background(), true, 3)
+	runtime.waitSince = time.Now().Add(-time.Hour)
+	runtime.noteWait(context.Background(), true, 3)
+	if strings.Contains(output.String(), `"level":"WARN"`) || !strings.Contains(output.String(), `"reason":"payment_open"`) {
+		t.Fatalf("an open payment window is not a fault: %s", output.String())
+	}
+	reason = ""
+	runtime.noteWait(context.Background(), true, 3)
+	if runtime.waitReason != bookingHoldBrowser || strings.Count(output.String(), `"msg":"monitor.execution.waiting.started"`) != 2 {
+		t.Fatalf("unnamed hold not treated as a starting browser: %s", output.String())
+	}
+	runtime.noteWait(context.Background(), true, 3)
+	if strings.Contains(output.String(), `"level":"WARN"`) {
+		t.Fatalf("warned before the grace period: %s", output.String())
+	}
+	runtime.waitSince = time.Now().Add(-bookingBrowserGrace)
+	for range 5 {
+		runtime.noteWait(context.Background(), true, 3)
+	}
+	if strings.Count(output.String(), `"level":"WARN"`) != 1 || !strings.Contains(output.String(), "booking browser is still not ready") {
+		t.Fatalf("stuck browser must be reported once: %s", output.String())
+	}
+	runtime.noteWait(context.Background(), false, 0)
+	runtime.noteWait(context.Background(), false, 0)
+	if strings.Count(output.String(), `"msg":"monitor.execution.waiting.ended"`) != 1 || runtime.waitReason != "" || runtime.waitReported {
+		t.Fatalf("end of the wait not recorded once: %s", output.String())
 	}
 }
 

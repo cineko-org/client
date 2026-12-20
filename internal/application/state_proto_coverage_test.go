@@ -119,6 +119,11 @@ func TestStateProtoMonitorValidationAndDefaults(t *testing.T) {
 	if validateMonitorMessage(nil) == nil {
 		t.Fatal("nil monitor accepted")
 	}
+	everyWeekday := validStateMonitorForTest()
+	everyWeekday.SetTargetWeekdays(nil)
+	if err := validateMonitorMessage(everyWeekday); err != nil {
+		t.Fatalf("a monitor without target weekdays means every weekday, got %v", err)
+	}
 
 	invalid := []func(*clientpb.Monitor){
 		func(value *clientpb.Monitor) { value.SetId("") },
@@ -129,7 +134,6 @@ func TestStateProtoMonitorValidationAndDefaults(t *testing.T) {
 		func(value *clientpb.Monitor) { value.SetSeatCount(9) },
 		func(value *clientpb.Monitor) { value.SetSeatType("") },
 		func(value *clientpb.Monitor) { value.SetSeatType("balcony") },
-		func(value *clientpb.Monitor) { value.SetTargetWeekdays(nil) },
 		func(value *clientpb.Monitor) {
 			value.SetTargetWeekdays([]int32{-1})
 		},

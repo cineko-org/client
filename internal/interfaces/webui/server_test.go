@@ -152,8 +152,9 @@ func TestRefreshBookingDemandRequiresAuthenticatedActiveMonitor(t *testing.T) {
 func TestBookingPreparationFailureInvalidatesAuthenticationAndRecovers(t *testing.T) {
 	ready := false
 	var activeDemand bool
+	published := &webEventPublisher{}
 	server := &Server{
-		repository: memoryrepo.New(), userID: "user", ids: &webAtomicIDs{},
+		repository: memoryrepo.New(), userID: "user", ids: &webAtomicIDs{}, eventPublisher: published,
 		clock: webTestClock{time.Now()}, tasks: make(map[string]*clientpb.WebUITaskState),
 		bookingDemandChanged:     func(active bool) { activeDemand = active },
 		bookingCapacityAvailable: func() bool { return ready },
@@ -181,10 +182,34 @@ func TestBookingPreparationFailureInvalidatesAuthenticationAndRecovers(t *testin
 	if err != nil || len(events) != 1 {
 		t.Fatalf("deduplicated events=%d, error=%v", len(events), err)
 	}
+	const wantAlert = "CGV 로그인을 확인하지 못해 예매 찾기가 멈췄습니다. 다시 로그인하세요."
+	if len(published.events) != 1 || published.events[0].GetKind() != "monitor.failed" || published.events[0].GetMessage() != wantAlert {
+		t.Fatalf("published events = %v, want one login alert", published.events)
+	}
 	ready = true
 	server.NotifyBookingCapacityChanged()
 	if server.tasks["booking-browser"] != nil || server.bookingPreparationError != "" {
 		t.Fatal("recovered browser retained stale error")
+	}
+	server.SetRemoteLinks("http://cineko.home.test:8787/", "")
+	server.NotifyBookingPreparationFailed(failure, true)
+	if len(published.events) != 2 || published.events[1].GetMessage() != wantAlert+"\nhttp://cineko.home.test:8787/" {
+		t.Fatalf("published events after a second login loss = %v, want a new alert with the App link", published.events)
+	}
+	ready = true
+	server.NotifyBookingCapacityChanged()
+	server.NotifyBookingPreparationFailed(errors.New("browser did not start"), false)
+	if len(published.events) != 2 {
+		t.Fatalf("a local browser failure was sent to external targets: %v", published.events)
+	}
+}
+
+func TestSeatNoticeLeavesOutWhatIsUnknown(t *testing.T) {
+	t.Parallel()
+	deadline := time.Date(2026, 12, 31, 15, 5, 0, 0, time.UTC)
+	got := seatsHeldMessage(&clientpb.Reservation{}, nil, nil, nil, deadline, "")
+	if want := "좌석을 잡았습니다. CGV는 좌석을 약 5분만 잡아 둡니다. 00:05 전에 결제를 시작하세요."; got != want {
+		t.Fatalf("seat notice = %q, want %q", got, want)
 	}
 }
 
@@ -283,6 +308,9 @@ func TestSeatMapWatchForwardsGeneratedStream(t *testing.T) {
 	if response.Code != http.StatusOK || response.Header().Get("Content-Type") != "text/event-stream; charset=utf-8" ||
 		!strings.Contains(response.Body.String(), "event: cineko.seat-map") || !strings.Contains(response.Body.String(), `"queued"`) {
 		t.Fatalf("seat-map stream = %d, %q, %s", response.Code, response.Header().Get("Content-Type"), response.Body.String())
+	}
+	if !strings.HasSuffix(response.Body.String(), "event: cineko.seat-map.end\ndata: {}\n\n") {
+		t.Fatalf("a finished watch must announce its end, got %q", response.Body.String())
 	}
 }
 
@@ -546,6 +574,34 @@ func TestSecurityHeadersBindMantineStylesToDocumentNonce(t *testing.T) {
 	secondNonce := applicationStyleNonce(t, second.Body.String())
 	if firstNonce == secondNonce {
 		t.Fatal("application pages reused a CSP nonce")
+	}
+}
+
+func TestServerHandlerServesTheUIWithTheServerRuntimeMarker(t *testing.T) {
+	t.Parallel()
+
+	const marker = `<meta name="cineko-runtime" content="server">`
+	handler := (&Server{}).ServerHandler()
+	page := httptest.NewRecorder()
+	handler.ServeHTTP(page, httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/", nil))
+	if page.Code != http.StatusOK || !strings.Contains(page.Body.String(), marker+"\n</head>") {
+		t.Fatalf("server page = %d, body = %s", page.Code, page.Body.String())
+	}
+	nonce := applicationStyleNonce(t, page.Body.String())
+	if !strings.Contains(page.Header().Get("Content-Security-Policy"), "'nonce-"+nonce+"'") {
+		t.Fatal("server page CSP does not authorize its style nonce")
+	}
+
+	script := httptest.NewRecorder()
+	handler.ServeHTTP(script, httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/app.js", nil))
+	if script.Code != http.StatusOK || script.Body.Len() == 0 || script.Header().Get("X-Content-Type-Options") != "nosniff" {
+		t.Fatalf("server asset = %d, %d bytes", script.Code, script.Body.Len())
+	}
+
+	desktop := httptest.NewRecorder()
+	SecurityHeaders(http.NotFoundHandler()).ServeHTTP(desktop, httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/", nil))
+	if strings.Contains(desktop.Body.String(), "cineko-runtime") {
+		t.Fatal("desktop page carries the server runtime marker")
 	}
 }
 

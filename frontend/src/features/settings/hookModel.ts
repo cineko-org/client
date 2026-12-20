@@ -1,4 +1,5 @@
 import { create } from '@bufbuild/protobuf';
+import { randomID } from '../../api/client';
 import { WebhookTargetSchema, type WebhookTarget } from '../../api/proto';
 
 export interface HookTargetForm {
@@ -16,15 +17,15 @@ export const hookEventGroups = [
   {
     label: '예매 찾기',
     events: [
-      { kind: 'monitor.completed', label: '원하는 예매 조건을 찾았을 때' },
-      { kind: 'monitor.failed', label: '예매 찾기에 문제가 생겼을 때' },
-      { kind: 'monitor.stopped', label: '예매 찾기가 중지됐을 때' },
+      { kind: 'monitor.completed', label: '좌석을 잡아 결제를 기다릴 때' },
+      { kind: 'monitor.failed', label: 'CGV 로그인이 풀려 예매 찾기가 멈췄을 때' },
     ],
   },
   {
     label: '예매',
     events: [
       { kind: 'payment.expired', label: '결제 대기 시간이 끝났을 때' },
+      { kind: 'payment.browser_failed', label: '결제 화면이 예기치 않게 닫혔을 때' },
       { kind: 'reservation.cancelled', label: '예매 취소가 완료됐을 때' },
     ],
   },
@@ -43,7 +44,7 @@ export function hookForms(settings?: WebhookTarget[]): HookTargetForm[] {
 
 export function newHookForm(): HookTargetForm {
   return {
-    id: crypto.randomUUID(), name: '', kind: 'discord', url: '', secret: '',
+    id: randomID(), name: '', kind: 'discord', url: '', secret: '',
     eventKinds: [], enabled: true,
   };
 }

@@ -18,7 +18,6 @@ import (
 	clientpb "github.com/cineko-org/contracts/v3/gen/go/cineko/client"
 	seatmappb "github.com/cineko-org/contracts/v3/gen/go/cineko/seatmap"
 
-	"github.com/wailsapp/wails/v2/pkg/runtime"
 	"google.golang.org/protobuf/encoding/protojson"
 )
 
@@ -45,6 +44,9 @@ type DesktopApp struct {
 	hooks    hookConfigurator
 	userID   string
 	monitor  *desktopMonitorWorker
+	// managedEgress is set when the runtime owns the booking browser's egress
+	// policy, so the saved desktop proxy settings must not replace it.
+	managedEgress bool
 
 	contextMu      sync.RWMutex
 	ctx            context.Context
@@ -75,17 +77,20 @@ func newDesktopApp(
 	return app
 }
 
-func (app *DesktopApp) startup(ctx context.Context) {
+// startup binds the application lifetime to its front end. emit delivers UI
+// events and quit ends the process; both come from the Wails window or from
+// the HTTP server runtime.
+func (app *DesktopApp) startup(ctx context.Context, emit func(string, ...any), quit func()) {
 	app.contextMu.Lock()
 	app.ctx = ctx
-	app.emitEvent = func(name string, args ...any) { runtime.EventsEmit(ctx, name, args...) }
+	app.emitEvent = emit
 	app.contextMu.Unlock()
 	if updates, ok := app.settings.(interface{ UpdateRequired() <-chan struct{} }); ok {
 		go func() {
 			select {
 			case <-updates.UpdateRequired():
 				app.updateNeeded.Store(true)
-				runtime.Quit(ctx)
+				quit()
 			case <-ctx.Done():
 			}
 		}()
@@ -117,9 +122,12 @@ func (app *DesktopApp) startup(ctx context.Context) {
 				app.server.RecordLocalSystemEvent(desktopErrorEvent(
 					app.activeUserID(), "monitor.supervisor_failed", "로컬 예매 모니터가 중지되었습니다. 앱을 다시 시작하세요.",
 				))
-				runtime.Quit(ctx)
+				quit()
 			}
 		}()
+	}
+	if app.managedEgress {
+		return
 	}
 	if err := app.applySavedNetworkSettings(); err != nil {
 		_, _ = fmt.Fprintf(os.Stderr, "cineko: apply network settings: %v\n", err)

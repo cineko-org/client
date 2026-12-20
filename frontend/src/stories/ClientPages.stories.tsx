@@ -31,8 +31,8 @@ const monitorList = {
   onDelete: noop, onOpen: noop, onEdit: noop,
 };
 const reservationList = {
-  reservations, cancelId: null, cancelling: false, onReviewCancellation: noop,
-  onCancelRequest: noop, onConfirmCancellation: noop,
+  reservations, monitors: [], cancelId: null, cancelling: false, onReviewCancellation: noop,
+  onCancelRequest: noop, onConfirmCancellation: noop, onRemove: noop,
 };
 
 export const Home: Story = {

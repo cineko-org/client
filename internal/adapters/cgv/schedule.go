@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -146,6 +147,7 @@ func (adapter *Adapter) CaptureSchedules(
 }
 
 func (adapter *Adapter) selectCinemaTheater(region, theater string) error {
+	adapter.resetScheduleResponses()
 	if err := adapter.navigate(bookingCinemaURL); err != nil {
 		return fmt.Errorf("open CGV cinema booking: %w", err)
 	}
@@ -159,6 +161,9 @@ func (adapter *Adapter) selectCinemaTheater(region, theater string) error {
 		_, _ = adapter.clickButtonExact("극장선택")
 	}
 	if err := adapter.wait(800 * time.Millisecond); err != nil {
+		return err
+	}
+	if err := adapter.closeTheaterPicker(); err != nil {
 		return err
 	}
 	adapter.selectedTheater = theater
@@ -185,6 +190,41 @@ func (adapter *Adapter) selectCinemaControls(region, theater string) error {
 	})
 }
 
+// closeTheaterPicker closes CGV's theater list when it is still open after
+// the theater was chosen. The list stays up when the chosen theater was
+// already selected, and an open dialog then hides the seat page behind it.
+func (adapter *Adapter) closeTheaterPicker() error {
+	expression := fmt.Sprintf(`(() => {
+		const normalize = value => (value || '').replace(/\s+/g, ' ').trim();
+		const queryAll = window.__cinekoQueryAll || ((selector, root = document) => Array.from(root.querySelectorAll(selector)));
+		const shown = element => {
+			const style = getComputedStyle(element);
+			if (style.display === 'none' || style.visibility === 'hidden' || Number(style.opacity) === 0) return false;
+			const rect = element.getBoundingClientRect();
+			return rect.width > 0 && rect.height > 0;
+		};
+		const markers = %s;
+		const picker = queryAll('[role="dialog"],[aria-modal="true"],dialog').filter(shown).find(dialog => {
+			const text = normalize(dialog.innerText || dialog.textContent);
+			return markers.every(marker => text.includes(marker));
+		});
+		if (!picker) return false;
+		const close = queryAll('button', picker)
+			.find(button => shown(button) && !button.disabled && normalize(button.innerText || button.textContent) === '닫기');
+		if (!close) return false;
+		close.click();
+		return true;
+	})()`, jsStringList(theaterPickerMarkers))
+	var closed bool
+	if err := adapter.evaluate(expression, &closed); err != nil {
+		return fmt.Errorf("close CGV theater picker: %w", err)
+	}
+	if !closed {
+		return nil
+	}
+	return adapter.wait(300 * time.Millisecond)
+}
+
 // DOMContentLoaded does not imply that CGV's SPA has rendered its controls.
 // Retry only local DOM inspection, not navigation or provider requests.
 func (adapter *Adapter) waitForCinemaButton(description string, click func() (bool, error)) error {
@@ -206,85 +246,156 @@ func (adapter *Adapter) waitForCinemaButton(description string, click func() (bo
 	}
 }
 
-func (adapter *Adapter) selectDate(isoDate string) error {
-	parsed, err := time.ParseInLocation(time.DateOnly, isoDate, domain.KoreaLocation)
-	if err != nil {
-		return err
-	}
-	weekdays := []string{"일", "월", "화", "수", "목", "금", "토"}
-	markers := []string{weekdays[parsed.Weekday()]}
-	if time.Now().In(domain.KoreaLocation).Format(time.DateOnly) == isoDate {
-		markers = append([]string{"오늘"}, markers...)
-	}
-	var labels []string
-	if err := adapter.evaluate(`(() => window.__cinekoQueryAll('button')
-		.filter(button => !button.disabled)
-		.map(button => (button.innerText || button.textContent || '').replace(/\s+/g, ' ').trim())
-		.filter(Boolean))()`, &labels); err != nil {
-		return fmt.Errorf("read CGV date buttons: %w", err)
-	}
-	for _, label := range labels {
-		if !dateButtonMatches(label, parsed.Day(), markers) {
-			continue
-		}
-		adapter.resetScheduleResponses()
-		clicked, clickErr := adapter.clickButtonExact(normalize(label))
-		if clickErr != nil {
-			return clickErr
-		}
-		if clicked {
-			return adapter.wait(500 * time.Millisecond)
-		}
-	}
-	return fmt.Errorf("%w: target date %s is not selectable", ErrUIContractChanged, isoDate)
+// dateStripButton is one entry of CGV's date strip: "오늘 19", "내일 20",
+// "월 21" or, on the first day of a month, "금 1.1".
+type dateStripButton struct {
+	// marker is 오늘, 내일 or a weekday.
+	marker string
+	// month is zero unless the label spells it.
+	month int
+	day   int
 }
 
-func dateButtonMatches(label string, day int, markers []string) bool {
+var (
+	dateStripPattern = regexp.MustCompile(
+		`^(?:(오늘|내일|[일월화수목금토])(\d{1,2})(?:\.(\d{1,2}))?|(\d{1,2})(?:\.(\d{1,2}))?(오늘|내일|[일월화수목금토]))$`)
+	dateStripWeekdays = []string{"일", "월", "화", "수", "목", "금", "토"}
+)
+
+// parseDateStripButton reads a button label as a date-strip entry. Order,
+// spacing and punctuation vary, so only digits, Hangul and the month dot are
+// compared. Any other text means the button is not a date.
+func parseDateStripButton(label string) (dateStripButton, bool) {
 	compact := strings.Map(func(character rune) rune {
-		if character >= '0' && character <= '9' || character >= '가' && character <= '힣' {
+		if character >= '0' && character <= '9' || character >= '가' && character <= '힣' || character == '.' {
 			return character
 		}
 		return -1
 	}, label)
-	digits := strings.Map(func(character rune) rune {
-		if character >= '0' && character <= '9' {
-			return character
-		}
-		return -1
-	}, compact)
-	observedDay, err := strconv.Atoi(digits)
-	if err != nil || observedDay != day {
+	match := dateStripPattern.FindStringSubmatch(compact)
+	if match == nil {
+		return dateStripButton{}, false
+	}
+	marker, first, second := match[1], match[2], match[3]
+	if marker == "" {
+		marker, first, second = match[6], match[4], match[5]
+	}
+	button := dateStripButton{marker: marker}
+	button.day, _ = strconv.Atoi(first)
+	if second != "" {
+		button.month = button.day
+		button.day, _ = strconv.Atoi(second)
+	}
+	return button, true
+}
+
+// shows reports whether the button stands for the target date. CGV's "오늘"
+// is its service day, which runs past midnight: at 01:00 on the 20th the
+// strip still reads "오늘 19 · 내일 20". The clock therefore only bounds what
+// "오늘" and "내일" may mean, and the day number decides.
+func (button dateStripButton) shows(target, now time.Time) bool {
+	if button.day != target.Day() || button.month != 0 && button.month != int(target.Month()) {
 		return false
 	}
-	text := strings.Map(func(character rune) rune {
-		if character >= '0' && character <= '9' {
-			return -1
+	sameDate := func(offset int) bool {
+		return now.AddDate(0, 0, offset).Format(time.DateOnly) == target.Format(time.DateOnly)
+	}
+	switch button.marker {
+	case "오늘":
+		return sameDate(0) || sameDate(-1)
+	case "내일":
+		return sameDate(0) || sameDate(1)
+	default:
+		return button.marker == dateStripWeekdays[target.Weekday()]
+	}
+}
+
+func (adapter *Adapter) selectDate(isoDate string) error {
+	target, err := time.ParseInLocation(time.DateOnly, isoDate, domain.KoreaLocation)
+	if err != nil {
+		return err
+	}
+	// The strip is rendered by CGV's SPA after the theater is chosen, so an
+	// empty first read is retried before the date is declared missing.
+	deadline := time.Now().Add(showtimeRenderTimeout)
+	for {
+		state, err := adapter.clickDateStripButton(target, time.Now().In(domain.KoreaLocation))
+		if err != nil {
+			return err
 		}
-		return character
-	}, compact)
-	matchedMarker := false
-	for _, marker := range markers {
-		if strings.Contains(text, marker) {
-			matchedMarker = true
-			text = strings.ReplaceAll(text, marker, "")
+		switch {
+		case state.clicked:
+			return adapter.wait(500 * time.Millisecond)
+		case state.disabled:
+			return fmt.Errorf("%w: CGV lists %s without a bookable schedule", ErrShowtimeClosed, isoDate)
+		case state.dates > 0 || !time.Now().Before(deadline):
+			if state.dates > 0 {
+				return fmt.Errorf("%w: %s is outside the dates CGV offers", ErrShowtimeClosed, isoDate)
+			}
+			return fmt.Errorf("%w: target date %s is not selectable", ErrUIContractChanged, isoDate)
+		}
+		if err := adapter.wait(showtimePollInterval); err != nil {
+			return err
 		}
 	}
-	return matchedMarker && text == ""
+}
+
+type dateStripState struct {
+	// dates counts the date buttons the page shows at all.
+	dates    int
+	clicked  bool
+	disabled bool
+}
+
+func (adapter *Adapter) clickDateStripButton(target, now time.Time) (dateStripState, error) {
+	var buttons []struct {
+		Label    string `json:"label"`
+		Disabled bool   `json:"disabled"`
+	}
+	if err := adapter.evaluate(`(() => window.__cinekoQueryAll('button')
+		.map(button => ({
+			label: (button.innerText || button.textContent || '').replace(/\s+/g, ' ').trim(),
+			disabled: Boolean(button.disabled)
+		}))
+		.filter(button => button.label))()`, &buttons); err != nil {
+		return dateStripState{}, fmt.Errorf("read CGV date buttons: %w", err)
+	}
+	var state dateStripState
+	for _, candidate := range buttons {
+		button, isDate := parseDateStripButton(candidate.Label)
+		if !isDate {
+			continue
+		}
+		state.dates++
+		if !button.shows(target, now) {
+			continue
+		}
+		if candidate.Disabled {
+			state.disabled = true
+			continue
+		}
+		clicked, err := adapter.clickButtonExact(normalize(candidate.Label))
+		if err != nil {
+			return dateStripState{}, err
+		}
+		if clicked {
+			state.clicked = true
+			return state, nil
+		}
+	}
+	return state, nil
 }
 
 func (adapter *Adapter) extractSchedules(
 	date string,
 	theater domain.Theater,
 ) ([]scheduleEntry, error) {
-	raw, err := adapter.captureScheduleRows()
+	raw, err := adapter.awaitScheduleRows(theater.SourceKey, date)
 	if err != nil {
 		return nil, err
 	}
 	entries := make([]scheduleEntry, 0, len(raw))
 	for _, row := range raw {
-		if row.Date != date {
-			continue
-		}
 		entry, err := scheduleEntryFromProviderRow(row, theater)
 		if err != nil {
 			return nil, err
@@ -410,6 +521,18 @@ func theaterSourceKey(siteNo string) string { return strings.TrimSpace(siteNo) }
 
 func auditoriumSourceKey(siteNo, auditoriumNo string) string {
 	return strings.Join([]string{theaterSourceKey(siteNo), strings.TrimSpace(auditoriumNo)}, "/")
+}
+
+// showtimeDayPrefix is the part of a showtime source key shared by every
+// showtime of one theater on one date.
+func showtimeDayPrefix(siteNo, date string) string {
+	return theaterSourceKey(siteNo) + "/" + strings.TrimSpace(date) + "/"
+}
+
+// showtimeSiteNo returns the theater part of a showtime source key.
+func showtimeSiteNo(sourceKey string) string {
+	site, _, _ := strings.Cut(strings.TrimSpace(sourceKey), "/")
+	return theaterSourceKey(site)
 }
 
 func showtimeSourceKey(siteNo, date, auditoriumNo, sequence string) string {

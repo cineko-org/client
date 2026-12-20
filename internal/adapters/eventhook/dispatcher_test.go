@@ -41,6 +41,8 @@ func TestConfigureValidatesTargets(t *testing.T) {
 		targetForTest("one", "credentials", "https://user:secret@example.com/hook", "", nil), // #nosec G101 -- validation fixture.
 		targetForTest("one", "insecure", "http://example.com/hook", "", nil),
 		targetForTest("one", "discord incomplete", "https://discord.com/api/webhooks/1", "", nil),
+		targetForTest("one", "discord role name", "https://discord.com/api/webhooks/1/token?mention_role=ops", "", nil),
+		targetForTest("one", "discord short role", "https://discord.com/api/webhooks/1/token?mention_role=123", "", nil),
 		targetForTest("one", "slack incomplete", "https://hooks.slack.com/services/1/2", "", nil),
 	} {
 		if err := dispatcher.Configure([]*clientpb.WebhookTarget{target}); err == nil {
@@ -141,6 +143,58 @@ func TestDispatcherReportsFailuresAndAdapters(t *testing.T) {
 	if err := (slackAdapter{}).Deliver(context.Background(), http.DefaultClient,
 		targetForTest("", "", requestServer.URL, "", nil), eventForTest("", "", "", "done", true)); err != nil {
 		t.Fatalf("Slack Deliver() error = %v", err)
+	}
+}
+
+func TestDiscordMentionsTheRoleNamedInTheHookURL(t *testing.T) {
+	type message struct {
+		Username string `json:"username"`
+		Content  string `json:"content"`
+		Allowed  struct {
+			Parse []string `json:"parse"`
+			Roles []string `json:"roles"`
+		} `json:"allowed_mentions"`
+	}
+	queries, messages := make(chan string, 2), make(chan message, 2)
+	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		var received message
+		_ = json.NewDecoder(request.Body).Decode(&received)
+		queries <- request.URL.RawQuery
+		messages <- received
+		writer.WriteHeader(http.StatusNoContent)
+	}))
+	defer server.Close()
+	const role = "1567761277705650188"
+	event := eventForTest("", "", "", "@everyone done", true)
+	if err := (discordAdapter{}).Deliver(context.Background(), http.DefaultClient,
+		targetForTest("", "", server.URL+"?thread_id=7&mention_role="+role, "", nil), event); err != nil {
+		t.Fatal(err)
+	}
+	query, received := <-queries, <-messages
+	if query != "thread_id=7" {
+		t.Fatalf("Cineko's own parameter reached Discord: %q", query)
+	}
+	if received.Username != "Cineko" || received.Content != "<@&"+role+"> [success] @everyone done" ||
+		len(received.Allowed.Parse) != 0 || len(received.Allowed.Roles) != 1 || received.Allowed.Roles[0] != role {
+		t.Fatalf("mention payload = %+v", received)
+	}
+	if err := (discordAdapter{}).Deliver(context.Background(), http.DefaultClient,
+		targetForTest("", "", server.URL+"?wait=true", "", nil), event); err != nil {
+		t.Fatal(err)
+	}
+	query, received = <-queries, <-messages
+	if query != "wait=true" || received.Content != "[success] @everyone done" || received.Allowed.Roles != nil {
+		t.Fatalf("hook without a role must not mention anyone: %q %+v", query, received)
+	}
+	if endpoint, mentioned := discordEndpoint("://bad"); endpoint != "://bad" || mentioned != "" {
+		t.Fatalf("unparsable URL changed: %q %q", endpoint, mentioned)
+	}
+	dispatcher := New(nil)
+	defer dispatcher.Close()
+	if err := dispatcher.Configure([]*clientpb.WebhookTarget{
+		targetForTest("one", "Discord", "https://discord.com/api/webhooks/1/token?mention_role="+role, "", nil),
+	}); err != nil {
+		t.Fatalf("valid role rejected: %v", err)
 	}
 }
 

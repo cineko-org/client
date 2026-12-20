@@ -20,6 +20,12 @@ func isDevDirectLaunch() bool {
 	return desktopVersion == "dev" && os.Getenv("CINEKO_DEV_DIRECT") == "1"
 }
 
+// usesLocalIdentity reports whether the process starts without a Launcher and
+// keeps its own installation identity in the data directory.
+func usesLocalIdentity() bool {
+	return serverRuntime || isDevDirectLaunch()
+}
+
 func openDesktopStore(
 	ctx context.Context,
 	dataDir string,
@@ -30,7 +36,7 @@ func openDesktopStore(
 		return nil, nil, "", err
 	}
 
-	if isDevDirectLaunch() {
+	if usesLocalIdentity() {
 		clientVersion, err := devDirectClientVersion()
 		if err != nil {
 			_ = store.Close()

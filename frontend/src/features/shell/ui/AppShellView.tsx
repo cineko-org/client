@@ -3,6 +3,8 @@ import { ActionIcon, Alert, AppShell, Box, Center, Divider, Group, Indicator, Lo
 import {
   IconBell,
   IconBookmark,
+  IconChartBar,
+  IconDeviceDesktop,
   IconHome,
   IconLayoutSidebarLeftCollapse,
   IconLayoutSidebarRightCollapse,
@@ -34,9 +36,11 @@ export interface AppShellViewProps {
   onOpenSettings: () => void;
   onDismissFeedback: () => void;
   onRetryConnection: () => void;
+  /** Set by the server build: opens the screen of the browser that runs on the server. */
+  onOpenBrowserView?: () => void;
 }
 
-export type MainSection = 'home' | 'monitors' | 'presets' | 'operations';
+export type MainSection = 'home' | 'monitors' | 'presets' | 'openings' | 'operations';
 
 const feedbackColor = { info: 'blue', success: 'green', warning: 'yellow', error: 'red' } as const;
 
@@ -44,6 +48,7 @@ const navigation = [
   { section: 'home', label: '홈', icon: IconHome },
   { section: 'monitors', label: '예매 찾기', icon: IconRadar },
   { section: 'presets', label: '좌석 프리셋', icon: IconBookmark },
+  { section: 'openings', label: '오픈 통계', icon: IconChartBar },
 	{ section: 'operations', label: '관제', icon: IconActivityHeartbeat },
 ] as const;
 
@@ -130,7 +135,7 @@ export function AppShellView(props: AppShellViewProps) {
   const {
     activeSection, loading, connection, account, soxyStatus, unreadNotices, feedback,
     children, onNavigate,
-    onOpenNotifications, onOpenSettings, onDismissFeedback, onRetryConnection,
+    onOpenNotifications, onOpenSettings, onDismissFeedback, onRetryConnection, onOpenBrowserView,
   } = props;
   const [navigationCollapsed, setNavigationCollapsed] = useState(false);
   return (
@@ -158,6 +163,9 @@ export function AppShellView(props: AppShellViewProps) {
 			  <StatusIndicator label="CGV" state={accountIndicatorState(account)} />
             </Group>
             <Group gap={4} wrap="nowrap">
+              {onOpenBrowserView ? (
+                <IconAction label="원격 브라우저" icon={<IconDeviceDesktop size={19} />} onClick={onOpenBrowserView} />
+              ) : null}
               <Indicator
                 disabled={unreadNotices === 0}
                 label={Math.min(unreadNotices, 9)}

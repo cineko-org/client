@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { create } from '@bufbuild/protobuf';
-import { api, errorMessage, logClientEvent } from '../../api/client';
+import { api, errorMessage, logClientEvent, randomID } from '../../api/client';
 import {
 	AppEventSchema, ResourceSchema, WebUIActionStatusSchema, WebUIAppEventUserRequestSchema, WebUIResourceListSchema,
 	type AppEvent,
@@ -23,7 +23,7 @@ export function useNotifications() {
 
   const showFeedback = useCallback((message: string, options: NotifyOptions = {}) => {
     const tone = options.tone ?? 'info';
-    const id = crypto.randomUUID();
+    const id = randomID();
     setFeedback({ id, message, tone });
     window.clearTimeout(timer.current);
     timer.current = window.setTimeout(() => setFeedback(null), 3600);

@@ -27,6 +27,22 @@ type Proxy struct {
 	Password string
 }
 
+// ErrProxyRequired reports that direct egress is disabled and no proxy is configured.
+var ErrProxyRequired = errors.New("egress proxy is required; direct egress is disabled")
+
+// ManagedSession is one proxy reservation owned by an external controller such as Soxy.
+type ManagedSession struct {
+	Proxy Proxy
+	// Context ends when the reservation is lost. A nil Context follows the
+	// context passed to the provider.
+	Context context.Context
+	// Close returns the reservation to its controller.
+	Close func() error
+}
+
+// ManagedProvider reserves one proxy for the lifetime of a browser task.
+type ManagedProvider func(context.Context, Purpose) (ManagedSession, error)
+
 type Config struct {
 	Proxies []Proxy
 	// ScanProxies is retained for environment compatibility. New callers use
@@ -34,12 +50,20 @@ type Config struct {
 	ScanProxies []Proxy
 	Random      io.Reader
 	Probe       func(context.Context, Proxy) error
+	// Managed leases every task from an external controller. It cannot be
+	// combined with Proxies or ScanProxies.
+	Managed ManagedProvider
+	// RequireProxy rejects a task instead of connecting directly when no proxy
+	// is configured.
+	RequireProxy bool
 }
 
 type Manager struct {
 	proxies           []Proxy
 	legacyScanProxies []Proxy
 	random            io.Reader
+	managed           ManagedProvider
+	requireProxy      bool
 }
 
 func NewFromEnvironment() (*Manager, error) {
@@ -60,6 +84,9 @@ func New(config Config) (*Manager, error) {
 	if err != nil {
 		return nil, err
 	}
+	if config.Managed != nil && len(proxies)+len(legacyScanProxies) > 0 {
+		return nil, errors.New("configure either a managed proxy provider or standard proxies, not both")
+	}
 	if config.Random == nil {
 		config.Random = cryptorand.Reader
 	}
@@ -67,6 +94,8 @@ func New(config Config) (*Manager, error) {
 		proxies:           proxies,
 		legacyScanProxies: legacyScanProxies,
 		random:            config.Random,
+		managed:           config.Managed,
+		requireProxy:      config.RequireProxy,
 	}, nil
 }
 
@@ -162,7 +191,38 @@ func (manager *Manager) Acquire(parent context.Context, purpose Purpose) (*Lease
 		}
 		return newLease(parent, manager.legacyScanProxies[index]), nil
 	}
+	if manager.managed != nil {
+		return manager.acquireManaged(parent, purpose)
+	}
+	if manager.requireProxy {
+		return nil, ErrProxyRequired
+	}
 	return newLease(parent, Proxy{}), nil
+}
+
+func (manager *Manager) acquireManaged(parent context.Context, purpose Purpose) (*Lease, error) {
+	session, err := manager.managed(parent, purpose)
+	if err != nil {
+		return nil, err
+	}
+	release := session.Close
+	if release == nil {
+		release = func() error { return nil }
+	}
+	proxy, err := ParseProxy(session.Proxy.Server)
+	if err != nil {
+		return nil, errors.Join(fmt.Errorf("managed proxy is invalid: %w", err), release())
+	}
+	if session.Proxy.Username != "" {
+		proxy.Username, proxy.Password = session.Proxy.Username, session.Proxy.Password
+	}
+	leaseContext := session.Context
+	if leaseContext == nil {
+		leaseContext = parent
+	}
+	lease := newLease(leaseContext, proxy)
+	lease.release = release
+	return lease, nil
 }
 
 func randomIndex(random io.Reader, size int) (int, error) {
@@ -180,7 +240,9 @@ type Lease struct {
 	proxy     Proxy
 	ctx       context.Context
 	cancel    context.CancelCauseFunc
+	release   func() error
 	closeOnce sync.Once
+	closeErr  error
 }
 
 func newLease(parent context.Context, proxy Proxy) *Lease {
@@ -201,6 +263,9 @@ func (lease *Lease) Proxy() *Proxy {
 func (lease *Lease) Close() error {
 	lease.closeOnce.Do(func() {
 		lease.cancel(nil)
+		if lease.release != nil {
+			lease.closeErr = lease.release()
+		}
 	})
-	return nil
+	return lease.closeErr
 }

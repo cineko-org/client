@@ -9,6 +9,7 @@ import { NotificationDrawerView } from '../features/notifications/ui/Notificatio
 import { useNotifications } from '../features/notifications/useNotifications';
 import { usePresets } from '../features/presets/usePresets';
 import { useReservations } from '../features/reservations/useReservations';
+import { useServerRuntime } from '../features/application/useServerRuntime';
 import { useNetworkSettings } from '../features/settings/useNetworkSettings';
 import { useHookSettings } from '../features/settings/useHookSettings';
 import { AppShellView } from '../features/shell/ui/AppShellView';
@@ -29,6 +30,7 @@ function CinekoApplication() {
 	const application = useApplicationState(notifications.notify, notifications.load);
   const goToMonitors = useCallback(() => navigate({ name: 'monitors' }), [navigate]);
   const goToPresets = useCallback(() => navigate({ name: 'presets' }), [navigate]);
+  const serverRuntime = useServerRuntime();
   const network = useNetworkSettings(route.name === 'settings', notifications.notify);
   const hooks = useHookSettings(route.name === 'settings', notifications.notify);
   const presets = usePresets(
@@ -61,6 +63,7 @@ function CinekoApplication() {
         onOpenSettings={openSettings}
         onDismissFeedback={notifications.dismissFeedback}
         onRetryConnection={application.retryConnection}
+        onOpenBrowserView={serverRuntime.openBrowserView}
       >
         <AppRoutes
           route={route}
@@ -70,6 +73,7 @@ function CinekoApplication() {
           reservations={reservations}
           network={network}
           hooks={hooks}
+          serverRuntime={serverRuntime}
           onNavigate={navigate}
           onMonitors={goToMonitors}
           onPresets={goToPresets}

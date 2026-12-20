@@ -179,3 +179,107 @@ func TestRandomIndexErrors(t *testing.T) {
 		t.Fatalf("randomIndex(error) = %v", err)
 	}
 }
+
+func TestManagerRequiresProxyWhenDirectEgressIsDisabled(t *testing.T) {
+	t.Parallel()
+	manager, err := New(Config{RequireProxy: true})
+	if err != nil {
+		t.Fatalf("New(require proxy) error = %v", err)
+	}
+	if _, err := manager.Acquire(context.Background(), PurposeSession); !errors.Is(err, ErrProxyRequired) {
+		t.Fatalf("Acquire(no proxy) error = %v, want ErrProxyRequired", err)
+	}
+}
+
+func TestManagerRejectsManagedProviderWithStandardProxies(t *testing.T) {
+	t.Parallel()
+	provider := func(context.Context, Purpose) (ManagedSession, error) { return ManagedSession{}, nil }
+	_, err := New(Config{Managed: provider, Proxies: []Proxy{{Server: "http://127.0.0.1:11001"}}})
+	if err == nil {
+		t.Fatal("New(managed provider with standard proxies) error = nil")
+	}
+}
+
+func TestManagerLeasesManagedProxy(t *testing.T) {
+	t.Parallel()
+	reservation, lose := context.WithCancel(context.Background())
+	defer lose()
+	var purposes []Purpose
+	released := 0
+	manager, err := New(Config{RequireProxy: true, Managed: func(_ context.Context, purpose Purpose) (ManagedSession, error) {
+		purposes = append(purposes, purpose)
+		return ManagedSession{
+			Proxy:   Proxy{Server: "http://10.0.0.7:11001/", Username: "alpha", Password: "one"},
+			Context: reservation,
+			Close:   func() error { released++; return errors.New("release failed") },
+		}, nil
+	}})
+	if err != nil {
+		t.Fatalf("New(managed) error = %v", err)
+	}
+	lease, err := manager.Acquire(context.Background(), PurposeSession)
+	if err != nil {
+		t.Fatalf("Acquire(managed) error = %v", err)
+	}
+	want := Proxy{Server: "http://10.0.0.7:11001", Username: "alpha", Password: "one"}
+	if proxy := lease.Proxy(); proxy == nil || *proxy != want {
+		t.Fatalf("managed proxy = %+v, want %+v", proxy, want)
+	}
+	lose()
+	if lease.Context().Err() == nil {
+		t.Fatal("lease context survived the lost reservation")
+	}
+	if err := lease.Close(); err == nil || err.Error() != "release failed" {
+		t.Fatalf("Close() error = %v, want the release failure", err)
+	}
+	if err := lease.Close(); err == nil || released != 1 {
+		t.Fatalf("second Close() error = %v after %d releases, want one release", err, released)
+	}
+	if !reflect.DeepEqual(purposes, []Purpose{PurposeSession}) {
+		t.Fatalf("provider purposes = %v", purposes)
+	}
+}
+
+func TestManagerManagedProviderBoundaries(t *testing.T) {
+	t.Parallel()
+	providerErr := errors.New("no capacity")
+	failing, err := New(Config{Managed: func(context.Context, Purpose) (ManagedSession, error) {
+		return ManagedSession{}, providerErr
+	}})
+	if err != nil {
+		t.Fatalf("New(failing provider) error = %v", err)
+	}
+	if _, err := failing.Acquire(context.Background(), PurposeScan); !errors.Is(err, providerErr) {
+		t.Fatalf("Acquire(failing provider) error = %v", err)
+	}
+
+	released := false
+	invalid, err := New(Config{Managed: func(context.Context, Purpose) (ManagedSession, error) {
+		return ManagedSession{Proxy: Proxy{Server: "ftp://10.0.0.7:21"}, Close: func() error { released = true; return nil }}, nil
+	}})
+	if err != nil {
+		t.Fatalf("New(invalid provider) error = %v", err)
+	}
+	if _, err := invalid.Acquire(context.Background(), PurposeScan); err == nil || !released {
+		t.Fatalf("Acquire(invalid managed proxy) error = %v, released = %t", err, released)
+	}
+
+	parent, cancel := context.WithCancel(context.Background())
+	bare, err := New(Config{Managed: func(context.Context, Purpose) (ManagedSession, error) {
+		return ManagedSession{Proxy: Proxy{Server: "socks5://10.0.0.7:11002"}}, nil
+	}})
+	if err != nil {
+		t.Fatalf("New(bare provider) error = %v", err)
+	}
+	lease, err := bare.Acquire(parent, PurposeScan)
+	if err != nil {
+		t.Fatalf("Acquire(bare provider) error = %v", err)
+	}
+	cancel()
+	if lease.Context().Err() == nil {
+		t.Fatal("lease without a reservation context ignored its parent")
+	}
+	if err := lease.Close(); err != nil {
+		t.Fatalf("Close(bare provider) error = %v", err)
+	}
+}

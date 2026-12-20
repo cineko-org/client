@@ -1,7 +1,8 @@
 import { fromJson, toJson, type JsonValue, type Message } from '@bufbuild/protobuf';
 import type { GenMessage } from '@bufbuild/protobuf/codegenv2';
 import { APIErrorResponseSchema, WebUISeatMapResponseSchema, type WebUISeatMapResponse } from './proto';
-import type { DesktopBridge } from './desktop';
+import type { DesktopBridge, SettingsBridge } from './desktop';
+import { isServerRuntime, serverBridge, watchServerEvent } from './server';
 
 const requestIDHeader = 'X-Request-Id';
 
@@ -41,6 +42,19 @@ function rawError(error: unknown): string {
 export function createRequestID(): string {
 	if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') return crypto.randomUUID();
 	return `${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`;
+}
+
+/**
+ * Returns a random UUID. Browsers expose crypto.randomUUID only on HTTPS and
+ * localhost, and the server build is also opened over plain HTTP on a LAN.
+ */
+export function randomID(): string {
+	if (typeof crypto.randomUUID === 'function') return crypto.randomUUID();
+	const bytes = crypto.getRandomValues(new Uint8Array(16));
+	bytes[6] = (bytes[6] & 0x0f) | 0x40;
+	bytes[8] = (bytes[8] & 0x3f) | 0x80;
+	const hex = [...bytes].map((value) => value.toString(16).padStart(2, '0')).join('');
+	return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
 }
 
 /** Emits the same JSON event shape to Wails' terminal logger and web console. */
@@ -208,7 +222,16 @@ export function watchProtoEvent<Response extends Message>(
 			onError(new Error('Cineko가 올바르지 않은 좌석 배치 상태를 보냈습니다.'));
 		}
 	});
+	// The server announces a finished watch. Without this the closed stream
+	// would arrive as an error and EventSource would reconnect.
+	let ended = false;
+	source.addEventListener(`${eventType}.end`, () => {
+		ended = true;
+		source.close();
+		finish(200);
+	});
 	source.addEventListener('error', () => {
+		if (ended) return;
 		const error = new Error('Cineko 좌석 배치 연결이 끊어졌습니다.');
 		finish(0, error);
 		onError(error);
@@ -275,6 +298,19 @@ export function isRevisionConflict(error: unknown): boolean {
 
 export function desktopBridge(): DesktopBridge | null {
 	return window.go?.main?.DesktopApp ?? null;
+}
+
+/** Returns the settings calls of the running build: Wails bindings or the server's HTTP API. */
+export function settingsBridge(): SettingsBridge | null {
+	return desktopBridge() ?? serverBridge();
+}
+
+/** Subscribes to stored-data changes over Wails events or the server change stream. */
+export function watchDataChanged(callback: () => void): (() => void) | undefined {
+	const eventsOn = window.runtime?.EventsOn;
+	if (eventsOn) return eventsOn('data:changed', callback);
+	if (isServerRuntime() && typeof EventSource === 'function') return watchServerEvent('data:changed', callback);
+	return undefined;
 }
 
 export function errorMessage(error: unknown): string {

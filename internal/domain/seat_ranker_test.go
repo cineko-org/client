@@ -149,3 +149,105 @@ func TestSortGroupsBreaksEqualScoresBySeatLabel(t *testing.T) {
 		t.Fatalf("sorted labels = %v, want %v", got, want)
 	}
 }
+
+// seatRow builds one row from a pattern: '-' is a free seat, 'x' a taken
+// seat, '|' an aisle and '_' a number the hall skips.
+func seatRow(pattern string) (SeatMap, []LiveSeat) {
+	seats := make([]Seat, 0, len(pattern))
+	live := make([]LiveSeat, 0, len(pattern))
+	number := 0
+	for _, mark := range pattern {
+		switch mark {
+		case '|':
+			seats[len(seats)-1].RightAisle = true
+			continue
+		case '_':
+			number++
+			continue
+		}
+		number++
+		label := "A" + string(rune('0'+number))
+		seats = append(seats, Seat{
+			Label: label, Row: "A", Number: number, X: float64(number) / 10, Y: .55,
+			LeftAisle: len(seats) > 0 && seats[len(seats)-1].RightAisle,
+		})
+		live = append(live, LiveSeat{Label: label, Available: mark == '-'})
+	}
+	return SeatMap{Seats: seats}, live
+}
+
+func groupLabels(group SeatGroup) string {
+	labels := ""
+	for _, seat := range group.Seats {
+		labels += seat.Label
+	}
+	return labels
+}
+
+func TestSeatRankerPutsGroupsThatStrandASeatLast(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name       string
+		row        string
+		count      int
+		candidates []string
+		wantOrder  []string
+		stranding  []string
+	}{
+		{
+			name: "three seats in a run of five", row: "-----", count: 3,
+			wantOrder: []string{"A3A4A5", "A1A2A3", "A2A3A4"}, stranding: []string{"A2A3A4"},
+		},
+		{
+			name: "a run one seat longer than the party has no clean choice", row: "x----x", count: 3,
+			wantOrder: []string{"A3A4A5", "A2A3A4"},
+		},
+		{
+			name: "one seat in a run of three", row: "---", count: 1,
+			wantOrder: []string{"A3", "A1", "A2"}, stranding: []string{"A2"},
+		},
+		{
+			name: "one seat in a run of two", row: "--x", count: 1,
+			wantOrder: []string{"A2", "A1"},
+		},
+		{
+			name: "an aisle ends the run", row: "--|---", count: 2,
+			wantOrder: []string{"A4A5", "A3A4", "A1A2"},
+		},
+		{
+			name: "a skipped number ends the run", row: "--_---", count: 2,
+			wantOrder: []string{"A4A5", "A5A6", "A1A2"},
+		},
+		{
+			name: "free seats outside the candidates still count", row: "-----", count: 3,
+			candidates: []string{"A2", "A3", "A4"},
+			wantOrder:  []string{"A2A3A4"}, stranding: []string{"A2A3A4"},
+		},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+			seatMap, live := seatRow(test.row)
+			groups, err := (SeatRanker{}).Rank(seatMap, live, test.count, SeatPreference{
+				CandidateSeats: test.candidates, Adjacency: SeatAdjacencyRequired,
+			})
+			if err != nil {
+				t.Fatalf("Rank() error = %v", err)
+			}
+			var order, stranding []string
+			for _, group := range groups {
+				order = append(order, groupLabels(group))
+				if group.LeavesLoneSeat {
+					stranding = append(stranding, groupLabels(group))
+				}
+			}
+			if !slices.Equal(order, test.wantOrder) {
+				t.Errorf("order = %v, want %v", order, test.wantOrder)
+			}
+			if !slices.Equal(stranding, test.stranding) {
+				t.Errorf("groups that strand a seat = %v, want %v", stranding, test.stranding)
+			}
+		})
+	}
+}

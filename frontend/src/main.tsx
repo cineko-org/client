@@ -4,6 +4,7 @@ import 'dayjs/locale/ko';
 
 import { createRoot } from 'react-dom/client';
 import { App } from './app/App';
+import { installSignInRecovery } from './api/server';
 
 const pretendard = new FontFace(
   'Pretendard Variable',
@@ -12,6 +13,8 @@ const pretendard = new FontFace(
 );
 document.fonts.add(pretendard);
 void pretendard.load();
+
+installSignInRecovery(window);
 
 const root = document.getElementById('root');
 if (!root) throw new Error('Cineko root element is missing');

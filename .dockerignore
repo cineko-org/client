@@ -1,0 +1,12 @@
+.git
+.github
+.env
+secrets
+build/bin
+build/release
+frontend/node_modules
+frontend/storybook-static
+frontend/coverage
+frontend/wailsjs
+*.log
+.DS_Store

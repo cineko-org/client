@@ -1,14 +1,21 @@
 import { fromJson, toJson, type JsonValue, type Message } from '@bufbuild/protobuf';
 import type { GenMessage } from '@bufbuild/protobuf/codegenv2';
 
-export interface DesktopBridge {
+/** Settings calls shared by the Wails window and the HTTP server build. */
+export interface SettingsBridge {
 	GetScannerSettings?(): Promise<string>;
 	SaveScannerSettings?(input: string): Promise<string>;
-	GetNetworkSettings(): Promise<string>;
-	SaveNetworkSettings(input: string): Promise<string>;
+	/** Absent in the server build, where Soxy owns the booking egress. */
+	GetNetworkSettings?(): Promise<string>;
+	SaveNetworkSettings?(input: string): Promise<string>;
 	GetHookSettings(): Promise<string>;
 	SaveHookSettings(input: string): Promise<string>;
 	GetUserID(): Promise<string>;
+}
+
+export interface DesktopBridge extends SettingsBridge {
+	GetNetworkSettings(): Promise<string>;
+	SaveNetworkSettings(input: string): Promise<string>;
 	RecordClientLog(payload: string): Promise<void>;
 	WatchSeatMap(auditoriumId: string): Promise<void>;
 	StopSeatMapWatch(): Promise<void>;

@@ -47,7 +47,7 @@ export const EmptySeatMap: Story = {
 };
 
 export const Reservations: Story = {
-  render: () => <Canvas><ReservationListView reservations={reservations} cancelId={null} cancelling={false} onReviewCancellation={noop} onCancelRequest={noop} onConfirmCancellation={noop} /></Canvas>,
+  render: () => <Canvas><ReservationListView reservations={reservations} cancelId={null} monitors={[]} cancelling={false} onRemove={noop} onReviewCancellation={noop} onCancelRequest={noop} onConfirmCancellation={noop} /></Canvas>,
 };
 
 export const OpeningSchedule: Story = {

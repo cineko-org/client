@@ -105,14 +105,15 @@ func Stats(root string, query Query) (Statistics, error) {
 
 func addSummaryStats(statistics *Statistics, summary Summary) {
 	statistics.Captured++
-	if strings.EqualFold(summary.Outcome, "blocked") {
+	switch {
+	case strings.EqualFold(summary.Outcome, "blocked"):
 		statistics.Blocked++
-	} else if strings.EqualFold(summary.Outcome, "canceled") {
+	case strings.EqualFold(summary.Outcome, "canceled"):
 		statistics.Canceled++
 		if summary.Status > 0 && isCGVURL(summary.URL) {
 			statistics.ProviderSent++
 		}
-	} else if isCGVURL(summary.URL) {
+	case isCGVURL(summary.URL):
 		statistics.ProviderSent++
 	}
 	if strings.EqualFold(summary.Outcome, "failed") || summary.Status >= 400 {

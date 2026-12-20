@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { create } from '@bufbuild/protobuf';
-import { desktopBridge, errorMessage } from '../../api/client';
+import { errorMessage, settingsBridge } from '../../api/client';
 import { decodeDesktopProto, encodeDesktopProto } from '../../api/desktop';
 import { DirectNetworkSchema, NetworkSettingsSchema, type NetworkSettings } from '../../api/proto';
 import type { Notify } from '../../components/core/feedback';
@@ -13,9 +13,10 @@ type NetworkPhase = 'unavailable' | 'idle' | 'loading' | 'ready' | 'load_error' 
 interface NetworkState { phase: NetworkPhase; settings: NetworkSettings }
 
 export function useNetworkSettings(opened: boolean, notify: Notify) {
-  const bridge = desktopBridge();
+  const bridge = settingsBridge();
+  const available = Boolean(bridge?.GetNetworkSettings && bridge?.SaveNetworkSettings);
   const [state, setState] = useState<NetworkState>(() => ({
-    phase: bridge ? 'idle' : 'unavailable',
+    phase: available ? 'idle' : 'unavailable',
     settings: create(NetworkSettingsSchema, { mode: { case: 'direct', value: create(DirectNetworkSchema) } }),
   }));
   const [form, updateForm] = useState<NetworkForm>(networkForm());
@@ -27,7 +28,7 @@ export function useNetworkSettings(opened: boolean, notify: Notify) {
     : state.phase === 'saving' || state.phase === 'save_error' ? 'ready' : state.phase;
 
   const load = useCallback(async () => {
-    if (!bridge) {
+    if (!bridge?.GetNetworkSettings) {
       setState((current) => ({ ...current, phase: 'unavailable' }));
       return;
     }
@@ -57,7 +58,7 @@ export function useNetworkSettings(opened: boolean, notify: Notify) {
   }, [load, opened]);
 
   const save = useCallback(async (next: NetworkForm = form) => {
-    if (!bridge) {
+    if (!bridge?.SaveNetworkSettings) {
       notify('데스크톱 앱에서만 연결 설정을 저장할 수 있습니다.', { tone: 'error' });
       return false;
     }
@@ -85,6 +86,6 @@ export function useNetworkSettings(opened: boolean, notify: Notify) {
     } finally { release(); }
   }, [bridge, form, loadState, notify, saving, start]);
 
-  return { bridgeAvailable: Boolean(bridge), settings: state.settings, form, setForm, loadState, saving, load, save,
+  return { bridgeAvailable: available, settings: state.settings, form, setForm, loadState, saving, load, save,
     indicatorState: networkIndicatorState(state.settings, loadState, saving, state.phase === 'save_error') };
 }

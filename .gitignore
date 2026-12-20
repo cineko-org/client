@@ -8,6 +8,8 @@
 /frontend/package.json.md5
 /node_modules/
 /.cineko/
+/.env
+/secrets/
 *.log
 .DS_Store
 **/AGENTS.md

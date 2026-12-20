@@ -31,7 +31,13 @@ type bookingDialogAction struct {
 	Kind   string
 	Button string
 	Err    error
+	// Passive marks a dialog that needs no answer: the page it belongs to is
+	// about to be replaced, so the wait continues as if it were not there.
+	Passive bool
 }
+
+// theaterPickerMarkers are the tab labels that identify CGV's theater list.
+var theaterPickerMarkers = []string{"지역별", "특별관", "추천"}
 
 // waitForSeatSelectionPage treats the rendered seat page and a modal dialog as
 // competing states. A showtime may open the seat page directly or may first
@@ -62,8 +68,7 @@ func (adapter *Adapter) waitForSeatSelectionPage(ctx context.Context) error {
 			)
 			return err
 		}
-		if state.Dialog.Visible {
-			action := classifyBookingDialog(state.Dialog)
+		if action, blocking := blockingBookingDialog(state.Dialog); blocking {
 			if action.Err != nil {
 				logging.Error(ctx, "cgv.booking.popup.blocked",
 					"event", "cgv.booking.popup.blocked",
@@ -147,22 +152,43 @@ func (adapter *Adapter) waitForSeatSelectionPage(ctx context.Context) error {
 			return nil
 		}
 		if !time.Now().Before(deadline) {
-			err := fmt.Errorf("%w: timed out waiting for CGV seat selection page", ErrUIContractChanged)
-			logging.Error(ctx, "cgv.booking.page.failed",
-				"event", "cgv.booking.page.failed", "scenario", "seat_selection",
-				"operation", "wait_for_seat_page", "outcome", "failed",
-				"phase", "seat-selection-ready",
-				"route", state.Path,
-				"popup_actions", popupActions,
-				"duration_ms", browserDurationMs(started),
-				"error", err.Error(),
-			)
-			return err
+			return adapter.seatPageTimeout(ctx, state, popupActions, started)
 		}
 		if err := waitForBookingPagePoll(ctx); err != nil {
 			return err
 		}
 	}
+}
+
+// blockingBookingDialog returns the dialog that must be answered before the
+// seat page can appear. The theater list can still be open when the showtime
+// is clicked. It goes away with the schedule page, so it is waited out like a
+// page that has not rendered yet; a visible dialog is never reported ready.
+func blockingBookingDialog(dialog bookingDialog) (bookingDialogAction, bool) {
+	if !dialog.Visible {
+		return bookingDialogAction{}, false
+	}
+	action := classifyBookingDialog(dialog)
+	return action, !action.Passive
+}
+
+func (adapter *Adapter) seatPageTimeout(
+	ctx context.Context,
+	state bookingPageState,
+	popupActions int,
+	started time.Time,
+) error {
+	err := fmt.Errorf("%w: timed out waiting for CGV seat selection page", ErrUIContractChanged)
+	logging.Error(ctx, "cgv.booking.page.failed",
+		"event", "cgv.booking.page.failed", "scenario", "seat_selection",
+		"operation", "wait_for_seat_page", "outcome", "failed",
+		"phase", "seat-selection-ready",
+		"route", state.Path,
+		"popup_actions", popupActions,
+		"duration_ms", browserDurationMs(started),
+		"error", err.Error(),
+	)
+	return err
 }
 
 func waitForBookingPagePoll(ctx context.Context) error {
@@ -243,14 +269,32 @@ func classifyBookingDialog(dialog bookingDialog) bookingDialogAction {
 			return bookingDialogAction{Kind: "screenx-four-side-notice", Button: "확인"}
 		}
 		return bookingDialogAction{Kind: "screenx-four-side-notice", Err: fmt.Errorf("%w: SCREENX notice has no confirmation action", ErrUIContractChanged)}
+	case strings.Contains(text, "곧 영화가 시작되는 일정"):
+		// Seen on 2026-12-20 when a watched showtime was minutes from its start:
+		// a refund-rule warning with 취소 and 확인, where 확인 keeps booking.
+		if hasButton("확인") {
+			return bookingDialogAction{Kind: "starting-soon-notice", Button: "확인"}
+		}
+		return bookingDialogAction{Kind: "starting-soon-notice", Err: fmt.Errorf("%w: starting-soon notice has no confirmation action", ErrUIContractChanged)}
 	case strings.Contains(text, "결제 전 확인해 주세요"):
 		if hasButton("결제하기") {
 			return bookingDialogAction{Kind: "payment-confirmation", Button: "결제하기"}
 		}
 		return bookingDialogAction{Kind: "payment-confirmation", Err: fmt.Errorf("%w: payment confirmation has no payment action", ErrUIContractChanged)}
+	case isTheaterPicker(text):
+		return bookingDialogAction{Kind: "theater-picker", Passive: true}
 	default:
 		return bookingDialogAction{Kind: "unknown", Err: fmt.Errorf("%w: unrecognized booking popup", ErrUIContractChanged)}
 	}
+}
+
+func isTheaterPicker(text string) bool {
+	for _, marker := range theaterPickerMarkers {
+		if !strings.Contains(text, marker) {
+			return false
+		}
+	}
+	return true
 }
 
 func (adapter *Adapter) invokeCurrentDialogReactHandler(label string) (bool, error) {

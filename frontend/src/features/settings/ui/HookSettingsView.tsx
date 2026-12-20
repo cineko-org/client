@@ -21,7 +21,7 @@ interface HookSettingsViewProps {
 const destinationGuides = {
   discord: {
     placeholder: 'https://discord.com/api/webhooks/…',
-    instructions: 'Discord 서버 설정 → 연동 → 웹후크에서 새 웹후크를 만든 뒤 “웹후크 URL 복사”를 누르세요.',
+    instructions: 'Discord 서버 설정 → 연동 → 웹후크에서 새 웹후크를 만든 뒤 “웹후크 URL 복사”를 누르세요. 휴대폰 푸시를 받으려면 URL 끝에 ?mention_role=역할ID 를 붙여 그 역할을 멘션하게 하세요.',
     href: 'https://support.discord.com/hc/en-us/articles/228383668-Intro-to-Webhooks',
     linkLabel: 'Discord 웹후크 안내 열기',
   },

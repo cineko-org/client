@@ -15,6 +15,11 @@ import (
 
 const seatMapEventType = "cineko.seat-map"
 
+// seatMapEndEventType closes a watch that finished. EventSource reports every
+// closed stream as an error, so without it a delivered seat map would look
+// like a lost connection.
+const seatMapEndEventType = seatMapEventType + ".end"
+
 type seatMapWatcher interface {
 	WatchSeatMap(context.Context, string, func(*seatmappb.Resolution) error) error
 }
@@ -60,7 +65,12 @@ func (server *Server) watchAuditoriumSeatMap(writer http.ResponseWriter, request
 		flusher.Flush()
 		return nil
 	})
-	if err != nil && !started && !errors.Is(err, context.Canceled) {
+	if err == nil {
+		_, _ = fmt.Fprintf(writer, "event: %s\ndata: {}\n\n", seatMapEndEventType)
+		flusher.Flush()
+		return
+	}
+	if !started && !errors.Is(err, context.Canceled) {
 		writer.Header().Del("Content-Type")
 		writer.Header().Del("Cache-Control")
 		writer.Header().Del("X-Accel-Buffering")

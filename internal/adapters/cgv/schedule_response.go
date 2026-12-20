@@ -17,6 +17,7 @@ const (
 	// These are the CGV response paths that carry the provider showtime tuple.
 	scheduleResponsePath     = "/api/v1/booking/searchMovScnInfo"
 	maxScheduleResponseBytes = 8 << 20
+	scheduleResponseTimeout  = 5 * time.Second
 	maximumProviderClockHour = 47
 )
 
@@ -27,6 +28,10 @@ type capturedProviderResponse struct {
 	status int
 	body   []byte
 	err    error
+	// site and date name the schedule the request asked for. They are empty
+	// when the request did not say.
+	site string
+	date string
 }
 
 type providerScheduleRow struct {
@@ -54,7 +59,11 @@ func (adapter *Adapter) captureProviderResponse(response playwright.Response) {
 	if !ok || path != scheduleResponsePath {
 		return
 	}
-	captured := capturedProviderResponse{path: path, status: response.Status()}
+	site, date, whole := scheduleRequestScope(response.URL())
+	if !whole {
+		return
+	}
+	captured := capturedProviderResponse{path: path, status: response.Status(), site: site, date: date}
 	if captured.status < 200 || captured.status > 299 {
 		captured.err = providerHTTPError(captured.status)
 	} else {
@@ -69,24 +78,59 @@ func (adapter *Adapter) captureProviderResponse(response playwright.Response) {
 	adapter.scheduleResponseMu.Unlock()
 }
 
+// scheduleRequestScope reads which theater and date a schedule request asked
+// for. whole is false for the request the seat page sends: it names one
+// auditorium and answers with that auditorium's showtimes only.
+func scheduleRequestScope(rawURL string) (site, date string, whole bool) {
+	parsed, err := url.Parse(rawURL)
+	if err != nil {
+		return "", "", true
+	}
+	query := parsed.Query()
+	if strings.TrimSpace(query.Get("scnsNo")) != "" {
+		return "", "", false
+	}
+	date, _ = canonicalProviderDate(query.Get("scnYmd"))
+	return strings.TrimSpace(query.Get("siteNo")), date, true
+}
+
+// resetScheduleResponses forgets the schedules of the page that is being
+// left, so a later read only sees what the next page loads.
 func (adapter *Adapter) resetScheduleResponses() {
 	adapter.scheduleResponseMu.Lock()
 	adapter.providerResponses = nil
 	adapter.scheduleResponseMu.Unlock()
 }
 
-func (adapter *Adapter) captureScheduleRows() ([]providerScheduleRow, error) {
+// awaitScheduleRows gives CGV's schedule response time to arrive. Choosing a
+// date starts the request, and on a slow host or proxy it is still in flight
+// when the fixed pause after the click ends.
+func (adapter *Adapter) awaitScheduleRows(site, date string) ([]providerScheduleRow, error) {
+	deadline := time.Now().Add(scheduleResponseTimeout)
+	for {
+		rows, err := adapter.captureScheduleRows(site, date)
+		if !errors.Is(err, errScheduleResponseMissing) || !time.Now().Before(deadline) {
+			return rows, err
+		}
+		if err := adapter.wait(showtimePollInterval); err != nil {
+			return nil, err
+		}
+	}
+}
+
+// captureScheduleRows returns the newest schedule CGV sent for the theater
+// and date since the page was opened. CGV sends one when the theater is
+// chosen and one for each date that is then chosen, but none when the chosen
+// date is the one already showing, so the responses are kept and looked up by
+// date instead of being read once after a click. An empty site matches any
+// theater.
+func (adapter *Adapter) captureScheduleRows(site, date string) ([]providerScheduleRow, error) {
 	adapter.scheduleResponseMu.Lock()
 	captures := append([]capturedProviderResponse(nil), adapter.providerResponses...)
-	adapter.providerResponses = nil
 	adapter.scheduleResponseMu.Unlock()
-	if len(captures) == 0 {
-		return nil, errScheduleResponseMissing
-	}
-	var rows []providerScheduleRow
-	seen := make(map[string]struct{})
-	for _, captured := range captures {
-		if captured.path != scheduleResponsePath {
+	for index := len(captures) - 1; index >= 0; index-- {
+		captured := captures[index]
+		if captured.date != "" && captured.date != date || captured.site != "" && site != "" && captured.site != site {
 			continue
 		}
 		if captured.err != nil {
@@ -96,7 +140,12 @@ func (adapter *Adapter) captureScheduleRows() ([]providerScheduleRow, error) {
 		if err != nil {
 			return nil, err
 		}
+		var rows []providerScheduleRow
+		seen := make(map[string]struct{})
 		for _, row := range parsed {
+			if row.Date != date || site != "" && row.SiteNo != site {
+				continue
+			}
 			key := showtimeSourceKey(row.SiteNo, row.Date, row.AuditoriumNo, row.Sequence)
 			if _, exists := seen[key]; exists {
 				continue
@@ -104,11 +153,11 @@ func (adapter *Adapter) captureScheduleRows() ([]providerScheduleRow, error) {
 			seen[key] = struct{}{}
 			rows = append(rows, row)
 		}
+		if len(rows) > 0 {
+			return rows, nil
+		}
 	}
-	if len(rows) == 0 {
-		return nil, errScheduleResponseMissing
-	}
-	return rows, nil
+	return nil, errScheduleResponseMissing
 }
 
 func providerResponsePath(rawURL string) (string, bool) {

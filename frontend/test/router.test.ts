@@ -14,6 +14,7 @@ describe('application routes', () => {
     [{ name: 'preset-new' }, 'presets'],
     [{ name: 'preset-edit', presetId: 'preset' }, 'presets'],
 		[{ name: 'operations' }, 'operations'],
+		[{ name: 'openings' }, 'openings'],
     [{ name: 'settings' }, null],
   ])('maps $name to its main section', (route, section) => {
     expect(routeSection(route)).toBe(section);

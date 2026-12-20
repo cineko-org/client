@@ -10,6 +10,10 @@ import (
 type SeatGroup struct {
 	Seats []Seat
 	Score float64
+	// LeavesLoneSeat reports that taking the group leaves exactly one free
+	// seat beside it, although its run of free seats has a place for the party
+	// that leaves none. CGV refuses such a choice, so these groups rank last.
+	LeavesLoneSeat bool
 }
 
 type SeatRanker struct{}
@@ -35,38 +39,46 @@ func (SeatRanker) Rank(
 		candidates[label] = struct{}{}
 	}
 	rows := make(map[string][]Seat)
+	eligible := make(map[string][]Seat)
 	for _, seat := range seatMap.Seats {
+		rows[seat.Row] = append(rows[seat.Row], seat)
 		_, candidate := candidates[seat.Label]
 		if available[seat.Label] && (len(candidates) == 0 || candidate) {
-			rows[seat.Row] = append(rows[seat.Row], seat)
+			eligible[seat.Row] = append(eligible[seat.Row], seat)
 		}
 	}
 
-	groups := consecutiveGroups(rows, count, preference)
-	sortGroups(groups)
-	return groups, nil
-}
-
-func consecutiveGroups(rows map[string][]Seat, count int, preference SeatPreference) []SeatGroup {
 	var groups []SeatGroup
-	for _, row := range rows {
-		sort.Slice(row, func(i, j int) bool { return row[i].Number < row[j].Number })
+	for name, row := range eligible {
+		whole := rows[name]
+		sortByNumber(row)
+		sortByNumber(whole)
 		for start := 0; start+count <= len(row); start++ {
 			candidate := row[start : start+count]
 			if !consecutive(candidate) {
 				continue
 			}
+			left, right := freeSeatsBeside(whole, available, candidate)
 			groups = append(groups, SeatGroup{
-				Seats: append([]Seat(nil), candidate...),
-				Score: scoreGroup(candidate, preference),
+				Seats:          append([]Seat(nil), candidate...),
+				Score:          scoreGroup(candidate, preference),
+				LeavesLoneSeat: leavesLoneSeat(left, right),
 			})
 		}
 	}
-	return groups
+	sortGroups(groups)
+	return groups, nil
+}
+
+func sortByNumber(seats []Seat) {
+	sort.Slice(seats, func(i, j int) bool { return seats[i].Number < seats[j].Number })
 }
 
 func sortGroups(groups []SeatGroup) {
 	sort.Slice(groups, func(i, j int) bool {
+		if groups[i].LeavesLoneSeat != groups[j].LeavesLoneSeat {
+			return groups[j].LeavesLoneSeat
+		}
 		if groups[i].Score == groups[j].Score {
 			return groups[i].Seats[0].Label < groups[j].Seats[0].Label
 		}
@@ -76,12 +88,39 @@ func sortGroups(groups []SeatGroup) {
 
 func consecutive(seats []Seat) bool {
 	for index := 1; index < len(seats); index++ {
-		previous, current := seats[index-1], seats[index]
-		if current.Number != previous.Number+1 || previous.RightAisle || current.LeftAisle {
+		if !adjacent(seats[index-1], seats[index]) {
 			return false
 		}
 	}
 	return true
+}
+
+func adjacent(previous, current Seat) bool {
+	return current.Number == previous.Number+1 && !previous.RightAisle && !current.LeftAisle
+}
+
+// freeSeatsBeside counts the free seats that continue the group on each side
+// of its row, up to the first taken seat, aisle or gap in the numbering. The
+// row holds every seat of the row in number order.
+func freeSeatsBeside(row []Seat, available map[string]bool, group []Seat) (left, right int) {
+	first := slices.IndexFunc(row, func(seat Seat) bool { return seat.Label == group[0].Label })
+	last := first + len(group) - 1
+	for index := first; index > 0 && available[row[index-1].Label] && adjacent(row[index-1], row[index]); index-- {
+		left++
+	}
+	for index := last; index+1 < len(row) && available[row[index+1].Label] && adjacent(row[index], row[index+1]); index++ {
+		right++
+	}
+	return left, right
+}
+
+// leavesLoneSeat applies CGV's rule against stranding a seat. Measured on the
+// Yongsan IMAX hall on 2026-12-20: CGV blocks a choice that leaves one free
+// seat between the chosen seats and a taken seat or an aisle, but only while
+// the same run of free seats has a choice that leaves none. A run one seat
+// longer than the party has no such choice, so every group in it is allowed.
+func leavesLoneSeat(left, right int) bool {
+	return (left == 1 || right == 1) && left+right != 1
 }
 
 func scoreGroup(seats []Seat, preference SeatPreference) float64 {

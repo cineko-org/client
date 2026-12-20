@@ -4,6 +4,7 @@ import { reservationStatus } from '../api/resources';
 import { HomePage } from './HomePage';
 import { MonitorDetailPageView } from '../features/monitors/ui/MonitorDetailPageView';
 import { useApplicationState } from '../features/application/useApplicationState';
+import { useServerRuntime } from '../features/application/useServerRuntime';
 import { useMonitors } from '../features/monitors/useMonitors';
 import { monitorPresentation, runtimeCanStart } from '../features/monitors/runtime';
 import { usePresets } from '../features/presets/usePresets';
@@ -12,6 +13,7 @@ import { useNetworkSettings } from '../features/settings/useNetworkSettings';
 import { useHookSettings } from '../features/settings/useHookSettings';
 import { MonitorEditorPage } from './pages/MonitorEditorPage';
 import { MonitorsPage } from './pages/MonitorsPage';
+import { OpeningsPage } from './pages/OpeningsPage';
 import { OperationsPage } from './pages/OperationsPage';
 import { PresetEditorPage } from './pages/PresetEditorPage';
 import { PresetsPage } from './pages/PresetsPage';
@@ -27,13 +29,14 @@ interface AppRoutesProps {
   reservations: ReturnType<typeof useReservations>;
   network: ReturnType<typeof useNetworkSettings>;
   hooks: ReturnType<typeof useHookSettings>;
+  serverRuntime: ReturnType<typeof useServerRuntime>;
   onNavigate: (route: Route) => void;
   onMonitors: () => void;
   onPresets: () => void;
 }
 
 export function AppRoutes({
-  route, application, monitors, presets, reservations, network, hooks,
+  route, application, monitors, presets, reservations, network, hooks, serverRuntime,
   onNavigate, onMonitors, onPresets,
 }: AppRoutesProps) {
   const monitoringRuntime = application.runtime;
@@ -54,6 +57,8 @@ export function AppRoutes({
   switch (route.name) {
 	case 'operations':
 		return <OperationsPage />;
+    case 'openings':
+      return <OpeningsPage catalog={catalog} presets={presets.presets} />;
     case 'monitors':
       return (
         <MonitorsPage
@@ -72,6 +77,9 @@ export function AppRoutes({
           }}
           reservations={{
             reservations: reservations.reservations,
+            monitors: reservations.monitors,
+            onOpenPayment: serverRuntime.openBrowserView,
+            onRemove: reservations.remove,
             cancelId: reservations.cancelId,
             cancelling: reservations.cancelling,
             onReviewCancellation: reservations.reviewCancellation,
@@ -161,7 +169,16 @@ export function AppRoutes({
           onChange={network.setForm}
           onReload={() => void network.load()}
           onSave={() => void network.save()}
-          onAuthenticate={() => void application.openAuthentication()}
+          onAuthenticate={() => {
+            // The login window opens on the server, so show its screen with the same click.
+            serverRuntime.openBrowserView?.();
+            void application.openAuthentication();
+          }}
+          serverRuntime={serverRuntime.active ? {
+            bookingEgress: serverRuntime.bookingEgress,
+            onOpenBrowserView: serverRuntime.openBrowserView,
+            onSoxySaved: () => void serverRuntime.reload(),
+          } : undefined}
           hookAvailable={hooks.available}
           hookForms={hooks.forms}
           hookLoadState={hooks.loadState}

@@ -17,6 +17,8 @@ func TestClassifyBookingDialog(t *testing.T) {
 		kind   string
 		button string
 		err    error
+		// passive dialogs are waited out instead of answered.
+		passive bool
 	}{
 		{
 			name: "four-side SCREENX notice",
@@ -24,6 +26,19 @@ func TestClassifyBookingDialog(t *testing.T) {
 				Text:    "세계 최초 4면 상영관입니다. *4면 SCREENX는 영화명에 표기됩니다. 확인",
 				Buttons: []string{"확인"}},
 			kind: "screenx-four-side-notice", button: "확인",
+		},
+		{
+			name: "showtime starting soon",
+			dialog: bookingDialog{Visible: true,
+				Text:    "선택하신 시간은 곧 영화가 시작되는 일정입니다. 취소/환불 규정을 확인 후 예매해 주세요. 예매를 계속 진행하시겠습니까? 취소 확인",
+				Buttons: []string{"취소", "확인"}},
+			kind: "starting-soon-notice", button: "확인",
+		},
+		{
+			name: "starting-soon notice changed its action",
+			dialog: bookingDialog{Visible: true,
+				Text: "곧 영화가 시작되는 일정입니다.", Buttons: []string{"닫기"}},
+			kind: "starting-soon-notice", err: ErrUIContractChanged,
 		},
 		{
 			name: "payment confirmation",
@@ -51,6 +66,13 @@ func TestClassifyBookingDialog(t *testing.T) {
 			kind: "non-member-booking", button: "비회원 예매",
 		},
 		{
+			name: "theater list left open behind the showtime click",
+			dialog: bookingDialog{Visible: true,
+				Text:    "닫기 지역별특별관 검색 추천 서울(28) 경기(48) 전체 (28) 강남 강변 용산아이파크몰 닫기",
+				Buttons: []string{"닫기", "지역별", "특별관", "추천", "서울(28)", "용산아이파크몰", "닫기"}},
+			kind: "theater-picker", passive: true,
+		},
+		{
 			name: "unknown is never confirmed",
 			dialog: bookingDialog{Visible: true,
 				Text: "새로운 공급자 메시지", Buttons: []string{"확인"}},
@@ -66,7 +88,7 @@ func TestClassifyBookingDialog(t *testing.T) {
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
 			action := classifyBookingDialog(test.dialog)
-			if action.Kind != test.kind || action.Button != test.button {
+			if action.Kind != test.kind || action.Button != test.button || action.Passive != test.passive {
 				t.Fatalf("classifyBookingDialog() = %+v, want kind=%q button=%q", action, test.kind, test.button)
 			}
 			if test.err == nil && action.Err != nil {

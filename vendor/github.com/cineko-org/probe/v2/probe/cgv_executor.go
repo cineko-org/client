@@ -176,7 +176,10 @@ func (session *ScheduleSession) CaptureWeekdays(
 type ScheduleCycle struct {
 	Window  time.Duration
 	MovieNo string
-	Publish func(*observationpb.Capture) error
+	// SelectDates, when set, receives the listed provider dates (YYYY-MM-DD)
+	// after the weekday filter and returns those to read in this cycle.
+	SelectDates func([]string) []string
+	Publish     func(*observationpb.Capture) error
 }
 
 func (session *ScheduleSession) CaptureWeekdayCycle(
@@ -224,7 +227,7 @@ func (executor *CGVExecutor) captureScheduleWeekdayCycleInBrowser(
 	}
 	var result []*observationpb.Capture
 	err = cycleBrowser.CaptureScheduleWeekdayCycle(ctx, scheduleTheater(schedule.GetTheater()), weekdays, cgv.ScheduleCycle{
-		Window: cycle.Window, MovieNo: cycle.MovieNo,
+		Window: cycle.Window, MovieNo: cycle.MovieNo, SelectDates: cycle.SelectDates,
 		Publish: func(value cgv.ScheduleCapture) error {
 			capture, err := executor.convertCapture(value, location)
 			if err != nil {

@@ -8,9 +8,10 @@ export type Route =
   | { name: 'preset-new' }
   | { name: 'preset-edit'; presetId: string }
 	| { name: 'operations' }
+  | { name: 'openings' }
   | { name: 'settings' };
 
-export type MainSection = 'home' | 'monitors' | 'presets' | 'operations';
+export type MainSection = 'home' | 'monitors' | 'presets' | 'openings' | 'operations';
 
 export const homeRoute: Route = { name: 'home' };
 
@@ -29,6 +30,8 @@ export function routeSection(route: Route): MainSection | null {
       return 'presets';
 		case 'operations':
 			return 'operations';
+    case 'openings':
+      return 'openings';
     case 'settings':
       return null;
   }

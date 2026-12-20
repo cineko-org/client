@@ -135,3 +135,85 @@ func TestBrowserShowtimeServiceClockSelection(t *testing.T) {
 		})
 	}
 }
+
+// cgvScheduleRows mirrors CGV's schedule list: one group per auditorium under
+// the film. Only an ordinary auditorium's button names the auditorium itself.
+const cgvScheduleRows = `<script>window.pressed = '';</script><div class="accordion_container"><h2>오디세이</h2><div class="accordionContent">
+ <div class="screenInfo_contentWrap"><h3 class="screenInfo_title">IMAX관<span>IMAX LASER 2D</span></h3>
+  <ul><li><button onclick="window.pressed='IMAX관'">25:00- 28:02 31/624석</button></li></ul></div>
+ <div class="screenInfo_contentWrap"><h3 class="screenInfo_title">2D</h3>
+  <ul><li><button onclick="window.pressed='16관'">25:00- 28:02 142/142석 16관 (Laser)</button></li></ul></div>
+</div></div>`
+
+func TestShowtimeButtonIsChosenByItsAuditoriumWhenTwoShareTheClock(t *testing.T) {
+	if testing.Short() {
+		t.Skip("launches installed Chromium with local HTML only")
+	}
+	adapter, err := NewAdapter(t.Context(), localBrowserTestConfig(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer adapter.Close()
+	for _, test := range []struct {
+		auditoriumNo, auditorium string
+		pressed                  bool
+	}{
+		{"018", "IMAX관", true},
+		{"016", "16관", true},
+		{"006", "6관", false}, // "16관" is not this auditorium
+	} {
+		t.Run(test.auditorium, func(t *testing.T) {
+			if err := adapter.page.SetContent(cgvScheduleRows); err != nil {
+				t.Fatal(err)
+			}
+			entry, err := scheduleEntryFromProviderRow(providerScheduleRow{
+				SiteNo: "0013", MovieNo: "30001323", MovieTitle: "오디세이",
+				AuditoriumNo: test.auditoriumNo, AuditoriumName: test.auditorium, Sequence: "6",
+				Date: "2026-09-10", StartClock: "2500", EndClock: "2802",
+			}, domain.Theater{ID: "theater", Name: "용산아이파크몰"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			clicked, err := adapter.clickExactShowtime(entry.Showtime)
+			if err != nil || clicked != test.pressed {
+				t.Fatalf("clickExactShowtime() = %v, %v; want %v", clicked, err, test.pressed)
+			}
+			pressed, err := adapter.page.Evaluate("window.pressed")
+			if want := map[bool]string{true: test.auditorium}[test.pressed]; err != nil || pressed != want {
+				t.Fatalf("pressed button = %q (error %v), want %q", pressed, err, want)
+			}
+		})
+	}
+}
+
+func TestSeatPageShowtimeIsReadFromTheChosenChip(t *testing.T) {
+	if testing.Short() {
+		t.Skip("launches installed Chromium with local HTML only")
+	}
+	adapter, err := NewAdapter(t.Context(), localBrowserTestConfig(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer adapter.Close()
+	s := overnightShowtime(t)
+	// The seat page lists every showtime of the auditorium and marks one.
+	const page = `<main>오디세이 용산아이파크몰 IMAX관 2026-09-10
+		<button aria-pressed="%t">21:40- 24:42</button><button aria-pressed="%t">25:00- 28:02</button>
+		<button aria-pressed="true">일반</button></main>`
+	for name, test := range map[string]struct {
+		earlier, requested bool
+		valid              bool
+	}{
+		"requested showtime is the chosen one": {false, true, true},
+		"another showtime is the chosen one":   {true, false, false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			if err := adapter.page.SetContent(fmt.Sprintf(page, test.earlier, test.requested)); err != nil {
+				t.Fatal(err)
+			}
+			if err := adapter.verifySeatPageShowtime(s); (err == nil) != test.valid {
+				t.Fatalf("verifySeatPageShowtime() error = %v, want valid=%t", err, test.valid)
+			}
+		})
+	}
+}

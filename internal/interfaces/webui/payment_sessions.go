@@ -3,18 +3,47 @@ package webui
 import (
 	"context"
 	"errors"
+	"fmt"
 	"time"
 
 	clientpb "github.com/cineko-org/contracts/v3/gen/go/cineko/client"
 )
 
-const paymentSessionTTL = 15 * time.Minute
+const (
+	// paymentSessionTTL is how long the payment browser stays open.
+	paymentSessionTTL = 15 * time.Minute
+	// seatHoldWindow is how long CGV keeps confirmed seats for an account that
+	// has not reached the payment page. On 2026-12-20 a hold on the IMAX hall
+	// lapsed between 5 and 6.5 minutes after it was made.
+	seatHoldWindow = 5 * time.Minute
+	// unattendedHoldLimit is when a hold nobody has looked at is given up. It
+	// lies past the longest hold measured, so CGV has released the seats.
+	unattendedHoldLimit = 7 * time.Minute
+	// maxUnattendedHolds is how many holds in a row a monitor may lose to an
+	// absent person before it stops. Without the bound it would take the same
+	// seats again as soon as CGV frees them, for as long as nobody answers.
+	maxUnattendedHolds = 2
+	// unattendedStopReason marks a monitor that stopped for that reason.
+	unattendedStopReason = "payment_unattended"
+)
 
 type paymentSession struct {
 	automation    Automation
 	reservationID string
 	userID        string
+	heldAt        time.Time
 	timer         *time.Timer
+	holdTimer     *time.Timer
+}
+
+// SetPaymentAttendance tells the server how to learn whether a person has
+// opened the payment window. With it, a hold nobody opened is released after
+// unattendedHoldLimit and its monitor resumes. Without it the server cannot
+// rule out a payment in progress and keeps the window for paymentSessionTTL.
+func (server *Server) SetPaymentAttendance(seenSince func(since time.Time) bool) {
+	server.paymentMu.Lock()
+	server.paymentAttendance = seenSince
+	server.paymentMu.Unlock()
 }
 
 type paymentRetention interface {
@@ -44,6 +73,7 @@ func (server *Server) retainPaymentSession(
 	}
 	session := &paymentSession{
 		automation: automation, reservationID: reservation.GetId(), userID: reservation.GetUserId(),
+		heldAt: server.clock.Now(),
 	}
 	server.paymentMu.Lock()
 	if server.paymentSessions == nil {
@@ -54,6 +84,11 @@ func (server *Server) retainPaymentSession(
 	session.timer = time.AfterFunc(paymentSessionTTL, func() {
 		server.expirePaymentSession(monitorID, session)
 	})
+	if server.paymentAttendance != nil {
+		session.holdTimer = time.AfterFunc(unattendedHoldLimit, func() {
+			server.releaseUnattendedHold(monitorID, session)
+		})
+	}
 	server.paymentMu.Unlock()
 	closePaymentSession(previous)
 	server.watchPaymentFailure(monitorID, session)
@@ -104,6 +139,7 @@ func (server *Server) hasPaymentSession(monitorID string) bool {
 }
 
 func (server *Server) abandonPaymentSession(ctx context.Context, monitorID string) (bool, error) {
+	server.forgetUnattendedHolds(monitorID)
 	session := server.removePaymentSession(monitorID, nil)
 	if session == nil {
 		job, err := server.repository.GetMonitor(ctx, monitorID)
@@ -125,6 +161,7 @@ func (server *Server) expirePaymentSession(monitorID string, expected *paymentSe
 	if session == nil {
 		return
 	}
+	server.forgetUnattendedHolds(monitorID)
 	closePaymentSession(session)
 	server.signalExecutionAvailable()
 	ctx := server.rootContext
@@ -140,6 +177,57 @@ func (server *Server) expirePaymentSession(monitorID string, expected *paymentSe
 	server.addEvent(appWarningEvent(
 		session.userID, "payment.expired", "결제 대기 시간이 끝났습니다. CGV 예매 내역을 확인한 뒤 다시 실행하세요.",
 	))
+}
+
+// releaseUnattendedHold gives up a hold nobody opened the payment window for.
+// No payment can have started, so the monitor goes straight back to watching
+// instead of waiting for a person to confirm the outcome. After
+// maxUnattendedHolds such holds in a row the monitor stops.
+func (server *Server) releaseUnattendedHold(monitorID string, expected *paymentSession) {
+	server.paymentMu.Lock()
+	attendance := server.paymentAttendance
+	server.paymentMu.Unlock()
+	if attendance == nil || attendance(expected.heldAt) {
+		return
+	}
+	session := server.removePaymentSession(monitorID, expected)
+	if session == nil {
+		return
+	}
+	closePaymentSession(session)
+	state := pendingMonitorState()
+	message := "결제 화면을 쓰지 않아 CGV가 좌석을 풀었습니다. 같은 조건으로 다시 찾습니다."
+	if server.countUnattendedHold(monitorID) >= maxUnattendedHolds {
+		server.forgetUnattendedHolds(monitorID)
+		state = stoppedMonitorState(unattendedStopReason)
+		message = fmt.Sprintf("좌석을 %d번 잡았지만 결제 화면을 쓰지 않아 예매 찾기를 멈췄습니다. 다시 켜면 이어서 찾습니다.", maxUnattendedHolds)
+	}
+	ctx := server.lifetimeContext()
+	if err := server.finishPaymentAttempt(ctx, monitorID, session, state); err != nil {
+		server.recordMaintenanceFailure("payment-unattended:"+monitorID, err)
+		server.refreshBookingDemand(ctx)
+		return
+	}
+	server.refreshBookingDemand(ctx)
+	server.addEvent(appWarningEvent(session.userID, "payment.expired", message))
+}
+
+func (server *Server) countUnattendedHold(monitorID string) int {
+	server.paymentMu.Lock()
+	defer server.paymentMu.Unlock()
+	if server.unattendedHolds == nil {
+		server.unattendedHolds = make(map[string]int)
+	}
+	server.unattendedHolds[monitorID]++
+	return server.unattendedHolds[monitorID]
+}
+
+// forgetUnattendedHolds starts the count over once a person has dealt with
+// the monitor's payment window.
+func (server *Server) forgetUnattendedHolds(monitorID string) {
+	server.paymentMu.Lock()
+	delete(server.unattendedHolds, monitorID)
+	server.paymentMu.Unlock()
 }
 
 func (server *Server) finishPaymentAttempt(
@@ -162,7 +250,7 @@ func (server *Server) finishPaymentAttempt(
 	monitor := job.GetMonitor()
 	if monitor != nil && (monitor.GetState().GetTriggered() != nil || monitor.GetState().GetPaymentUnknown() != nil) &&
 		monitor.GetReservationId() == session.reservationID {
-		if monitorState.GetPending() != nil {
+		if monitorState.GetPaymentUnknown() == nil {
 			monitor.SetReservationId("")
 		}
 		monitor.SetState(monitorState)
@@ -213,6 +301,10 @@ func pendingMonitorState() *clientpb.MonitorState {
 	return clientpb.MonitorState_builder{Pending: clientpb.MonitorPending_builder{}.Build()}.Build()
 }
 
+func stoppedMonitorState(reason string) *clientpb.MonitorState {
+	return clientpb.MonitorState_builder{Stopped: clientpb.MonitorStopped_builder{Reason: &reason}.Build()}.Build()
+}
+
 func paymentUnknownState() *clientpb.MonitorState {
 	return clientpb.MonitorState_builder{PaymentUnknown: clientpb.MonitorPaymentUnknown_builder{}.Build()}.Build()
 }
@@ -223,6 +315,9 @@ func closePaymentSession(session *paymentSession) {
 	}
 	if session.timer != nil {
 		session.timer.Stop()
+	}
+	if session.holdTimer != nil {
+		session.holdTimer.Stop()
 	}
 	if session.automation != nil {
 		session.automation.Close()
