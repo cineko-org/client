@@ -18,6 +18,34 @@ type openingJournalFake struct {
 	loadErr error
 	putErr  error
 	puts    []OpeningHistory
+
+	baseline        OpeningBaseline
+	baselineLoadErr error
+	baselinePutErr  error
+	baselinePuts    []OpeningBaseline
+}
+
+func (journal *openingJournalFake) LoadOpeningBaseline(context.Context) (OpeningBaseline, error) {
+	return journal.baseline, journal.baselineLoadErr
+}
+
+func (journal *openingJournalFake) PutOpeningBaseline(_ context.Context, baseline OpeningBaseline) error {
+	journal.baselinePuts = append(journal.baselinePuts, baseline)
+	if journal.baselinePutErr != nil {
+		return journal.baselinePutErr
+	}
+	journal.baseline = baseline
+	return nil
+}
+
+// restarted is the journal as the next run finds it: what this run last
+// wrote, and nothing it only held in memory.
+func (journal *openingJournalFake) restarted() *openingJournalFake {
+	next := &openingJournalFake{loaded: journal.loaded, baseline: journal.baseline}
+	if len(journal.puts) > 0 && journal.putErr == nil {
+		next.loaded = journal.last()
+	}
+	return next
 }
 
 func (journal *openingJournalFake) LoadOpeningHistory(context.Context) (OpeningHistory, error) {

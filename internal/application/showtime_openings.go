@@ -29,6 +29,10 @@ const (
 	openingRetention = 365 * 24 * time.Hour
 	// recentOpeningsShown bounds the openings listed for one auditorium.
 	recentOpeningsShown = 20
+	// openingBaselineInterval is the longest a run goes without writing its
+	// baseline while it reads schedules. A crash loses at most this much of
+	// it, which only widens the windows of showtimes listed across the crash.
+	openingBaselineInterval = time.Minute
 	// MaxSurveyTheaters bounds the theaters read in full for the statistics.
 	// Each adds about six schedule requests to every 30-second scan cycle.
 	MaxSurveyTheaters = 4
@@ -67,10 +71,13 @@ type OpeningHistory struct {
 	Openings         []Opening `json:"openings"`
 }
 
-// OpeningJournal keeps the opening history across restarts.
+// OpeningJournal keeps the opening history and baseline across restarts.
 type OpeningJournal interface {
 	LoadOpeningHistory(context.Context) (OpeningHistory, error)
 	PutOpeningHistory(context.Context, OpeningHistory) error
+	// LoadOpeningBaseline returns the zero baseline when none was written.
+	LoadOpeningBaseline(context.Context) (OpeningBaseline, error)
+	PutOpeningBaseline(context.Context, OpeningBaseline) error
 }
 
 // ScheduleScan describes one pass of the schedule scanner over a theater: it
@@ -135,6 +142,12 @@ type ShowtimeOpenings struct {
 	// scans holds the last finished scan of each theater and movie in this
 	// run.
 	scans map[string]ScheduleScan
+	// known, read and scans start from the baseline of the run before, and
+	// baselineChanged tells whether they changed since it was last written.
+	baselineChanged bool
+	// baselineWritten is when the baseline was last written or a write
+	// failed.
+	baselineWritten time.Time
 }
 
 // NewShowtimeOpenings returns a recorder that keeps its history in journal.
@@ -146,22 +159,29 @@ func NewShowtimeOpenings(journal OpeningJournal, now func() time.Time) *Showtime
 	}
 }
 
-// Load reads the history kept by earlier runs. Until it succeeds nothing is
-// recorded, so a journal that cannot be read is never overwritten.
+// Load reads the history and baseline kept by earlier runs. Until it
+// succeeds nothing is recorded, so a journal or baseline that cannot be read
+// is never overwritten.
 func (openings *ShowtimeOpenings) Load(ctx context.Context) error {
 	history, err := openings.journal.LoadOpeningHistory(ctx)
 	if err != nil {
 		return fmt.Errorf("load showtime openings: %w", err)
 	}
+	baseline, err := openings.journal.LoadOpeningBaseline(ctx)
+	if err != nil {
+		return fmt.Errorf("load showtime opening baseline: %w", err)
+	}
 	openings.mu.Lock()
 	defer openings.mu.Unlock()
 	openings.history = history
+	openings.restore(baseline)
+	openings.prune(openings.now())
 	openings.loaded = true
 	return nil
 }
 
 // Observe records the showtimes of a read of one theater date that no
-// earlier read in this run has listed.
+// earlier read has listed, in this run or in the baseline of the run before.
 func (openings *ShowtimeOpenings) Observe(ctx context.Context, scan ScheduleScan, capture *observationpb.Capture) error {
 	if capture == nil || capture.GetTargetDate() == nil {
 		return nil
@@ -179,11 +199,12 @@ func (openings *ShowtimeOpenings) Observe(ctx context.Context, scan ScheduleScan
 	}
 	if !capture.GetComplete() {
 		openings.markUnread(key)
-		return nil
+		return openings.writeBaselineWhenDue(ctx)
 	}
 	previousRead, readBefore := openings.read[key]
 	previousScan, scannedBefore := openings.scans[scan.key()]
 	openings.read[key] = seen
+	openings.baselineChanged = true
 	openings.prune(seen)
 	changed := false
 	if openings.history.TrackingSince.IsZero() {
@@ -212,9 +233,9 @@ func (openings *ShowtimeOpenings) Observe(ctx context.Context, scan ScheduleScan
 		changed = true
 	}
 	if !changed {
-		return nil
+		return openings.writeBaselineWhenDue(ctx)
 	}
-	return openings.journal.PutOpeningHistory(ctx, openings.retained(seen))
+	return openings.writeHistory(ctx, seen)
 }
 
 // markUnread notes a listed date that could not be read. Whatever the read
@@ -222,6 +243,7 @@ func (openings *ShowtimeOpenings) Observe(ctx context.Context, scan ScheduleScan
 func (openings *ShowtimeOpenings) markUnread(key string) {
 	if _, readBefore := openings.read[key]; !readBefore {
 		openings.read[key] = time.Time{}
+		openings.baselineChanged = true
 	}
 }
 
@@ -230,6 +252,7 @@ func (openings *ShowtimeOpenings) markUnread(key string) {
 func (openings *ShowtimeOpenings) FinishScan(scan ScheduleScan) {
 	openings.mu.Lock()
 	openings.scans[scan.key()] = scan
+	openings.baselineChanged = true
 	openings.mu.Unlock()
 }
 
@@ -276,7 +299,7 @@ func (openings *ShowtimeOpenings) SetSurveyTheaters(ctx context.Context, theater
 	}
 	previous := openings.history.SurveyTheaterIDs
 	openings.history.SurveyTheaterIDs = chosen
-	if err := openings.journal.PutOpeningHistory(ctx, openings.retained(openings.now())); err != nil {
+	if err := openings.writeHistory(ctx, openings.now()); err != nil {
 		openings.history.SurveyTheaterIDs = previous
 		return err
 	}
@@ -302,6 +325,7 @@ func (openings *ShowtimeOpenings) prune(now time.Time) {
 			delete(openings.read, key)
 		}
 	}
+	openings.baselineChanged = true
 }
 
 // retained drops openings past the retention and returns a copy of the

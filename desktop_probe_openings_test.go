@@ -21,6 +21,14 @@ func (*openingJournalStub) LoadOpeningHistory(context.Context) (application.Open
 	return application.OpeningHistory{}, nil
 }
 
+func (*openingJournalStub) LoadOpeningBaseline(context.Context) (application.OpeningBaseline, error) {
+	return application.OpeningBaseline{}, nil
+}
+
+func (*openingJournalStub) PutOpeningBaseline(context.Context, application.OpeningBaseline) error {
+	return nil
+}
+
 func (journal *openingJournalStub) PutOpeningHistory(context.Context, application.OpeningHistory) error {
 	journal.puts++
 	return journal.putErr

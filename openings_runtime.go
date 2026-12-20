@@ -55,6 +55,15 @@ func loadShowtimeOpenings(ctx context.Context, store openingStore) *application.
 	return openings
 }
 
+// saveOpeningBaseline writes what the scanner saw since the baseline was
+// last written, so a clean restart loses none of it.
+func saveOpeningBaseline(ctx context.Context, openings *application.ShowtimeOpenings) {
+	if err := openings.SaveBaseline(ctx); err != nil {
+		logging.ErrorUnexpected(ctx, "scanner.openings.baseline.save.failed", "schedule_collection", "save_opening_baseline",
+			"opening baseline written on shutdown", "the next run dates showtimes from an older baseline", err)
+	}
+}
+
 // surveyTheaterSetter keeps only theaters of the catalog in the survey.
 func surveyTheaterSetter(openings *application.ShowtimeOpenings, store openingStore) func(context.Context, []string) error {
 	return func(ctx context.Context, theaterIDs []string) error {
