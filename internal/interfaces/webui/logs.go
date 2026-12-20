@@ -105,6 +105,7 @@ func (server *Server) networkLogs(writer http.ResponseWriter, request *http.Requ
 		server.writeAPIError(writer, request, http.StatusInternalServerError, "network_logs_unavailable", "network captures could not be read", true)
 		return
 	}
+	entries = withoutRefreshedRejections(entries, server.loginConfirmedAt())
 	var statistics networkcapture.Statistics
 	if server.networkStatistics != nil {
 		statistics = server.networkStatistics()
