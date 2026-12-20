@@ -26,12 +26,11 @@ import (
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
-// LegacyUserID owns the records a single-user Cineko wrote before it served
-// several people. No signed-in person has this id; MigrateLegacyOwner gives
-// the records to one.
+// LegacyUserID owned the records of a single-user Cineko, before it served
+// several people. Such records, and records without an owner, belong to
+// nobody: no signed-in person may have this id, so nobody sees them.
 const LegacyUserID = "local"
 
-const localUserID = LegacyUserID
 const scheduleBootstrapRetryInterval = 5 * time.Minute
 
 // Store is the durable Client database. Every record remains a generated
@@ -44,7 +43,6 @@ type Store struct {
 	mu sync.RWMutex
 
 	root                string
-	settings            *clientpb.Resource
 	userSettings        map[string]*clientpb.Resource
 	resources           map[string]map[string]*clientpb.Resource
 	catalog             *catalogpb.CatalogIndex
@@ -104,9 +102,6 @@ func (store *Store) OnChange(listener func(owner string)) {
 }
 
 func (store *Store) load() error {
-	if err := store.loadSettings(); err != nil {
-		return err
-	}
 	if err := store.loadCatalog(); err != nil {
 		return err
 	}
@@ -120,17 +115,6 @@ func (store *Store) load() error {
 		return err
 	}
 	return store.reconcilePosterURLs()
-}
-
-func (store *Store) loadSettings() error {
-	store.settings = &clientpb.Resource{}
-	if err := readProto(filepath.Join(store.root, "settings.json"), &store.settings); err != nil {
-		return fmt.Errorf("load local settings: %w", err)
-	}
-	if store.settings.GetSettings() == nil {
-		store.settings = nil
-	}
-	return nil
 }
 
 func (store *Store) loadCatalog() error {
@@ -297,23 +281,10 @@ func (store *Store) signalChanged(owner string) {
 	}
 }
 
-// GetSettings reads the settings of the legacy single user.
-func (store *Store) GetSettings(ctx context.Context, output *clientpb.Settings) (int64, error) {
-	return store.GetUserSettings(ctx, LegacyUserID, output)
-}
-
-// PutSettings replaces the settings of the legacy single user.
-func (store *Store) PutSettings(ctx context.Context, input *clientpb.Settings, expectedRevision int64) error {
-	return store.PutUserSettings(ctx, LegacyUserID, input, expectedRevision)
-}
-
-// userSettingsPath is where userID's settings live. The legacy user keeps
-// the file a single-user Cineko wrote; everyone else has a file named after
-// a digest of their id, which may hold any character.
+// userSettingsPath is where userID's settings live: a file named after a
+// digest of their id, which may hold any character. The state/settings.json
+// of a single-user Cineko, or its settings.json.migrated, is never read.
 func (store *Store) userSettingsPath(userID string) string {
-	if userID == LegacyUserID {
-		return filepath.Join(store.root, "settings.json")
-	}
 	digest := sha256.Sum256([]byte("user-settings\x00" + userID))
 	return filepath.Join(store.root, "users", hex.EncodeToString(digest[:]), "settings.json")
 }
@@ -321,9 +292,6 @@ func (store *Store) userSettingsPath(userID string) string {
 // userSettingsLocked returns userID's stored settings, nil when there are
 // none. store.mu must be held for writing.
 func (store *Store) userSettingsLocked(userID string) (*clientpb.Resource, error) {
-	if userID == LegacyUserID {
-		return store.settings, nil
-	}
 	if value, loaded := store.userSettings[userID]; loaded {
 		return value, nil
 	}
@@ -395,17 +363,9 @@ func (store *Store) PutUserSettings(_ context.Context, userID string, input *cli
 	if err := writeProtoAtomic(store.userSettingsPath(userID), value); err != nil {
 		return err
 	}
-	store.setUserSettingsLocked(userID, value)
+	store.userSettings[userID] = value
 	store.signalChanged(userID)
 	return nil
-}
-
-func (store *Store) setUserSettingsLocked(userID string, value *clientpb.Resource) {
-	if userID == LegacyUserID {
-		store.settings = value
-		return
-	}
-	store.userSettings[userID] = value
 }
 
 func (store *Store) GetCatalog(context.Context) (*catalogpb.CatalogIndex, error) {
@@ -919,7 +879,7 @@ func (store *Store) get(_ context.Context, kind, id, owner string) (*clientpb.Re
 }
 
 // list returns userID's records, newest first. Records of nobody, or of
-// the legacy user before migration, belong to no signed-in person.
+// LegacyUserID, belong to no signed-in person.
 func (store *Store) list(_ context.Context, kind, userID string) ([]*clientpb.Resource, error) {
 	userID = strings.TrimSpace(userID)
 	if userID == "" {
