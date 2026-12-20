@@ -1,5 +1,12 @@
 # Changelog
 
+## [2.9.0](https://github.com/cineko-org/client/compare/v2.8.10...v2.9.0) (2026-12-20)
+
+
+### Features
+
+* run the client as a Docker local server ([#73](https://github.com/cineko-org/client/issues/73)) ([6320a59](https://github.com/cineko-org/client/commit/6320a59c72661eb63a33d52db5259e8127f1de42))
+
 ## [2.8.10](https://github.com/cineko-org/client/compare/v2.8.9...v2.8.10) (2026-09-09)
 
 
