@@ -281,3 +281,27 @@ func TestBaselineWritesAreBounded(t *testing.T) {
 		t.Fatalf("baseline writes = %d, want one try in the interval", got-puts)
 	}
 }
+
+func TestTheBaselineListsScansInOrder(t *testing.T) {
+	t.Parallel()
+	now := time.Date(2026, 12, 20, 5, 0, 0, 0, time.UTC)
+	journal := &openingJournalFake{}
+	openings := loadedOpenings(t, journal, &now)
+	for _, scan := range []ScheduleScan{
+		{TheaterID: "b", MovieNo: "1", StartedAt: now},
+		{TheaterID: "a", MovieNo: "2", StartedAt: now},
+		{TheaterID: "a", MovieNo: "1", StartedAt: now},
+	} {
+		openings.FinishScan(scan)
+	}
+	if err := openings.SaveBaseline(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	var got []string
+	for _, scan := range journal.baseline.Scans {
+		got = append(got, scan.TheaterID+"/"+scan.MovieNo)
+	}
+	if want := []string{"a/1", "a/2", "b/1"}; !slices.Equal(got, want) {
+		t.Fatalf("kept scans = %v, want %v", got, want)
+	}
+}
