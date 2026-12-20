@@ -1,12 +1,5 @@
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { installSignInRecovery, type SignInHost } from '../src/api/server';
-
-function markServerRuntime() {
-	const marker = document.createElement('meta');
-	marker.name = 'cineko-runtime';
-	marker.content = 'server';
-	document.head.append(marker);
-}
 
 function host(status: number) {
 	const stored = new Map<string, string>();
@@ -20,13 +13,8 @@ function host(status: number) {
 	return { value, reload, fetchMock };
 }
 
-afterEach(() => {
-	document.head.querySelectorAll('meta[name="cineko-runtime"]').forEach((marker) => marker.remove());
-});
-
 describe('installSignInRecovery', () => {
 	it('reloads once for 401 answers within the pause', async () => {
-		markServerRuntime();
 		const { value, reload, fetchMock } = host(401);
 		let clock = 1_000_000;
 		installSignInRecovery(value, () => clock);
@@ -41,17 +29,8 @@ describe('installSignInRecovery', () => {
 	});
 
 	it('leaves other answers alone', async () => {
-		markServerRuntime();
 		const { value, reload } = host(403);
 		installSignInRecovery(value);
-		await value.fetch('/api/state');
-		expect(reload).not.toHaveBeenCalled();
-	});
-
-	it('does nothing outside the server build', async () => {
-		const { value, reload, fetchMock } = host(401);
-		installSignInRecovery(value);
-		expect(value.fetch).toBe(fetchMock);
 		await value.fetch('/api/state');
 		expect(reload).not.toHaveBeenCalled();
 	});

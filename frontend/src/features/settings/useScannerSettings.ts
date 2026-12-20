@@ -13,7 +13,6 @@ function scannerError(error: unknown): string {
 
 export function useScannerSettings() {
   const bridge = settingsBridge();
-  const available = Boolean(bridge?.GetScannerSettings && bridge?.SaveScannerSettings);
   const [form, updateForm] = useState<ScannerForm>({ url: '', token: '' });
   const [state, setState] = useState<ScannerState>({ phase: 'loading', hasToken: false, message: '' });
   const { start, isRunning } = useExclusiveOperation();
@@ -24,7 +23,6 @@ export function useScannerSettings() {
   }, [isRunning]);
 
   const load = useCallback(async () => {
-    if (!bridge?.GetScannerSettings) return;
     const release = start('load');
     if (!release) return;
     setState(current => ({ ...current, phase: 'loading', message: '' }));
@@ -46,7 +44,6 @@ export function useScannerSettings() {
   }, [load]);
 
   const save = useCallback(async () => {
-    if (!bridge?.SaveScannerSettings) return;
     const release = start('save');
     if (!release) return;
     setState(current => ({ ...current, phase: 'saving', message: '' }));
@@ -60,5 +57,5 @@ export function useScannerSettings() {
       release();
     }
   }, [bridge, form, start]);
-  return { available, form, state, setForm, load, save };
+  return { form, state, setForm, load, save };
 }

@@ -138,7 +138,7 @@ func TestHTTPMiddlewareDoesNotCaptureObservabilityReads(t *testing.T) {
 		}
 		_, _ = io.WriteString(writer, `{"entries":[]}`)
 	}))
-	request := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "http://wails/api/logs/network?outcome=failed", nil)
+	request := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "http://cineko.local/api/logs/network?outcome=failed", nil)
 	response := httptest.NewRecorder()
 	handler.ServeHTTP(response, request)
 

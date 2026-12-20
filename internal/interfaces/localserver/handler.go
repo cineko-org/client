@@ -22,15 +22,13 @@ const (
 //go:embed browser_view.html
 var browserViewPage []byte
 
-// favicon answers the request every browser makes on its own. The desktop
-// window never asks for one, so the shared application has no such route and
-// would log each request as a failed one.
+// favicon answers the request every browser makes on its own. The
+// application has no such route and would log each request as a failed one.
 //
 //go:embed favicon.png
 var favicon []byte
 
-// Bridge is the settings surface the desktop build binds into its window.
-// The server build reaches the same methods over HTTP.
+// Bridge is the settings surface the UI reaches over HTTP.
 type Bridge interface {
 	GetUserID() (string, error)
 	GetScannerSettings() (string, error)
@@ -67,7 +65,7 @@ type Options struct {
 	ScannerSettingsSaved func(context.Context)
 }
 
-// NewHandler builds the guarded HTTP surface of the server build.
+// NewHandler builds the guarded HTTP surface of the server.
 func NewHandler(options Options) (http.Handler, error) {
 	if options.Application == nil || options.Bridge == nil || options.Changes == nil || options.Info == nil {
 		return nil, errors.New("local server dependencies are incomplete")
@@ -200,8 +198,7 @@ func writeJSON(writer http.ResponseWriter, status int, value any) {
 	_ = json.NewEncoder(writer).Encode(value)
 }
 
-// writeError keeps the bridge's own message, which the UI maps to user copy
-// the same way it does for a rejected Wails binding call.
+// writeError keeps the bridge's own message, which the UI maps to user copy.
 func writeError(writer http.ResponseWriter, status int, err error) {
 	writeJSON(writer, status, map[string]map[string]string{"error": {"message": err.Error()}})
 }

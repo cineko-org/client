@@ -16,7 +16,7 @@ interface SavedScannerSettings {
   hasToken: boolean;
 }
 
-// Validate the desktop boundary instead of trusting a TypeScript assertion.
+// Validate the server response instead of trusting a TypeScript assertion.
 export function decodeScannerSettings(payload: string): SavedScannerSettings {
   const value: unknown = JSON.parse(payload);
   if (!value || typeof value !== 'object' ||
@@ -28,7 +28,6 @@ export function decodeScannerSettings(payload: string): SavedScannerSettings {
 }
 
 export interface ScannerSettingsController {
-  available: boolean;
   form: ScannerForm;
   state: ScannerState;
   setForm: (form: ScannerForm) => void;
@@ -36,7 +35,7 @@ export interface ScannerSettingsController {
   save: () => Promise<void>;
 }
 
-/** Says which CGV traffic Soxy carries. Only the server build passes a booking policy. */
+/** Says which CGV traffic Soxy carries. The policy is unknown until the server info loads. */
 export function scannerUsageDescription(bookingEgress?: BookingEgress): string {
   switch (bookingEgress) {
     case 'soxy':

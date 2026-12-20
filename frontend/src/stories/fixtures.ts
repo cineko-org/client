@@ -5,9 +5,9 @@ import {
 	MonitorPendingSchema, MonitorRunningSchema, MonitorSchema, MonitorStateSchema,
 	MonitorTriggeredSchema, MovieIdentitySchema, MovieSchema, PresetSchema, ProviderSchema,
 	ReservationSchema, SeatPreferenceSchema, TheaterSchema, WebUIAccountAuthenticatedSchema,
-	TheaterIdentitySchema, WebUIAccountStateSchema, DirectNetworkSchema, NetworkSettingsSchema, ProxyNetworkSchema,
+	TheaterIdentitySchema, WebUIAccountStateSchema,
 	type Auditorium, type CatalogIndex, type Monitor, type Preset, type Reservation,
-	type WebUIAccountState, type NetworkSettings,
+	type WebUIAccountState,
 } from '../api/proto';
 import type { Notice } from '../features/notifications/model';
 import { fourDxSeatMapFixture, imaxSeatMapFixture, liveSeatMapFixtures } from './liveSeatMaps';
@@ -22,12 +22,6 @@ export const unauthenticatedAccount: WebUIAccountState = create(WebUIAccountStat
 });
 export const checkingAccount: WebUIAccountState = create(WebUIAccountStateSchema, {
 	state: { case: 'checking', value: {} },
-});
-export const directNetwork: NetworkSettings = create(NetworkSettingsSchema, {
-	mode: { case: 'direct', value: create(DirectNetworkSchema) },
-});
-export const proxyNetwork: NetworkSettings = create(NetworkSettingsSchema, {
-	mode: { case: 'proxy', value: create(ProxyNetworkSchema, { urls: ['socks5://127.0.0.1:1080'] }) },
 });
 
 function localTime(value: string | undefined) {

@@ -51,7 +51,7 @@ func TestConfigureDesktopRuntimePathsKeepsRuntimeUnderDataDirectory(t *testing.T
 	}
 }
 
-func TestConfigureDesktopRuntimePathsPreservesLauncherDriver(t *testing.T) {
+func TestConfigureDesktopRuntimePathsPreservesInstalledDriver(t *testing.T) {
 	dataDir := filepath.Join(t.TempDir(), "cineko")
 	t.Setenv("CINEKO_PLAYWRIGHT_DRIVER_PATH", filepath.Join(dataDir, "installed-driver"))
 	installedBrowsers := filepath.Join(dataDir, "installed-browsers")
@@ -64,10 +64,10 @@ func TestConfigureDesktopRuntimePathsPreservesLauncherDriver(t *testing.T) {
 		t.Fatal(err)
 	}
 	if got := os.Getenv("PLAYWRIGHT_DRIVER_PATH"); got != "" {
-		t.Fatalf("PLAYWRIGHT_DRIVER_PATH = %q, want empty when Launcher driver is configured", got)
+		t.Fatalf("PLAYWRIGHT_DRIVER_PATH = %q, want empty when an installed driver is configured", got)
 	}
 	if got := os.Getenv("PLAYWRIGHT_BROWSERS_PATH"); got != installedBrowsers {
-		t.Fatalf("PLAYWRIGHT_BROWSERS_PATH = %q, want Launcher path %q", got, installedBrowsers)
+		t.Fatalf("PLAYWRIGHT_BROWSERS_PATH = %q, want installed path %q", got, installedBrowsers)
 	}
 }
 

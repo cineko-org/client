@@ -7,7 +7,7 @@ import (
 	"testing"
 )
 
-func TestLauncherPlaywrightDriverMustBeComplete(t *testing.T) {
+func TestPlaywrightDriverMustBeComplete(t *testing.T) {
 	t.Parallel()
 	driver := t.TempDir()
 	if err := validatePlaywrightDriver(driver); err == nil {

@@ -1,8 +1,8 @@
 import { fromJson, toJson, type JsonValue, type Message } from '@bufbuild/protobuf';
 import type { GenMessage } from '@bufbuild/protobuf/codegenv2';
 import { APIErrorResponseSchema, WebUISeatMapResponseSchema, type WebUISeatMapResponse } from './proto';
-import type { DesktopBridge, SettingsBridge } from './desktop';
-import { isServerRuntime, serverBridge, watchServerEvent } from './server';
+import type { SettingsBridge } from './desktop';
+import { serverBridge, watchServerEvent } from './server';
 
 const requestIDHeader = 'X-Request-Id';
 
@@ -46,7 +46,7 @@ export function createRequestID(): string {
 
 /**
  * Returns a random UUID. Browsers expose crypto.randomUUID only on HTTPS and
- * localhost, and the server build is also opened over plain HTTP on a LAN.
+ * localhost, and the server is also opened over plain HTTP on a LAN.
  */
 export function randomID(): string {
 	if (typeof crypto.randomUUID === 'function') return crypto.randomUUID();
@@ -57,19 +57,14 @@ export function randomID(): string {
 	return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
 }
 
-/** Emits the same JSON event shape to Wails' terminal logger and web console. */
+/** Emits a JSON event to the web console and sends warnings and errors to the server log. */
 export function logClientEvent(
 	level: ClientLogLevel,
 	event: string,
 	fields: Record<string, unknown> = {},
 ): void {
 	const message = JSON.stringify({ service: 'client', event, ...fields });
-	const logger = level === 'error'
-		? window.runtime?.LogError
-		: level === 'warn' ? window.runtime?.LogWarning : window.runtime?.LogInfo;
-	if (typeof logger === 'function') {
-		logger(message);
-	} else if (level === 'error') {
+	if (level === 'error') {
 		console.error(message);
 	} else if (level === 'warn') {
 		console.warn(message);
@@ -84,11 +79,6 @@ export function logClientEvent(
 		expected: String(expected), observed: String(observed),
 		fields: details,
 	});
-	const bridge = desktopBridge();
-	if (bridge && typeof bridge.RecordClientLog === 'function') {
-		void bridge.RecordClientLog(payload).catch(() => undefined);
-		return;
-	}
 	if (typeof navigator !== 'undefined' && typeof navigator.sendBeacon === 'function') {
 		navigator.sendBeacon(`/api/logs/client?request_id=${encodeURIComponent(createRequestID())}`, new Blob([payload], { type: 'application/json' }));
 	}
@@ -242,47 +232,12 @@ export function watchProtoEvent<Response extends Message>(
 	};
 }
 
-/** Watches the generated seat-map response over Wails events or HTTP SSE. */
+/** Watches the generated seat-map response over HTTP SSE. */
 export function watchSeatMap(
 	auditoriumId: string,
 	onMessage: (message: WebUISeatMapResponse) => void,
 	onError: (error: Error) => void,
 ): () => void {
-	const bridge = desktopBridge();
-	const eventsOn = window.runtime?.EventsOn;
-	if (bridge && eventsOn && typeof bridge.WatchSeatMap === 'function' && typeof bridge.StopSeatMapWatch === 'function') {
-		let stopped = false;
-		let unsubscribeMessage: (() => void) | undefined;
-		let unsubscribeError: (() => void) | undefined;
-		const stop = () => {
-			if (stopped) return;
-			stopped = true;
-			unsubscribeMessage?.();
-			unsubscribeError?.();
-			void bridge.StopSeatMapWatch().catch(() => undefined);
-		};
-		unsubscribeMessage = eventsOn('cineko.seat-map', (...args) => {
-			if (stopped) return;
-			try {
-				if (typeof args[0] !== 'string') throw new TypeError('seat-map payload must be ProtoJSON');
-				const value = JSON.parse(args[0]) as JsonValue;
-				onMessage(fromJson(WebUISeatMapResponseSchema, value, { ignoreUnknownFields: false }));
-			} catch {
-				stop();
-				onError(new Error('Cineko가 올바르지 않은 좌석 배치 상태를 보냈습니다.'));
-			}
-		});
-		unsubscribeError = eventsOn('cineko.seat-map.error', () => {
-			if (!stopped) onError(new Error('Cineko 좌석 배치 연결이 끊어졌습니다.'));
-		});
-		void bridge.WatchSeatMap(auditoriumId).catch(() => {
-			if (!stopped) {
-				stop();
-				onError(new Error('Cineko 좌석 배치 연결을 시작하지 못했습니다.'));
-			}
-		});
-		return stop;
-	}
 	return watchProtoEvent(
 		`/api/catalog/seat-map:watch?auditoriumId=${encodeURIComponent(auditoriumId)}`,
 		'cineko.seat-map',
@@ -296,20 +251,14 @@ export function isRevisionConflict(error: unknown): boolean {
 	return error instanceof APIError && error.status === 409;
 }
 
-export function desktopBridge(): DesktopBridge | null {
-	return window.go?.main?.DesktopApp ?? null;
+/** Returns the settings calls of the server's HTTP API. */
+export function settingsBridge(): SettingsBridge {
+	return serverBridge();
 }
 
-/** Returns the settings calls of the running build: Wails bindings or the server's HTTP API. */
-export function settingsBridge(): SettingsBridge | null {
-	return desktopBridge() ?? serverBridge();
-}
-
-/** Subscribes to stored-data changes over Wails events or the server change stream. */
+/** Subscribes to stored-data changes over the server change stream. */
 export function watchDataChanged(callback: () => void): (() => void) | undefined {
-	const eventsOn = window.runtime?.EventsOn;
-	if (eventsOn) return eventsOn('data:changed', callback);
-	if (isServerRuntime() && typeof EventSource === 'function') return watchServerEvent('data:changed', callback);
+	if (typeof EventSource === 'function') return watchServerEvent('data:changed', callback);
 	return undefined;
 }
 

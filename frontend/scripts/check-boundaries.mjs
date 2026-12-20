@@ -61,7 +61,7 @@ for (const file of files) {
         }
       }
     }
-    if (/\b(fetch|desktopBridge)\s*\(/.test(source) || /window\.(?:go|runtime)/.test(source)) {
+    if (/\bfetch\s*\(/.test(source)) {
       violations.push(`${name}: Feature UI performs an external side effect`);
     }
   }

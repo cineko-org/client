@@ -1,7 +1,7 @@
 # syntax=docker/dockerfile:1
 
-# Cineko local server: the client built with the "server" tag, a Chromium that
-# Playwright drives, and a virtual display that /browser/ shows through noVNC.
+# Cineko local server: the client, a Chromium that Playwright drives, and a
+# virtual display that /browser/ shows through noVNC.
 
 ARG GO_VERSION=1.27
 ARG UBUNTU_VERSION=24.04
@@ -23,8 +23,8 @@ RUN PLAYWRIGHT_DRIVER_PATH=/opt/playwright/driver \
 
 COPY . .
 ARG VERSION=""
-RUN go build -trimpath -tags server \
-      -ldflags "-s -w -X main.desktopVersion=${VERSION:-$(cat VERSION)}" \
+RUN go build -trimpath \
+      -ldflags "-s -w -X main.clientVersion=${VERSION:-$(cat VERSION)}" \
       -o /out/cineko-server .
 
 FROM ubuntu:${UBUNTU_VERSION}

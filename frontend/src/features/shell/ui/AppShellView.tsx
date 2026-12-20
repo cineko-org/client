@@ -36,7 +36,7 @@ export interface AppShellViewProps {
   onOpenSettings: () => void;
   onDismissFeedback: () => void;
   onRetryConnection: () => void;
-  /** Set by the server build: opens the screen of the browser that runs on the server. */
+  /** Opens the screen of the browser that runs on the server, when the server offers its view. */
   onOpenBrowserView?: () => void;
 }
 

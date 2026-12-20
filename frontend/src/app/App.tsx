@@ -10,7 +10,6 @@ import { useNotifications } from '../features/notifications/useNotifications';
 import { usePresets } from '../features/presets/usePresets';
 import { useReservations } from '../features/reservations/useReservations';
 import { useServerRuntime } from '../features/application/useServerRuntime';
-import { useNetworkSettings } from '../features/settings/useNetworkSettings';
 import { useHookSettings } from '../features/settings/useHookSettings';
 import { AppShellView } from '../features/shell/ui/AppShellView';
 import { AppRoutes } from './AppRoutes';
@@ -31,7 +30,6 @@ function CinekoApplication() {
   const goToMonitors = useCallback(() => navigate({ name: 'monitors' }), [navigate]);
   const goToPresets = useCallback(() => navigate({ name: 'presets' }), [navigate]);
   const serverRuntime = useServerRuntime();
-  const network = useNetworkSettings(route.name === 'settings', notifications.notify);
   const hooks = useHookSettings(route.name === 'settings', notifications.notify);
   const presets = usePresets(
     application.state, application.userId, application.reload,
@@ -71,7 +69,6 @@ function CinekoApplication() {
           monitors={monitors}
           presets={presets}
           reservations={reservations}
-          network={network}
           hooks={hooks}
           serverRuntime={serverRuntime}
           onNavigate={navigate}

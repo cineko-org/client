@@ -7,6 +7,5 @@ build/release
 frontend/node_modules
 frontend/storybook-static
 frontend/coverage
-frontend/wailsjs
 *.log
 .DS_Store

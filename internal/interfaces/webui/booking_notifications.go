@@ -20,8 +20,8 @@ const (
 var koreanWeekdays = [...]string{"일", "월", "화", "수", "목", "금", "토"}
 
 // SetRemoteLinks records where a person on another device opens the App and
-// the retained payment window. The desktop build leaves both empty because
-// its windows are on the local screen.
+// the retained payment window. Both stay empty when no public address is
+// configured.
 func (server *Server) SetRemoteLinks(app, payment string) {
 	server.paymentMu.Lock()
 	server.appLink, server.paymentLink = strings.TrimSpace(app), strings.TrimSpace(payment)

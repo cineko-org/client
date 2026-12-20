@@ -13,13 +13,9 @@ export function useHookSettings(opened: boolean, notify: Notify) {
   const { active, start, isRunning } = useExclusiveOperation();
   const saving = active === 'save';
   const bridge = settingsBridge();
-  const [loadState, setLoadState] = useState<SettingsLoadState>(bridge ? 'idle' : 'unavailable');
+  const [loadState, setLoadState] = useState<SettingsLoadState>('idle');
 
   const load = useCallback(async () => {
-    if (!bridge) {
-      setLoadState('unavailable');
-      return;
-    }
     const release = start('load');
     if (!release) return;
     setLoadState('loading');
@@ -43,10 +39,6 @@ export function useHookSettings(opened: boolean, notify: Notify) {
   }, [load, opened]);
 
   const save = useCallback(async () => {
-    if (!bridge) {
-      notify('외부 알림은 데스크톱 앱에서만 저장할 수 있습니다.', { tone: 'error' });
-      return;
-    }
     if (loadState !== 'ready') {
       notify('저장된 외부 알림 설정을 먼저 불러오세요.', { tone: 'error' });
       return;
@@ -89,5 +81,5 @@ export function useHookSettings(opened: boolean, notify: Notify) {
     setForms((current) => current.filter((_item, itemIndex) => itemIndex !== index));
   }, [isRunning]);
 
-  return { forms, loadState, saving, available: Boolean(bridge), load, add, change, remove, save };
+  return { forms, loadState, saving, load, add, change, remove, save };
 }

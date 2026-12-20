@@ -49,7 +49,6 @@ type Config struct {
 	// Proxies, which applies one stable selection to either logical purpose.
 	ScanProxies []Proxy
 	Random      io.Reader
-	Probe       func(context.Context, Proxy) error
 	// Managed leases every task from an external controller. It cannot be
 	// combined with Proxies or ScanProxies.
 	Managed ManagedProvider

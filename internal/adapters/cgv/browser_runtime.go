@@ -45,8 +45,8 @@ func validatePlaywrightDriver(driverDirectory string) error {
 		filepath.Join(driverDirectory, node),
 		filepath.Join(driverDirectory, "package", "cli.js"),
 	} {
-		if _, err := os.Stat(required); err != nil { // #nosec G703 -- Launcher provides and verifies this runtime root.
-			return fmt.Errorf("launcher Playwright driver is incomplete at %q: %w", required, err)
+		if _, err := os.Stat(required); err != nil { // #nosec G703 -- the configured Playwright runtime root, installed with the image.
+			return fmt.Errorf("playwright driver is incomplete at %q: %w", required, err)
 		}
 	}
 	return nil

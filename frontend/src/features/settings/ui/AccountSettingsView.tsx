@@ -8,7 +8,7 @@ import { accountIndicatorState } from '../../../shared/application';
 interface AccountSettingsViewProps {
 	account: WebUIAccountState;
   onAuthenticate: () => void;
-  /** Set by the server build: shows the booking browser that runs on the server. */
+  /** Shows the booking browser that runs on the server, when the server offers its view. */
   onOpenBrowserView?: () => void;
 }
 

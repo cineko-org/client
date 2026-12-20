@@ -22,8 +22,8 @@ func desktopErrorEvent(userID, kind, message string) *clientpb.AppEvent {
 	}.Build()
 }
 
-// marshalDesktopProtoJSON crosses the Wails string bridge with canonical
-// ProtoJSON because Wails' encoding/json codec cannot encode opaque Go Proto.
+// marshalDesktopProtoJSON encodes settings for the HTTP settings bridge with
+// canonical ProtoJSON, which encoding/json cannot produce for opaque Go Proto.
 func marshalDesktopProtoJSON(message proto.Message) (string, error) {
 	if message == nil {
 		return "", errors.New("desktop protobuf message is required")

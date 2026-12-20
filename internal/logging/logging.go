@@ -1,6 +1,6 @@
 // Package logging contains the Client-wide structured logging and request
 // correlation primitives.  It intentionally uses the standard library so
-// logs are available during desktop startup, before any application services
+// logs are available during client startup, before any application services
 // have been constructed.
 package logging
 
@@ -415,9 +415,8 @@ func (recorder *responseRecorder) Unwrap() http.ResponseWriter {
 	return recorder.ResponseWriter
 }
 
-// HTTPMiddleware records every inbound WebUI request, including requests
-// served by the Wails desktop asset handler.  It preserves http.Flusher for
-// the seat-map SSE endpoint.
+// HTTPMiddleware records every inbound WebUI request.  It preserves
+// http.Flusher for the seat-map SSE endpoint.
 func HTTPMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
 		if request.Context().Value(requestLoggedContextKey{}) != nil {

@@ -16,7 +16,6 @@ const (
 )
 
 // Changes fans UI events out to the browsers connected to the change stream.
-// It stands in for the Wails event channel of the desktop build.
 type Changes struct {
 	mu          sync.Mutex
 	subscribers map[chan string]struct{}

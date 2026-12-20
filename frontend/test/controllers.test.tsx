@@ -3,12 +3,12 @@ import { TimestampSchema } from '@bufbuild/protobuf/wkt';
 import type { GenMessage } from '@bufbuild/protobuf/codegenv2';
 import { act, renderHook, waitFor } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import type { DesktopBridge } from '../src/api/desktop';
+import { settingsBridge } from '../src/api/client';
 import { encodeDesktopProto } from '../src/api/desktop';
 import {
 	AppEventSchema, AuditoriumIdentitySchema, AuditoriumResponseSchema, AuditoriumSchema, CatalogIndexSchema,
-	CgvAuditoriumIdentitySchema, CgvTheaterIdentitySchema, DirectNetworkSchema,
-	MonitorSchema, MonitorStateSchema, NetworkSettingsSchema, ResolutionSchema,
+	CgvAuditoriumIdentitySchema, CgvTheaterIdentitySchema,
+	MonitorSchema, MonitorStateSchema, ResolutionSchema,
 	ResourceSchema, SettingsSchema, StateSchema as CollectionStateSchema, TheaterIdentitySchema, TheaterSchema, WebUIAccountStateSchema,
 	WebUISeatMapResponseSchema, WebUIActionStatusSchema, WebUIResourceListSchema, WebUIStateSchema,
 } from '../src/api/proto';
@@ -20,13 +20,11 @@ import { useMonitorEditor } from '../src/features/monitors/useMonitorEditor';
 import { useNotifications } from '../src/features/notifications/useNotifications';
 import { seatMapInitialEventTimeoutMs, usePresetCatalog } from '../src/features/presets/usePresetCatalog';
 import { useHookSettings } from '../src/features/settings/useHookSettings';
-import { useNetworkSettings } from '../src/features/settings/useNetworkSettings';
 
 afterEach(() => {
 	vi.useRealTimers();
 	vi.unstubAllGlobals();
-	delete window.go;
-	delete window.runtime;
+	vi.restoreAllMocks();
 });
 
 const response = (value: unknown, status = 200) => new Response(JSON.stringify(value), {
@@ -65,8 +63,6 @@ const readySeatMapResponse = (auditoriumId: string, label = 'A1') => ({
 const queuedSeatMapResolution = () => create(ResolutionSchema, {
 	state: create(CollectionStateSchema, { state: { case: 'queued', value: {} } }),
 });
-
-function ForbiddenEventSource() { throw new Error('EventSource must not be used'); }
 
 describe('monitor editor controller', () => {
 	it('retries one monitor create command with the same idempotency key', async () => {
@@ -116,6 +112,7 @@ describe('application connection controller', () => {
 
 		fetchMock.mockImplementation((input) => {
 			const path = String(input);
+			if (path === '/api/server/user') return Promise.resolve(response({ userId: 'local-user' }));
 			if (path.startsWith('/api/state')) return Promise.resolve(protoResponse(WebUIStateSchema, emptyAppState));
 			if (path === '/api/runtime') return Promise.resolve(response({ state: 'login_required', reason: 'login required', account: { unauthenticated: {} }, tasks: { tasks: [] } }));
 			if (path === '/api/account') return Promise.resolve(protoResponse(WebUIAccountStateSchema, create(WebUIAccountStateSchema, { state: { case: 'unauthenticated', value: {} } })));
@@ -175,43 +172,23 @@ describe('monitor command controller', () => {
 });
 
 describe('settings controllers', () => {
-	it('does not save network or hook forms before stored settings finish loading', async () => {
-		let resolveNetwork: ((value: string) => void) | undefined;
+	it('does not save hook forms before stored settings finish loading', async () => {
 		let resolveHooks: ((value: string) => void) | undefined;
-		const bridge = {
-			GetNetworkSettings: vi.fn<DesktopBridge['GetNetworkSettings']>(() => new Promise((resolve) => { resolveNetwork = resolve; })),
-			SaveNetworkSettings: vi.fn<DesktopBridge['SaveNetworkSettings']>(),
-			GetHookSettings: vi.fn<DesktopBridge['GetHookSettings']>(() => new Promise((resolve) => { resolveHooks = resolve; })),
-			SaveHookSettings: vi.fn<DesktopBridge['SaveHookSettings']>(),
-		} as unknown as DesktopBridge;
-		window.go = { main: { DesktopApp: bridge } };
+		const bridge = settingsBridge();
+		vi.spyOn(bridge, 'GetHookSettings').mockImplementation(() => new Promise((resolve) => { resolveHooks = resolve; }));
+		const saveHooks = vi.spyOn(bridge, 'SaveHookSettings').mockResolvedValue('{}');
 		const notify = vi.fn<(message: string) => void>();
-		const { result } = renderHook(() => ({
-			network: useNetworkSettings(true, notify),
-			hooks: useHookSettings(true, notify),
-		}));
+		const { result } = renderHook(() => useHookSettings(true, notify));
 
-		await waitFor(() => {
-			expect(result.current.network.loadState).toBe('loading');
-			expect(result.current.hooks.loadState).toBe('loading');
-		});
-		await act(async () => {
-			expect(await result.current.network.save()).toBe(false);
-			await result.current.hooks.save();
-		});
-		expect(bridge.SaveNetworkSettings).not.toHaveBeenCalled();
-		expect(bridge.SaveHookSettings).not.toHaveBeenCalled();
+		await waitFor(() => expect(result.current.loadState).toBe('loading'));
+		await act(async () => { await result.current.save(); });
+		expect(saveHooks).not.toHaveBeenCalled();
 
-		resolveNetwork?.(encodeDesktopProto(NetworkSettingsSchema, create(NetworkSettingsSchema, {
-			mode: { case: 'direct', value: create(DirectNetworkSchema) },
-		})));
 		resolveHooks?.(encodeDesktopProto(SettingsSchema, create(SettingsSchema)));
-		await waitFor(() => {
-			expect(result.current.network.loadState).toBe('ready');
-			expect(result.current.hooks.loadState).toBe('ready');
-		});
+		await waitFor(() => expect(result.current.loadState).toBe('ready'));
 	});
 });
+
 
 describe('notification controller', () => {
 	it('loads durable events and persists read and clear actions', async () => {
@@ -414,28 +391,5 @@ describe('preset catalog controller', () => {
 		expect(result.current.seatMap?.layout?.seats[0].label).toBe('NEW');
 	});
 
-	it('uses the Wails runtime bridge instead of EventSource on desktop', async () => {
-		const listeners = new Map<string, (...args: unknown[]) => void>();
-		const bridge = {
-			WatchSeatMap: vi.fn<DesktopBridge['WatchSeatMap']>().mockResolvedValue(undefined),
-			StopSeatMapWatch: vi.fn<DesktopBridge['StopSeatMapWatch']>().mockResolvedValue(undefined),
-		} as unknown as DesktopBridge;
-		window.go = { main: { DesktopApp: bridge } };
-		window.runtime = { EventsOn: (name, callback) => {
-			listeners.set(name, callback);
-			return () => { listeners.delete(name); };
-		} };
-		vi.stubGlobal('EventSource', ForbiddenEventSource);
-		const { result, unmount } = renderHook(() => usePresetCatalog(create(WebUIStateSchema), vi.fn()));
-		let pending: Promise<void>;
-		act(() => { pending = result.current.setAuditorium('desktop'); });
-		await waitFor(() => expect(bridge.WatchSeatMap).toHaveBeenCalledWith('desktop'));
-		act(() => listeners.get('cineko.seat-map')?.(JSON.stringify(readySeatMapResponse('desktop'))));
-		await act(async () => pending!);
-		expect(result.current.seatMap?.auditoriumId).toBe('desktop');
-		expect(result.current.catalogMessage).toBe('저장된 좌석 배치를 불러왔습니다.');
-		unmount();
-		await waitFor(() => expect(bridge.StopSeatMapWatch).toHaveBeenCalledOnce());
-	});
 
 });

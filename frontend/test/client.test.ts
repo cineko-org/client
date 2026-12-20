@@ -5,8 +5,12 @@ import { ResourceSchema } from '../src/api/proto';
 
 afterEach(() => {
 	vi.unstubAllGlobals();
-	delete window.runtime;
+	vi.restoreAllMocks();
 });
+
+function consoleLog(level: 'info' | 'error') {
+	return vi.spyOn(console, level).mockImplementation(() => undefined);
+}
 
 describe('client error messages', () => {
 	it('surfaces authentication-required execution failures distinctly', () => {
@@ -15,15 +19,15 @@ describe('client error messages', () => {
 });
 
 describe('client HTTP logging', () => {
-	it('propagates a request ID and logs raw fetch failures through Wails', async () => {
-		const logError = vi.fn<(message: string) => void>();
-		window.runtime = { LogInfo: logError, LogError: logError };
+	it('propagates a request ID and logs raw fetch failures to the console', async () => {
+		const logInfo = consoleLog('info');
+		const logError = consoleLog('error');
 		vi.stubGlobal('fetch', vi.fn<typeof fetch>().mockRejectedValue(new Error('local web server: connection refused')));
 
 		await expect(api('/api/presets', ResourceSchema)).rejects.toThrow('connection refused');
 
-		const attempted = JSON.parse(logError.mock.calls[0][0]) as Record<string, unknown>;
-		const failed = JSON.parse(logError.mock.calls[1][0]) as Record<string, unknown>;
+		const attempted = JSON.parse(String(logInfo.mock.calls[0][0])) as Record<string, unknown>;
+		const failed = JSON.parse(String(logError.mock.calls[0][0])) as Record<string, unknown>;
 		expect(attempted.event).toBe('http.client.request.attempted');
 		expect(failed.event).toBe('http.client.request.completed');
 		expect(failed.ok).toBe(false);
@@ -32,8 +36,7 @@ describe('client HTTP logging', () => {
 	});
 
 	it('logs successful response status and byte counts', async () => {
-		const logInfo = vi.fn<(message: string) => void>();
-		window.runtime = { LogInfo: logInfo };
+		const logInfo = consoleLog('info');
 		const resource = create(ResourceSchema);
 		const fetchMock = vi.fn<typeof fetch>().mockResolvedValue(new Response(JSON.stringify(toJson(ResourceSchema, resource)), {
 			status: 200,
@@ -45,8 +48,8 @@ describe('client HTTP logging', () => {
 
 		const requestHeaders = new Headers(fetchMock.mock.calls[0][1]?.headers);
 		expect(requestHeaders.get('X-Request-Id')).toBeTruthy();
-		const attempted = JSON.parse(logInfo.mock.calls[0][0]) as Record<string, unknown>;
-		const completed = JSON.parse(logInfo.mock.calls[1][0]) as Record<string, unknown>;
+		const attempted = JSON.parse(String(logInfo.mock.calls[0][0])) as Record<string, unknown>;
+		const completed = JSON.parse(String(logInfo.mock.calls[1][0])) as Record<string, unknown>;
 		expect(completed.event).toBe('http.client.request.completed');
 		expect(completed.status).toBe(200);
 		expect(completed.response_bytes).toBeGreaterThan(0);
@@ -55,8 +58,8 @@ describe('client HTTP logging', () => {
 	});
 
 	it('keeps raw response decode errors in the terminal completion event', async () => {
-		const logError = vi.fn<(message: string) => void>();
-		window.runtime = { LogError: logError };
+		consoleLog('info');
+		const logError = consoleLog('error');
 		vi.stubGlobal('fetch', vi.fn<typeof fetch>().mockResolvedValue(new Response('{not-json', {
 			status: 200,
 			headers: { 'Content-Type': 'application/json' },
@@ -64,7 +67,7 @@ describe('client HTTP logging', () => {
 
 		await expect(api('/api/presets', ResourceSchema)).rejects.toThrow('요청 실패 (200)');
 
-		const completed = JSON.parse(logError.mock.calls[logError.mock.calls.length - 1]?.[0] ?? '{}') as Record<string, unknown>;
+		const completed = JSON.parse(String(logError.mock.calls[logError.mock.calls.length - 1]?.[0] ?? '{}')) as Record<string, unknown>;
 		expect(completed.event).toBe('http.client.request.completed');
 		expect(String(completed.error)).toMatch(/JSON|token|property/i);
 	});
@@ -81,17 +84,16 @@ describe('client HTTP logging', () => {
 			close() { this.closed = true; }
 			emit(type: string) { this.listeners.get(type)?.(new Event(type)); }
 		}
-		const logInfo = vi.fn<(message: string) => void>();
-		const logError = vi.fn<(message: string) => void>();
-		window.runtime = { LogInfo: logInfo, LogError: logError };
+		const logInfo = consoleLog('info');
+		const logError = consoleLog('error');
 		vi.stubGlobal('EventSource', TestEventSource);
 		const onError = vi.fn<(error: Error) => void>();
 		const stop = watchProtoEvent('/api/catalog/seat-map:watch?auditoriumId=a', 'cineko.seat-map', ResourceSchema, vi.fn(), onError);
 		TestEventSource.instance.emit('error');
 		stop();
 
-		const attempted = JSON.parse(logInfo.mock.calls[0][0]) as Record<string, unknown>;
-		const completed = JSON.parse(logError.mock.calls[0][0]) as Record<string, unknown>;
+		const attempted = JSON.parse(String(logInfo.mock.calls[0][0])) as Record<string, unknown>;
+		const completed = JSON.parse(String(logError.mock.calls[0][0])) as Record<string, unknown>;
 		expect(TestEventSource.instance.url).toMatch(/request_id=/);
 		expect(attempted.event).toBe('http.client.request.attempted');
 		expect(completed.event).toBe('http.client.request.completed');
@@ -113,9 +115,8 @@ describe('client HTTP logging', () => {
 			close() { this.closed = true; }
 			emit(type: string) { this.listeners.get(type)?.(new Event(type)); }
 		}
-		const logInfo = vi.fn<(message: string) => void>();
-		const logError = vi.fn<(message: string) => void>();
-		window.runtime = { LogInfo: logInfo, LogError: logError };
+		const logInfo = consoleLog('info');
+		const logError = consoleLog('error');
 		vi.stubGlobal('EventSource', TestEventSource);
 		const onError = vi.fn<(error: Error) => void>();
 		watchProtoEvent('/api/catalog/seat-map:watch?auditoriumId=a', 'cineko.seat-map', ResourceSchema, vi.fn(), onError);
@@ -124,7 +125,7 @@ describe('client HTTP logging', () => {
 		// A browser may still report the closed connection afterwards.
 		TestEventSource.instance.emit('error');
 
-		const completed = JSON.parse(logInfo.mock.calls[1][0]) as Record<string, unknown>;
+		const completed = JSON.parse(String(logInfo.mock.calls[1][0])) as Record<string, unknown>;
 		expect(TestEventSource.instance.closed).toBe(true);
 		expect(completed.event).toBe('http.client.request.completed');
 		expect(completed.status).toBe(200);

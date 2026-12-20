@@ -13,7 +13,7 @@ import { initialPresetForm } from '../features/presets/model';
 import type { MonitorForm } from '../features/monitors/model';
 import type { PresetForm } from '../features/presets/model';
 import {
-	auditoriums, authenticatedAccount, catalog, directNetwork, monitors, noop, presets, proxyNetwork,
+	auditoriums, authenticatedAccount, catalog, monitors, noop, presets,
 	reservations, seatMap, unauthenticatedAccount, checkingAccount,
 } from './fixtures';
 import { imaxSeatMapFixture } from './liveSeatMaps';
@@ -30,6 +30,7 @@ const monitorList = {
   monitors, deleteId: null, mutationId: null, onRetry: noop, onStop: noop, onDeleteRequest: noop,
   onDelete: noop, onOpen: noop, onEdit: noop,
 };
+const settingsRuntime = { bookingEgress: 'direct' as const, onOpenBrowserView: noop, onSoxySaved: noop };
 const reservationList = {
   reservations, monitors: [], cancelId: null, cancelling: false, onReviewCancellation: noop,
   onCancelRequest: noop, onConfirmCancellation: noop, onRemove: noop,
@@ -137,25 +138,19 @@ export const Settings: Story = {
   render: () => (
     <Canvas>
       <SettingsPage
-        available account={authenticatedAccount}
-        settings={directNetwork}
-        form={{ mode: 'direct', proxyUrls: '', proxyUsername: '', proxyPassword: '' }}
-        loadState="ready" saving={false} onChange={noop} onReload={noop} onSave={noop} onAuthenticate={noop}
-        hookAvailable hookLoadState="ready" hookSaving={false} onHookAdd={noop} onHookReload={noop} onHookChange={noop} onHookRemove={noop} onHookSave={noop}
+        account={authenticatedAccount} onAuthenticate={noop} serverRuntime={settingsRuntime}
+        hookLoadState="ready" hookSaving={false} onHookAdd={noop} onHookReload={noop} onHookChange={noop} onHookRemove={noop} onHookSave={noop}
         hookForms={[{ id: 'discord', name: '예매 알림', kind: 'discord', url: 'https://discord.com/api/webhooks/…', secret: '', eventKinds: ['monitor.completed', 'reservation.cancelled'], enabled: true }]}
       />
     </Canvas>
   ),
 };
 
-export const StandardProxySettings: Story = {
+export const SettingsSignedOut: Story = {
   render: () => (
     <Canvas><SettingsPage
-      available account={unauthenticatedAccount}
-      settings={proxyNetwork}
-      form={{ mode: 'proxy', proxyUrls: 'socks5://127.0.0.1:1080', proxyUsername: 'cineko', proxyPassword: '' }}
-      loadState="ready" saving={false} onChange={noop} onReload={noop} onSave={noop} onAuthenticate={noop}
-      hookAvailable hookForms={[]} hookLoadState="ready" hookSaving={false} onHookAdd={noop} onHookReload={noop} onHookChange={noop} onHookRemove={noop} onHookSave={noop}
+      account={unauthenticatedAccount} onAuthenticate={noop} serverRuntime={settingsRuntime}
+      hookForms={[]} hookLoadState="ready" hookSaving={false} onHookAdd={noop} onHookReload={noop} onHookChange={noop} onHookRemove={noop} onHookSave={noop}
     /></Canvas>
   ),
 };
@@ -163,10 +158,8 @@ export const StandardProxySettings: Story = {
 export const SettingsLoading: Story = {
   render: () => (
     <Canvas><SettingsPage
-      available account={checkingAccount} settings={directNetwork}
-      form={{ mode: 'direct', proxyUrls: '', proxyUsername: '', proxyPassword: '' }}
-      loadState="loading" saving={false} onChange={noop} onReload={noop} onSave={noop} onAuthenticate={noop}
-      hookAvailable hookForms={[]} hookLoadState="loading" hookSaving={false} onHookAdd={noop} onHookReload={noop}
+      account={checkingAccount} onAuthenticate={noop} serverRuntime={settingsRuntime}
+      hookForms={[]} hookLoadState="loading" hookSaving={false} onHookAdd={noop} onHookReload={noop}
       onHookChange={noop} onHookRemove={noop} onHookSave={noop}
     /></Canvas>
   ),
@@ -175,10 +168,8 @@ export const SettingsLoading: Story = {
 export const SettingsLoadFailed: Story = {
   render: () => (
     <Canvas><SettingsPage
-      available account={checkingAccount} settings={directNetwork}
-      form={{ mode: 'direct', proxyUrls: '', proxyUsername: '', proxyPassword: '' }}
-      loadState="error" saving={false} onChange={noop} onReload={noop} onSave={noop} onAuthenticate={noop}
-      hookAvailable hookForms={[]} hookLoadState="error" hookSaving={false} onHookAdd={noop} onHookReload={noop}
+      account={checkingAccount} onAuthenticate={noop} serverRuntime={settingsRuntime}
+      hookForms={[]} hookLoadState="error" hookSaving={false} onHookAdd={noop} onHookReload={noop}
       onHookChange={noop} onHookRemove={noop} onHookSave={noop}
     /></Canvas>
   ),
