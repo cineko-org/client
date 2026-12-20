@@ -67,9 +67,14 @@ export function formFromPreset(preset: Preset): PresetForm {
   };
 }
 
+const summarySeatLimit = 8;
+
 export function presetSummary(preset: Preset): string {
-  const candidates = preset.seatPreference?.explicitSeats.slice(0, 8).join(' · ') ?? '';
-  return candidates ? `선택 좌석 · ${candidates}` : '전체 좌석에서 자동 선택';
+  const seats = preset.seatPreference?.explicitSeats ?? [];
+  if (seats.length === 0) return '전체 좌석에서 자동 선택';
+  const shown = seats.slice(0, summarySeatLimit).join(' · ');
+  const hidden = seats.length - summarySeatLimit;
+  return hidden > 0 ? `선택 좌석 ${seats.length}석 · ${shown} 외 ${hidden}석` : `선택 좌석 · ${shown}`;
 }
 
 export function presetSaveRequest(
