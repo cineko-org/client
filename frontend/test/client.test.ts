@@ -1,6 +1,6 @@
 import { create, toJson } from '@bufbuild/protobuf';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { api, errorMessage, watchProtoEvent } from '../src/api/client';
+import { api, errorMessage, randomID, watchProtoEvent } from '../src/api/client';
 import { ResourceSchema } from '../src/api/proto';
 
 afterEach(() => {
@@ -99,5 +99,60 @@ describe('client HTTP logging', () => {
 		expect(completed.error).toContain('연결이 끊어졌습니다');
 		expect(onError).toHaveBeenCalledOnce();
 		expect(TestEventSource.instance.closed).toBe(true);
+	});
+
+	it('treats an announced end of the stream as a normal completion', () => {
+		class TestEventSource {
+			static instance: TestEventSource;
+			readonly listeners = new Map<string, EventListener>();
+			closed = false;
+			constructor(readonly url: string) { TestEventSource.instance = this; }
+			addEventListener(type: string, listener: EventListenerOrEventListenerObject) {
+				this.listeners.set(type, typeof listener === 'function' ? listener : (event) => listener.handleEvent(event));
+			}
+			close() { this.closed = true; }
+			emit(type: string) { this.listeners.get(type)?.(new Event(type)); }
+		}
+		const logInfo = vi.fn<(message: string) => void>();
+		const logError = vi.fn<(message: string) => void>();
+		window.runtime = { LogInfo: logInfo, LogError: logError };
+		vi.stubGlobal('EventSource', TestEventSource);
+		const onError = vi.fn<(error: Error) => void>();
+		watchProtoEvent('/api/catalog/seat-map:watch?auditoriumId=a', 'cineko.seat-map', ResourceSchema, vi.fn(), onError);
+
+		TestEventSource.instance.emit('cineko.seat-map.end');
+		// A browser may still report the closed connection afterwards.
+		TestEventSource.instance.emit('error');
+
+		const completed = JSON.parse(logInfo.mock.calls[1][0]) as Record<string, unknown>;
+		expect(TestEventSource.instance.closed).toBe(true);
+		expect(completed.event).toBe('http.client.request.completed');
+		expect(completed.status).toBe(200);
+		expect(logError).not.toHaveBeenCalled();
+		expect(onError).not.toHaveBeenCalled();
+	});
+});
+
+describe('randomID', () => {
+	const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
+
+	it('uses the platform generator where the page is a secure context', () => {
+		const platform = vi.spyOn(crypto, 'randomUUID').mockReturnValue('11111111-1111-4111-8111-111111111111');
+		expect(randomID()).toBe('11111111-1111-4111-8111-111111111111');
+		platform.mockRestore();
+	});
+
+	it('still returns distinct UUIDs on plain HTTP, where crypto.randomUUID is missing', () => {
+		const original = crypto.randomUUID;
+		Object.defineProperty(crypto, 'randomUUID', { value: undefined, configurable: true });
+		try {
+			const first = randomID();
+			const second = randomID();
+			expect(first).toMatch(uuid);
+			expect(second).toMatch(uuid);
+			expect(first).not.toBe(second);
+		} finally {
+			Object.defineProperty(crypto, 'randomUUID', { value: original, configurable: true });
+		}
 	});
 });

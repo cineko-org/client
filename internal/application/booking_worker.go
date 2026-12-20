@@ -235,7 +235,16 @@ func validateClaimedSchedule(job *clientpb.Monitor, showtime *catalogpb.Showtime
 	}.MatchesShowtime(internalShowtime)) {
 		return errors.New("claimed showtime is outside the monitor schedule")
 	}
+	if !domain.MinDaysAhead(job.GetMinDaysAhead()).Allows(internalShowtime, now) {
+		return errors.New("claimed showtime is sooner than the monitor's days ahead")
+	}
 	return nil
+}
+
+// ShowtimeFarEnoughAhead reports whether showtime is at least the monitor's
+// minimum number of days after the day of now.
+func ShowtimeFarEnoughAhead(monitor *clientpb.Monitor, showtime *catalogpb.Showtime, now time.Time) bool {
+	return domain.MinDaysAhead(monitor.GetMinDaysAhead()).Allows(showtimeDomainFromProto(showtime), now)
 }
 
 func (worker *BookingWorker) complete(
@@ -365,12 +374,8 @@ func (worker *BookingWorker) prepareSeatSelection(
 	if err != nil || len(ranked) == 0 {
 		return nil, ErrSeatUnavailable
 	}
-	labels := seatLabels(ranked[0].Seats)
-	draft, err := worker.booking.PreparePayment(ctx, showtime, labels)
+	draft, err := worker.prepareRankedSeats(ctx, showtime, ranked)
 	if err != nil {
-		if strings.Contains(strings.ToLower(err.Error()), "no longer selectable") {
-			return nil, ErrSeatUnavailable
-		}
 		return nil, err
 	}
 	if err := ctx.Err(); err != nil {
@@ -391,6 +396,32 @@ func (worker *BookingWorker) prepareSeatSelection(
 	// observation write failure must never discard the successful hold.
 	_ = worker.submitLiveSeatObservation(ctx, observation)
 	return resource, nil
+}
+
+// maxSeatGroupAttempts bounds how many ranked seat groups one observation is
+// tried with. The provider can refuse a group that looked free, either because
+// someone else took a seat or because its own rules forbid that combination,
+// while a lower-ranked group is still there to take.
+const maxSeatGroupAttempts = 4
+
+func (worker *BookingWorker) prepareRankedSeats(
+	ctx context.Context,
+	showtime *catalogpb.Showtime,
+	ranked []domain.SeatGroup,
+) (*clientpb.Reservation, error) {
+	for _, group := range ranked[:min(len(ranked), maxSeatGroupAttempts)] {
+		draft, err := worker.booking.PreparePayment(ctx, showtime, seatLabels(group.Seats))
+		if err == nil {
+			return draft, nil
+		}
+		if !strings.Contains(strings.ToLower(err.Error()), "no longer selectable") {
+			return nil, err
+		}
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+	}
+	return nil, ErrSeatUnavailable
 }
 
 // submitLiveSeatObservation makes the live provider read durable under the

@@ -1,6 +1,6 @@
 import {
-  Checkbox, NumberInput, PasswordInput, Select, Textarea, TextInput,
-  type CheckboxProps, type NumberInputProps, type PasswordInputProps, type SelectProps, type TextareaProps, type TextInputProps,
+  Checkbox, MultiSelect, NumberInput, PasswordInput, Select, Textarea, TextInput,
+  type CheckboxProps, type MultiSelectProps, type NumberInputProps, type PasswordInputProps, type SelectProps, type TextareaProps, type TextInputProps,
 } from '@mantine/core';
 
 export function TextField(props: TextInputProps) {
@@ -17,6 +17,10 @@ export function PasswordField(props: PasswordInputProps) {
 
 export function SelectField(props: SelectProps) {
   return <Select radius={0} searchable {...props} />;
+}
+
+export function MultiSelectField(props: MultiSelectProps) {
+  return <MultiSelect radius={0} searchable {...props} />;
 }
 
 export function NumberField(props: NumberInputProps) {

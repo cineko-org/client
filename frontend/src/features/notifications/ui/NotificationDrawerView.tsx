@@ -43,7 +43,7 @@ export function NotificationDrawerView({ opened, notices, onClose, onClear }: No
                 <Group align="flex-start" gap="sm" wrap="nowrap">
                   <NoticeIcon tone={notice.tone} />
                   <Stack gap={2} style={{ flex: 1 }}>
-                    <Text size="sm">{notice.message}</Text>
+                    <Text size="sm" style={{ whiteSpace: 'pre-line', overflowWrap: 'anywhere' }}>{notice.message}</Text>
                     <Text size="xs" c="dimmed">{new Date(notice.createdAt).toLocaleString('ko-KR')}</Text>
                   </Stack>
                 </Group>

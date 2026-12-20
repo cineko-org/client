@@ -349,3 +349,12 @@ func watchClaimedShowtime(
 		ctx, monitor, preset, theater, auditorium, showtimeProtoFromDomain(showtime),
 	)
 }
+
+func TestSingleLookSeatWatchPolicyNeverRefreshes(t *testing.T) {
+	if normalized := SingleLookSeatWatchPolicy().normalized(); normalized != (ClaimedSeatWatchPolicy{}) {
+		t.Fatalf("single look policy = %+v, want no refresh watch", normalized)
+	}
+	if SingleLookSeatWatchPolicy() == (ClaimedSeatWatchPolicy{}) {
+		t.Fatal("single look policy equals the unset policy, which means watch until the showtime")
+	}
+}

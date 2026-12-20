@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net"
 	"net/url"
+	"regexp"
 	"strings"
 )
 
@@ -14,8 +15,12 @@ const (
 	listenVariable       = "CINEKO_SERVER_LISTEN"
 	allowedHostsVariable = "CINEKO_SERVER_ALLOWED_HOSTS"
 	browserViewVariable  = "CINEKO_BROWSER_VIEW_URL"
+	publicURLVariable    = "CINEKO_SERVER_PUBLIC_URL"
+	screenSizeVariable   = "CINEKO_SCREEN_GEOMETRY"
 	defaultListenAddress = "127.0.0.1:8787"
 )
+
+var screenSizePattern = regexp.MustCompile(`^[1-9][0-9]{2,4}x[1-9][0-9]{2,4}$`)
 
 // Config is the listener and access configuration of the server build.
 type Config struct {
@@ -26,6 +31,30 @@ type Config struct {
 	// BrowserView is the noVNC origin that shows the booking browser. Nil
 	// means the remote browser view is not available.
 	BrowserView *url.URL
+	// PublicURL is the address people open the UI at from other devices. It
+	// only goes into notification messages. Nil means messages carry no link.
+	PublicURL *url.URL
+	// ScreenSize is the size the booking browser's display starts with, as
+	// "1920x1200". The remote view changes the size to fit the device that
+	// looks at it, and this is what it goes back to. Empty means unknown.
+	ScreenSize string
+}
+
+// AppLink is the UI address for notification messages, or "" when unknown.
+func (config Config) AppLink() string {
+	if config.PublicURL == nil {
+		return ""
+	}
+	return config.PublicURL.String() + "/"
+}
+
+// PaymentLink is where a person on another device finds the retained
+// payment window: the remote browser view when there is one, else the UI.
+func (config Config) PaymentLink() string {
+	if config.PublicURL == nil || config.BrowserView == nil {
+		return config.AppLink()
+	}
+	return config.PublicURL.String() + browserViewPrefix + "/"
 }
 
 // ConfigFromEnvironment reads the server configuration. Unset variables keep
@@ -55,7 +84,33 @@ func ConfigFromEnvironment(lookup func(string) (string, bool)) (Config, error) {
 		}
 		config.BrowserView = target
 	}
+	if value := lookupTrimmed(lookup, publicURLVariable); value != "" {
+		target, err := parsePublicURL(value)
+		if err != nil {
+			return Config{}, err
+		}
+		config.PublicURL = target
+	}
+	if value := lookupTrimmed(lookup, screenSizeVariable); value != "" {
+		if !screenSizePattern.MatchString(value) {
+			return Config{}, fmt.Errorf("%s must be a size such as 1920x1200", screenSizeVariable)
+		}
+		config.ScreenSize = value
+	}
 	return config, nil
+}
+
+func parsePublicURL(value string) (*url.URL, error) {
+	target, err := url.Parse(value)
+	if err != nil || target.Host == "" || (target.Scheme != "http" && target.Scheme != "https") {
+		return nil, fmt.Errorf("%s must be an http or https address", publicURLVariable)
+	}
+	if target.User != nil || target.RawQuery != "" || target.Fragment != "" {
+		return nil, errors.New(publicURLVariable + " must not contain credentials, a query, or a fragment")
+	}
+	target.Path = strings.TrimRight(target.Path, "/")
+	target.RawPath = ""
+	return target, nil
 }
 
 func parseBrowserView(value string) (*url.URL, error) {

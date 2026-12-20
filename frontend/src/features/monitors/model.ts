@@ -21,6 +21,8 @@ export interface MonitorForm {
   seatCount: number;
   seatType: string;
   watchCancellationSeats: boolean;
+  /** Showtimes listed fewer than this many days after today are not booked. */
+  minDaysAhead: number;
   weekdays: string[];
   earliestTime: string;
   latestTime: string;
@@ -50,15 +52,18 @@ export const seatTypeOptions = [
 
 export const initialMonitorForm: MonitorForm = {
 	id: '', revision: 0, movieId: '', movie: '', presetId: '', weekdays: [],
-  seatCount: 1, seatType: 'standard', watchCancellationSeats: true,
+  seatCount: 1, seatType: 'standard', watchCancellationSeats: true, minDaysAhead: 1,
   earliestTime: '', latestTime: '',
 };
+
+/** The contract's upper bound on Monitor.minDaysAhead. */
+export const maxMinDaysAhead = 30;
 
 export function formFromMonitor(monitor: Monitor, revision = 0): MonitorForm {
 	return {
 		id: monitor.id, revision, movieId: monitor.movieId, movie: monitor.movieTitle, presetId: monitor.presetId,
 		seatCount: monitor.seatCount || 1, seatType: monitor.seatType || 'standard',
-		watchCancellationSeats: monitor.watchCancellationSeats,
+		watchCancellationSeats: monitor.watchCancellationSeats, minDaysAhead: monitor.minDaysAhead,
 	    weekdays: monitor.targetWeekdays.map(String),
 	    earliestTime: localTimeText(monitor.earliestTime), latestTime: localTimeText(monitor.latestTime),
   };
@@ -66,14 +71,14 @@ export function formFromMonitor(monitor: Monitor, revision = 0): MonitorForm {
 
 export function scheduleDescription(form: Pick<MonitorForm, 'weekdays'>): string {
   if (form.weekdays.length > 0) return '선택한 요일에 예매가 열릴 때까지 계속 확인합니다.';
-  return '반복 요일을 하나 이상 선택하세요.';
+  return '요일을 고르지 않으면 모든 요일을 확인합니다.';
 }
 
 export function monitorFormError(form: MonitorForm): string {
 	if (!form.movieId || !form.presetId) return '영화와 좌석 프리셋을 선택하세요.';
   if (!Number.isInteger(form.seatCount) || form.seatCount < 1 || form.seatCount > 8) return '예매 인원은 1명부터 8명까지 입력하세요.';
   if (!form.seatType.trim()) return '좌석 타입을 선택하세요.';
-  if (form.weekdays.length === 0) return '반복 요일을 하나 이상 선택하세요.';
+  if (!Number.isInteger(form.minDaysAhead) || form.minDaysAhead < 0 || form.minDaysAhead > maxMinDaysAhead) return `예매 시작일은 0일부터 ${maxMinDaysAhead}일 뒤까지 입력하세요.`;
   return '';
 }
 
@@ -84,7 +89,7 @@ export function monitorSaveRequest(form: MonitorForm, userId: string, commandId 
 	const monitor = create(MonitorSchema, {
 		id: form.id, userId, presetId: form.presetId, movieId: form.movieId, movieTitle: form.movie,
 		seatCount: form.seatCount, seatType: form.seatType,
-		watchCancellationSeats: form.watchCancellationSeats,
+		watchCancellationSeats: form.watchCancellationSeats, minDaysAhead: form.minDaysAhead,
 		targetWeekdays: form.weekdays.map(Number),
 		earliestTime: earliest.length === 2 ? create(LocalTimeSchema, { hour: earliest[0], minute: earliest[1] }) : undefined,
 		latestTime: latest.length === 2 ? create(LocalTimeSchema, { hour: latest[0], minute: latest[1] }) : undefined,
@@ -96,11 +101,18 @@ export function monitorSaveRequest(form: MonitorForm, userId: string, commandId 
 }
 
 export function monitorScheduleLabel(monitor: Partial<Monitor>): string {
-  if (monitor.targetWeekdays?.length) {
-    const names = monitor.targetWeekdays.map((day) => weekdayOptions[day]?.label).filter(Boolean).join(' · ');
-    return `매주 ${names}요일 · 찾을 때까지 계속`;
-  }
-  return '대상 요일 없음';
+  const days = monitor.targetWeekdays?.length
+    ? `매주 ${monitor.targetWeekdays.map((day) => weekdayOptions[day]?.label).filter(Boolean).join(' · ')}요일`
+    : '모든 요일';
+  const start = monitor.minDaysAhead ? ` · ${daysAheadLabel(monitor.minDaysAhead)}` : '';
+  return `${days}${start} · 찾을 때까지 계속`;
+}
+
+/** Names the first date a monitor books, counted from today. */
+export function daysAheadLabel(days: number): string {
+  if (days <= 0) return '오늘 회차부터';
+  if (days === 1) return '내일 회차부터';
+  return `${days}일 뒤 회차부터`;
 }
 
 export function monitorTimeLabel(monitor: Partial<Monitor>): string {

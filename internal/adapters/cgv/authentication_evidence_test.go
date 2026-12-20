@@ -3,9 +3,11 @@ package cgv
 import (
 	"context"
 	"errors"
+	"strings"
 	"testing"
 	"time"
 
+	"github.com/cineko-org/client/internal/logging"
 	"github.com/mxschmitt/playwright-go"
 )
 
@@ -96,5 +98,26 @@ func TestAuthenticationEndpointRejectsForeignAndPublicResponses(t *testing.T) {
 		if _, trusted := authenticationEndpoint(raw); trusted {
 			t.Fatalf("trusted %s", raw)
 		}
+	}
+}
+
+func TestOnlyAnUnrefreshedRejectionIsReportedAsLostLogin(t *testing.T) {
+	var output strings.Builder
+	restore := logging.SetOutput(&output)
+	defer restore()
+	adapter := &Adapter{ctx: context.Background()}
+	adapter.authEvidence.reset()
+	if authenticated, err := adapter.authenticationTimedOut(); authenticated || !errors.Is(err, ErrAuthenticationUnverified) {
+		t.Fatalf("no evidence yielded %v/%v", authenticated, err)
+	}
+	adapter.authEvidence.observe(time.Now(), false)
+	if output.Len() != 0 {
+		t.Fatalf("nothing is decided before the wait ends: %s", output.String())
+	}
+	if authenticated, err := adapter.authenticationTimedOut(); authenticated || err != nil {
+		t.Fatalf("standing rejection yielded %v/%v", authenticated, err)
+	}
+	if strings.Count(output.String(), `"level":"WARN"`) != 1 || !strings.Contains(output.String(), "account.authentication.lost") {
+		t.Fatalf("lost login not reported once: %s", output.String())
 	}
 }

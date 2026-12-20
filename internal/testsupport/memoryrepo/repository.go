@@ -186,6 +186,9 @@ func (repository *Repository) GetReservation(ctx context.Context, id string) (*c
 func (repository *Repository) ListReservationsByUser(ctx context.Context, userID string) ([]*clientpb.Resource, error) {
 	return repository.list(ctx, repository.reservations, userID)
 }
+func (repository *Repository) DeleteReservation(ctx context.Context, id string) error {
+	return repository.delete(ctx, repository.reservations, id)
+}
 func (repository *Repository) PutExternalOperation(ctx context.Context, value *clientpb.Resource) error {
 	return repository.put(ctx, repository.operations, value)
 }

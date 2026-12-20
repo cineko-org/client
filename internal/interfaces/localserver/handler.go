@@ -2,6 +2,7 @@ package localserver
 
 import (
 	"context"
+	_ "embed"
 	"encoding/json"
 	"errors"
 	"io"
@@ -13,10 +14,20 @@ import (
 const (
 	maximumSettingsBytes = 1 << 20
 	browserViewPrefix    = "/browser"
-	// browserViewPage opens noVNC connected to the WebSocket this server
-	// proxies under the same prefix.
-	browserViewPage = browserViewPrefix + "/vnc.html?autoconnect=1&reconnect=1&resize=scale&path=browser/websockify"
 )
+
+// browserViewPage is the entry of the remote view. It shows noVNC, which the
+// rest of the prefix proxies, at the size of the device that opened it.
+//
+//go:embed browser_view.html
+var browserViewPage []byte
+
+// favicon answers the request every browser makes on its own. The desktop
+// window never asks for one, so the shared application has no such route and
+// would log each request as a failed one.
+//
+//go:embed favicon.png
+var favicon []byte
 
 // Bridge is the settings surface the desktop build binds into its window.
 // The server build reaches the same methods over HTTP.
@@ -48,6 +59,8 @@ type Options struct {
 	AllowedHosts []string
 	// BrowserView is the noVNC origin proxied under /browser/. Optional.
 	BrowserView *url.URL
+	// BrowserViewers learns when a person has the remote view open. Optional.
+	BrowserViewers *Viewers
 	// Info reports the current runtime state.
 	Info func() Info
 	// ScannerSettingsSaved runs after the Soxy settings change. Optional.
@@ -83,13 +96,19 @@ func NewHandler(options Options) (http.Handler, error) {
 	mux.HandleFunc("GET /healthz", func(writer http.ResponseWriter, _ *http.Request) {
 		writeJSON(writer, http.StatusOK, map[string]string{"status": "ok"})
 	})
+	mux.HandleFunc("GET /favicon.ico", func(writer http.ResponseWriter, _ *http.Request) {
+		writer.Header().Set("Content-Type", "image/png")
+		writer.Header().Set("Cache-Control", "public, max-age=86400")
+		_, _ = writer.Write(favicon)
+	})
 	mux.Handle("GET "+changesRoute, options.Changes)
 	// These routes stay out of the request log, which records the body of a
 	// failed request: a rejected save would write the Soxy token or a webhook
 	// secret to disk. The bridge methods log their own outcome without it.
 	mux.Handle("/api/server/", noStore(api))
-	mux.Handle(browserViewPrefix+"/", browserView(options.BrowserView))
-	mux.Handle(browserViewPrefix, browserView(options.BrowserView))
+	view := browserView(options.BrowserView, options.BrowserViewers)
+	mux.Handle(browserViewPrefix+"/", view)
+	mux.Handle(browserViewPrefix, view)
 	mux.Handle("/", options.Application)
 	return newAccessGuard(options.AllowedHosts).wrap(mux), nil
 }
@@ -134,7 +153,7 @@ func saveSettings(save func(string) (string, error), saved func(context.Context)
 
 // browserView proxies noVNC, including its WebSocket, so the booking browser
 // is reached through the same guarded origin as the UI.
-func browserView(target *url.URL) http.Handler {
+func browserView(target *url.URL, viewers *Viewers) http.Handler {
 	if target == nil {
 		return http.NotFoundHandler()
 	}
@@ -146,9 +165,23 @@ func browserView(target *url.URL) http.Handler {
 	}
 	stripped := http.StripPrefix(browserViewPrefix, proxy)
 	return http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
-		if request.URL.Path == browserViewPrefix || request.URL.Path == browserViewPrefix+"/" {
-			http.Redirect(writer, request, browserViewPage, http.StatusFound)
+		switch request.URL.Path {
+		case browserViewPrefix:
+			// The page names noVNC's files relative to the prefix.
+			http.Redirect(writer, request, browserViewPrefix+"/", http.StatusFound)
 			return
+		case browserViewPrefix + "/":
+			writer.Header().Set("Content-Type", "text/html; charset=utf-8")
+			writer.Header().Set("Cache-Control", "no-cache")
+			_, _ = writer.Write(browserViewPage)
+			return
+		}
+		// The proxy returns from a WebSocket request only when the viewer
+		// disconnects, so the request spans the time the view is on screen.
+		if viewers != nil && isBrowserViewSocket(request.URL.Path) {
+			fits := request.URL.Query().Has(fittingViewerQuery)
+			viewers.enter(fits)
+			defer viewers.leave(fits)
 		}
 		stripped.ServeHTTP(writer, request)
 	})

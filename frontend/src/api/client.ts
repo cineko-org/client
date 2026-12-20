@@ -44,6 +44,19 @@ export function createRequestID(): string {
 	return `${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`;
 }
 
+/**
+ * Returns a random UUID. Browsers expose crypto.randomUUID only on HTTPS and
+ * localhost, and the server build is also opened over plain HTTP on a LAN.
+ */
+export function randomID(): string {
+	if (typeof crypto.randomUUID === 'function') return crypto.randomUUID();
+	const bytes = crypto.getRandomValues(new Uint8Array(16));
+	bytes[6] = (bytes[6] & 0x0f) | 0x40;
+	bytes[8] = (bytes[8] & 0x3f) | 0x80;
+	const hex = [...bytes].map((value) => value.toString(16).padStart(2, '0')).join('');
+	return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
+}
+
 /** Emits the same JSON event shape to Wails' terminal logger and web console. */
 export function logClientEvent(
 	level: ClientLogLevel,
@@ -209,7 +222,16 @@ export function watchProtoEvent<Response extends Message>(
 			onError(new Error('Cineko가 올바르지 않은 좌석 배치 상태를 보냈습니다.'));
 		}
 	});
+	// The server announces a finished watch. Without this the closed stream
+	// would arrive as an error and EventSource would reconnect.
+	let ended = false;
+	source.addEventListener(`${eventType}.end`, () => {
+		ended = true;
+		source.close();
+		finish(200);
+	});
 	source.addEventListener('error', () => {
+		if (ended) return;
 		const error = new Error('Cineko 좌석 배치 연결이 끊어졌습니다.');
 		finish(0, error);
 		onError(error);

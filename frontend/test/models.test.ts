@@ -1,14 +1,14 @@
 import { create } from '@bufbuild/protobuf';
 import { describe, expect, it } from 'vitest';
 import {
-	LocalTimeSchema, MonitorSchema, MonitorStateSchema,
+	LocalTimeSchema, MonitorPaymentUnknownSchema, MonitorPendingSchema, MonitorSchema, MonitorStateSchema, MonitorTriggeredSchema,
 	MovieSchema, PresetSchema, ProxyNetworkSchema, NetworkSettingsSchema,
-	ReservationBookedSchema, ReservationCancelledSchema, ReservationSchema, SeatPreferenceSchema, TheaterSchema, WebhookTargetSchema,
+	ReservationBookedSchema, ReservationCancelledSchema, ReservationPreparedSchema, ReservationSchema, SeatPreferenceSchema, TheaterSchema, WebhookTargetSchema,
 	DirectNetworkSchema, type Theater,
 } from '../src/api/proto';
 import { emptyAppState } from '../src/features/application/model';
 import {
-	formFromMonitor, initialMonitorForm, monitorFormError,
+	daysAheadLabel, formFromMonitor, initialMonitorForm, monitorFormError,
 	monitorBookingLabel, monitorScheduleLabel, monitorTimeLabel, monitorSaveRequest, monitorStatusLabel,
 	monitorWatchLabel,
 	scheduleDescription, weekdayOptions, orderedCatalogMovies,
@@ -24,7 +24,8 @@ import {
 } from '../src/features/presets/model';
 import { networkForm, networkSettingsInput, networkUsageDescription } from '../src/features/settings/model';
 import { hookForms, hookSettingsInput, selectAllHookEvents, toggleHookEvent } from '../src/features/settings/hookModel';
-import { reservationReference, reservationStatusLabel } from '../src/features/reservations/model';
+import { reservationPhase, reservationReference, reservationStatusColor, reservationStatusLabel } from '../src/features/reservations/model';
+import { monitorStatus } from '../src/api/resources';
 
 const time = (value: string) => {
 	const [hour, minute] = value.split(':').map(Number);
@@ -65,7 +66,7 @@ describe('monitor model', () => {
 	});
 
 	it.each([
-		[{ ...initialMonitorForm }, '반복 요일을 하나 이상 선택하세요.'],
+		[{ ...initialMonitorForm }, '요일을 고르지 않으면 모든 요일을 확인합니다.'],
 		[{ ...initialMonitorForm, weekdays: ['1'] }, '선택한 요일에 예매가 열릴 때까지 계속 확인합니다.'],
 	])('describes schedule %#', (form, expected) => expect(scheduleDescription(form)).toBe(expected));
 
@@ -74,8 +75,14 @@ describe('monitor model', () => {
 		const selected = { ...initialMonitorForm, movieId: 'movie', movie: '영화', presetId: 'preset' };
 		expect(monitorFormError({ ...selected, seatCount: 0 })).toBe('예매 인원은 1명부터 8명까지 입력하세요.');
 		expect(monitorFormError({ ...selected, seatType: '' })).toBe('좌석 타입을 선택하세요.');
-		expect(monitorFormError(selected)).toBe('반복 요일을 하나 이상 선택하세요.');
+		// No weekday means every weekday, the same way an empty time range means all day.
+		expect(monitorFormError(selected)).toBe('');
 		expect(monitorFormError({ ...selected, weekdays: ['1'] })).toBe('');
+		expect(monitorFormError({ ...selected, minDaysAhead: 0 })).toBe('');
+		expect(monitorFormError({ ...selected, minDaysAhead: 30 })).toBe('');
+		for (const minDaysAhead of [-1, 31, 1.5]) {
+			expect(monitorFormError({ ...selected, minDaysAhead })).toBe('예매 시작일은 0일부터 30일 뒤까지 입력하세요.');
+		}
 	});
 
 	it('maps the editor form to the protobuf resource mutation', () => {
@@ -88,7 +95,7 @@ describe('monitor model', () => {
 		if (mutation.resource.case !== 'monitor') return;
 		expect(mutation.resource.value).toMatchObject({
 			id: 'monitor', userId: 'user', movieId: 'movie', seatCount: 1, seatType: 'standard',
-			watchCancellationSeats: true, targetWeekdays: [1, 6],
+			watchCancellationSeats: true, targetWeekdays: [1, 6], minDaysAhead: 1,
 		});
 	});
 
@@ -104,9 +111,12 @@ describe('monitor model', () => {
 	});
 
 	it('labels monitor schedules and time windows', () => {
-		expect(monitorScheduleLabel({})).toBe('대상 요일 없음');
+		expect(monitorScheduleLabel({})).toBe('모든 요일 · 찾을 때까지 계속');
 		expect(monitorScheduleLabel({ targetWeekdays: [1, 6] })).toBe('매주 월 · 토요일 · 찾을 때까지 계속');
 		expect(monitorScheduleLabel({ targetWeekdays: [8] })).toBe('매주 요일 · 찾을 때까지 계속');
+		expect(monitorScheduleLabel({ targetWeekdays: [6], minDaysAhead: 1 })).toBe('매주 토요일 · 내일 회차부터 · 찾을 때까지 계속');
+		expect(monitorScheduleLabel({ minDaysAhead: 3 })).toBe('모든 요일 · 3일 뒤 회차부터 · 찾을 때까지 계속');
+		expect(daysAheadLabel(0)).toBe('오늘 회차부터');
 		expect(monitorTimeLabel({ earliestTime: time('18:00'), latestTime: time('22:00') })).toBe('18:00–22:00');
 		expect(monitorTimeLabel({ earliestTime: time('18:00') })).toBe('18:00 이후');
 		expect(monitorTimeLabel({ latestTime: time('22:00') })).toBe('22:00 이전');
@@ -121,12 +131,12 @@ describe('monitor model', () => {
 		]);
 		const stored = create(MonitorSchema, {
 			id: 'monitor', movieId: 'movie', movieTitle: '영화', presetId: 'preset', userId: 'user', seatCount: 2, seatType: 'recliner',
-			watchCancellationSeats: true,
+			watchCancellationSeats: true, minDaysAhead: 2,
 			targetWeekdays: [1],
 			earliestTime: time('18:00'), latestTime: time('22:00'),
 		});
-		expect(formFromMonitor(stored)).toMatchObject({ id: 'monitor', movieId: 'movie', seatCount: 2, seatType: 'recliner', watchCancellationSeats: true, weekdays: ['1'] });
-		expect(formFromMonitor(create(MonitorSchema))).toMatchObject({ seatCount: 1, seatType: 'standard', watchCancellationSeats: false });
+		expect(formFromMonitor(stored)).toMatchObject({ id: 'monitor', movieId: 'movie', seatCount: 2, seatType: 'recliner', watchCancellationSeats: true, minDaysAhead: 2, weekdays: ['1'] });
+		expect(formFromMonitor(create(MonitorSchema))).toMatchObject({ seatCount: 1, seatType: 'standard', watchCancellationSeats: false, minDaysAhead: 0 });
 		expect(monitorStatusLabel('unknown')).toBe('unknown');
 	});
 
@@ -226,19 +236,46 @@ describe('network settings model', () => {
 		const targets = hookSettingsInput([{ ...forms[0], name: ' Discord ', url: ' https://discord.com/api/webhooks/1/token ', eventKinds: ['monitor.completed', 'reservation.cancelled', 'monitor.completed'] }]);
 		expect(targets[0]).toMatchObject({ name: 'Discord', url: 'https://discord.com/api/webhooks/1/token', eventKinds: ['monitor.completed', 'reservation.cancelled'], secret: '' });
 		expect(selectAllHookEvents(true)).toEqual([]);
-		expect(selectAllHookEvents(false)).toEqual(['monitor.completed', 'monitor.failed', 'monitor.stopped', 'payment.expired', 'reservation.cancelled']);
+		expect(selectAllHookEvents(false)).toEqual(['monitor.completed', 'monitor.failed', 'payment.expired', 'payment.browser_failed', 'reservation.cancelled']);
 		expect(toggleHookEvent(['monitor.completed'], 'monitor.failed', true)).toEqual(['monitor.completed', 'monitor.failed']);
 		expect(toggleHookEvent(['monitor.completed', 'monitor.failed'], 'monitor.completed', false)).toEqual(['monitor.failed']);
 	});
 });
 
+const monitorHolding = (state: 'triggered' | 'paymentUnknown' | 'pending', reservationId = 'r') => create(MonitorSchema, {
+	id: 'm', reservationId,
+	state: create(MonitorStateSchema, {
+		state: state === 'triggered' ? { case: 'triggered', value: create(MonitorTriggeredSchema) }
+			: state === 'paymentUnknown' ? { case: 'paymentUnknown', value: create(MonitorPaymentUnknownSchema) }
+			: { case: 'pending', value: create(MonitorPendingSchema) },
+	}),
+});
+
 describe('reservation model', () => {
-	it('labels known states and preserves unknown states', () => {
-		expect(['booked', 'cancelled', 'cancellationCommitting', 'cancellationUnknown', 'prepared', 'custom'].map(reservationStatusLabel)).toEqual(['예약 완료', '취소 완료', '취소 처리 중', '취소 결과 확인 필요', '결제 준비', 'custom']);
+	it('labels known phases and preserves unknown ones', () => {
+		expect(['awaitingPayment', 'paymentUnknown', 'unpaid', 'booked', 'cancelled', 'cancellationCommitting', 'cancellationUnknown', 'custom'].map(reservationStatusLabel))
+			.toEqual(['결제 대기', '결제 결과 확인 필요', '결제 없이 종료', '예약 완료', '취소 완료', '취소 처리 중', '취소 결과 확인 필요', 'custom']);
 		expect(reservationReference('booked', '1234-5678')).toBe('1234-5678');
-		expect(reservationReference('prepared', '')).toBe('결제를 기다리는 중');
+		expect(reservationReference('awaitingPayment', '')).toBe('CGV가 좌석을 약 5분만 잡아 둡니다. 결제 화면에서 결제를 마치세요.');
+		expect(reservationReference('paymentUnknown', '')).toBe('CGV 예매 내역에서 결제 여부를 확인하세요.');
+		expect(reservationReference('unpaid', '')).toBe('좌석 선점이 풀렸습니다.');
 		expect(reservationReference('cancellationCommitting', '')).toBe('취소 처리를 확인하는 중');
 		expect(reservationReference('cancellationUnknown', '')).toBe('CGV 취소 내역 확인 필요');
 		expect(reservationReference('custom', '')).toBe('예매번호 없음');
+		expect(['booked', 'awaitingPayment', 'paymentUnknown', 'cancelled', 'unpaid'].map(reservationStatusColor))
+			.toEqual(['green', 'orange', 'orange', 'yellow', 'gray']);
+	});
+
+	it('tells an open payment window from a seat hold that has ended', () => {
+		const hold = create(ReservationSchema, { id: 'r', monitorId: 'm', state: { case: 'prepared', value: create(ReservationPreparedSchema) } });
+		expect(reservationPhase(hold, [monitorHolding('triggered')])).toBe('awaitingPayment');
+		expect(reservationPhase(hold, [monitorHolding('paymentUnknown')])).toBe('paymentUnknown');
+		// The monitor went back to watching, or holds seats for a later reservation.
+		expect(reservationPhase(hold, [monitorHolding('pending', '')])).toBe('unpaid');
+		expect(reservationPhase(hold, [monitorHolding('triggered', 'later')])).toBe('unpaid');
+		expect(reservationPhase(hold, [])).toBe('unpaid');
+		expect(reservationPhase(create(ReservationSchema, { id: 'r', state: { case: 'booked', value: create(ReservationBookedSchema) } }), [monitorHolding('triggered')])).toBe('booked');
+		expect(monitorStatus(monitorHolding('paymentUnknown'))).toBe('payment_unknown');
+		expect(monitorStatus(create(MonitorSchema, {}))).toBe('pending');
 	});
 });

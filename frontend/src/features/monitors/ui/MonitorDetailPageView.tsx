@@ -63,7 +63,7 @@ export function MonitorDetailPageView({ runtime, monitor, mutating, onBack, onEd
           detail={paymentUnknown
             ? 'CGV 예매 내역을 확인한 뒤 다시 실행하세요.'
             : awaitingPayment
-            ? '결제 화면을 최대 15분 동안 유지합니다.'
+            ? '결제 화면을 열어 두었습니다. CGV 좌석 선점은 약 5분입니다.'
 			: monitor.updatedAt ? new Date(Number(monitor.updatedAt.seconds) * 1000).toLocaleString('ko-KR') : '업데이트 기록 없음'}
 		  color={presentation.color}
 		  processing={presentation.active}

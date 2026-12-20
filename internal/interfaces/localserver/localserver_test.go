@@ -114,6 +114,42 @@ func TestConfigFromEnvironment(t *testing.T) {
 	}
 }
 
+func TestNotificationLinksFollowThePublicAddress(t *testing.T) {
+	t.Parallel()
+	lookup := func(values map[string]string) func(string) (string, bool) {
+		return func(name string) (string, bool) {
+			value, found := values[name]
+			return value, found
+		}
+	}
+	config, err := ConfigFromEnvironment(lookup(map[string]string{"CINEKO_BROWSER_VIEW_URL": "http://127.0.0.1:6080"}))
+	if err != nil || config.AppLink() != "" || config.PaymentLink() != "" {
+		t.Fatalf("links without a public address = %q, %q, %v; want none", config.AppLink(), config.PaymentLink(), err)
+	}
+	config, err = ConfigFromEnvironment(lookup(map[string]string{"CINEKO_SERVER_PUBLIC_URL": " https://cineko.home.test:8443/app/ "}))
+	if err != nil || config.AppLink() != "https://cineko.home.test:8443/app/" || config.PaymentLink() != config.AppLink() {
+		t.Fatalf("links without a browser view = %q, %q, %v", config.AppLink(), config.PaymentLink(), err)
+	}
+	config, err = ConfigFromEnvironment(lookup(map[string]string{
+		"CINEKO_SERVER_PUBLIC_URL": "http://cineko.home.test:8787",
+		"CINEKO_BROWSER_VIEW_URL":  "http://127.0.0.1:6080",
+	}))
+	if err != nil || config.AppLink() != "http://cineko.home.test:8787/" || config.PaymentLink() != "http://cineko.home.test:8787/browser/" {
+		t.Fatalf("links with a browser view = %q, %q, %v", config.AppLink(), config.PaymentLink(), err)
+	}
+	for name, value := range map[string]string{
+		"no scheme": "cineko.home.test:8787",
+		"scheme":    "ftp://cineko.home.test",
+		"query":     "http://cineko.home.test/?next=1",
+		// #nosec G101 -- placeholder credentials that the parser must reject.
+		"credentials": "http://user:pass@cineko.home.test",
+	} {
+		if _, err := ConfigFromEnvironment(lookup(map[string]string{"CINEKO_SERVER_PUBLIC_URL": value})); err == nil {
+			t.Errorf("%s: invalid public address was accepted", name)
+		}
+	}
+}
+
 func TestHandlerAcceptsOnlyKnownHosts(t *testing.T) {
 	t.Parallel()
 	handler := newTestHandler(t, func(options *Options) { options.AllowedHosts = []string{"cineko.home.test"} })
@@ -246,6 +282,24 @@ func TestUnmatchedRoutesReachTheApplication(t *testing.T) {
 	}
 }
 
+func TestFaviconIsServedWithoutReachingTheApplication(t *testing.T) {
+	t.Parallel()
+	handler := newTestHandler(t, func(options *Options) {
+		options.Application = http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+			t.Error("the favicon request reached the application")
+		})
+	})
+
+	response := serve(t, handler, http.MethodGet, "/favicon.ico", "", map[string]string{"Host": "localhost:8787"})
+
+	if response.Code != http.StatusOK || response.Header().Get("Content-Type") != "image/png" {
+		t.Fatalf("favicon response = %d %q", response.Code, response.Header().Get("Content-Type"))
+	}
+	if !strings.HasPrefix(response.Body.String(), "\x89PNG") {
+		t.Fatal("favicon body is not a PNG image")
+	}
+}
+
 func TestNewHandlerRequiresDependencies(t *testing.T) {
 	t.Parallel()
 	if _, err := NewHandler(Options{}); err == nil {
@@ -311,7 +365,14 @@ func TestBrowserViewProxiesPagesAndWebSocket(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	server := httptest.NewServer(newTestHandler(t, func(options *Options) { options.BrowserView = target }))
+	viewers := NewViewers(nil)
+	fittingLeft := make(chan struct{}, 1)
+	viewers.WhenFittingViewersLeft(func() { fittingLeft <- struct{}{} })
+	started := time.Now()
+	later := started.Add(time.Hour)
+	server := httptest.NewServer(newTestHandler(t, func(options *Options) {
+		options.BrowserView, options.BrowserViewers = target, viewers
+	}))
 	t.Cleanup(server.Close)
 	host := strings.TrimPrefix(server.URL, "http://")
 
@@ -330,12 +391,22 @@ func TestBrowserViewProxiesPagesAndWebSocket(t *testing.T) {
 		content, _ := io.ReadAll(response.Body)
 		return response.StatusCode, response.Header.Get("Location"), string(content)
 	}
-	if status, location, _ := get("/browser/"); status != http.StatusFound ||
-		location != "/browser/vnc.html?autoconnect=1&reconnect=1&resize=scale&path=browser/websockify" {
-		t.Fatalf("browser view entry = %d %q", status, location)
+	if status, location, _ := get("/browser"); status != http.StatusFound || location != "/browser/" {
+		t.Fatalf("browser view without the slash = %d %q", status, location)
+	}
+	// The entry page asks noVNC to size the remote screen to a phone, with
+	// the mark that has it restored, and to scale it on a larger screen. Both
+	// reach the WebSocket through this server.
+	if status, _, body := get("/browser/"); status != http.StatusOK ||
+		!strings.Contains(body, `'vnc.html?autoconnect=1&reconnect=1&resize=remote&path=browser/websockify%3Ffit'`) ||
+		!strings.Contains(body, `'vnc.html?autoconnect=1&reconnect=1&resize=scale&path=browser/websockify'`) {
+		t.Fatalf("browser view entry = %d %q", status, body)
 	}
 	if _, _, body := get("/browser/app/ui.js"); body != "upstream /app/ui.js" {
 		t.Fatalf("proxied page = %q, want the path without the prefix", body)
+	}
+	if viewers.SeenSince(started) {
+		t.Fatal("loading the viewer page counted as watching the browser")
 	}
 
 	connection, err := (&net.Dialer{}).DialContext(t.Context(), "tcp", host)
@@ -344,7 +415,7 @@ func TestBrowserViewProxiesPagesAndWebSocket(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = connection.Close() })
 	_ = connection.SetDeadline(time.Now().Add(5 * time.Second))
-	_, _ = io.WriteString(connection, "GET /browser/websockify HTTP/1.1\r\nHost: "+host+
+	_, _ = io.WriteString(connection, "GET /browser/websockify?fit HTTP/1.1\r\nHost: "+host+
 		"\r\nOrigin: http://"+host+"\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n")
 	reader := bufio.NewReader(connection)
 	status, err := reader.ReadString('\n')
@@ -364,6 +435,71 @@ func TestBrowserViewProxiesPagesAndWebSocket(t *testing.T) {
 	echoed := make([]byte, len("frame"))
 	if _, err := io.ReadFull(reader, echoed); err != nil || string(echoed) != "frame" {
 		t.Fatalf("WebSocket echo = %q, %v", echoed, err)
+	}
+	if !viewers.SeenSince(later) {
+		t.Fatal("an open WebSocket did not count as watching the browser")
+	}
+	_ = connection.Close()
+	for deadline := time.Now().Add(5 * time.Second); viewers.SeenSince(later); time.Sleep(10 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatal("the viewer still counted as watching after it disconnected")
+		}
+	}
+	if !viewers.SeenSince(started) {
+		t.Fatal("a viewer who has left was forgotten for the time it was connected")
+	}
+	select {
+	case <-fittingLeft:
+	case <-time.After(5 * time.Second):
+		t.Fatal("a phone viewer leaving did not have the display size restored")
+	}
+}
+
+func TestLastFittingViewerLeavingRunsTheRegisteredAction(t *testing.T) {
+	t.Parallel()
+	viewers := NewViewers(nil)
+	runs := 0
+	viewers.WhenFittingViewersLeft(func() { runs++ })
+	viewers.enter(false)
+	viewers.enter(true)
+	viewers.enter(true)
+	viewers.leave(true)
+	if runs != 0 {
+		t.Fatalf("ran %d times while a fitting viewer was still connected", runs)
+	}
+	viewers.leave(true)
+	if runs != 1 {
+		t.Fatalf("ran %d times, want once although a desktop viewer stayed", runs)
+	}
+	viewers.leave(false)
+	viewers.enter(true)
+	viewers.leave(true)
+	if runs != 2 {
+		t.Fatalf("ran %d times, want once for each time the fitting viewers left", runs)
+	}
+}
+
+func TestDisplaySizeIsCheckedBeforeItIsSet(t *testing.T) {
+	t.Parallel()
+	lookup := func(value string) func(string) (string, bool) {
+		return func(name string) (string, bool) {
+			if name != "CINEKO_SCREEN_GEOMETRY" {
+				return "", false
+			}
+			return value, true
+		}
+	}
+	config, err := ConfigFromEnvironment(lookup(" 1920x1200 "))
+	if err != nil || config.ScreenSize != "1920x1200" {
+		t.Fatalf("screen size = %q, %v", config.ScreenSize, err)
+	}
+	for _, size := range []string{"1920", "1920x", "0x1200", "1920x1200+0+0", "1920x1200 --output VNC-0", "wide"} {
+		if _, err := ConfigFromEnvironment(lookup(size)); err == nil {
+			t.Fatalf("configuration accepted the screen size %q", size)
+		}
+		if err := SetDisplaySize(t.Context(), size); err == nil {
+			t.Fatalf("SetDisplaySize accepted %q", size)
+		}
 	}
 }
 
@@ -397,5 +533,49 @@ func TestServeStopsWithOpenChangeStream(t *testing.T) {
 		}
 	case <-time.After(shutdownGrace - time.Second):
 		t.Fatal("Serve() waited for the open stream instead of ending it")
+	}
+}
+
+func TestRemoteViewCountsAsUsedOnlyWithInputSinceTheGivenTime(t *testing.T) {
+	t.Parallel()
+	now := time.Date(2026, 12, 20, 5, 0, 0, 0, time.UTC)
+	held := now.Add(-7 * time.Minute)
+	tests := []struct {
+		name string
+		// open says whether a viewer is connected.
+		open    bool
+		idle    time.Duration
+		idleErr error
+		want    bool
+	}{
+		{name: "nobody has the view open", idle: time.Second},
+		{name: "view open and touched after the hold", open: true, idle: 3 * time.Minute, want: true},
+		{name: "view open but untouched since before the hold", open: true, idle: 8 * time.Minute},
+		{name: "view open and the idle time cannot be read", open: true, idleErr: errors.New("no display"), want: true},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+			viewers := NewViewers(func(context.Context) (time.Duration, error) { return test.idle, test.idleErr })
+			viewers.now = func() time.Time { return now }
+			if test.open {
+				viewers.enter(false)
+			}
+			if got := viewers.UsedSince(held); got != test.want {
+				t.Fatalf("UsedSince() = %t, want %t", got, test.want)
+			}
+		})
+	}
+}
+
+func TestDisplayIdleTimeIsReadAsMilliseconds(t *testing.T) {
+	t.Parallel()
+	if idle, err := parseDisplayIdle("6943\n"); err != nil || idle != 6943*time.Millisecond {
+		t.Fatalf("parseDisplayIdle() = %v, %v", idle, err)
+	}
+	for _, output := range []string{"", "soon", "-5"} {
+		if _, err := parseDisplayIdle(output); err == nil {
+			t.Errorf("parseDisplayIdle(%q) accepted a value that is not a count of milliseconds", output)
+		}
 	}
 }

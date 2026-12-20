@@ -158,6 +158,14 @@ func (dispatcher *Dispatcher) deliver(event *clientpb.AppEvent) {
 			client.CloseIdleConnections()
 		}
 		cancel()
+		if err == nil {
+			// A delivered notification is otherwise only visible on the
+			// receiving side. The target's URL is a credential and stays out.
+			logging.Info(context.Background(), "hook.delivery.completed",
+				"event", "hook.delivery.completed", "scenario", "notification",
+				"operation", "deliver_hook", "outcome", "succeeded",
+				"target_name", target.GetName(), "event_kind", event.GetKind())
+		}
 		if err != nil && handler != nil {
 			handler(Failure{Target: target, Event: event, Err: err})
 		}
@@ -205,6 +213,9 @@ func normalizeTarget(index int, target *clientpb.WebhookTarget, adapters map[Kin
 	}
 	if err := validateTargetURL(target, kind, parsed); err != nil {
 		return nil, err
+	}
+	if query := parsed.Query(); kind == KindDiscord && query.Has(discordMentionRole) && !isDiscordID(query.Get(discordMentionRole)) {
+		return nil, fmt.Errorf("hook %q: %s must be a Discord role ID", target.GetId(), discordMentionRole)
 	}
 	target.SetEventKinds(uniqueStrings(target.GetEventKinds()))
 	return target, nil
@@ -430,21 +441,57 @@ func (webhookAdapter) Deliver(ctx context.Context, client *http.Client, target *
 
 type discordAdapter struct{}
 
+// discordMentionRole is a query parameter Cineko reads from a Discord hook
+// URL and removes before sending. A message that mentions a role reaches a
+// phone as a push notification where a plain channel message does not.
+const discordMentionRole = "mention_role"
+
 func (discordAdapter) Deliver(ctx context.Context, client *http.Client, target *clientpb.WebhookTarget, event *clientpb.AppEvent) error {
-	payload, err := json.Marshal(map[string]any{
-		"content":          fmt.Sprintf("[%s] %s", eventTone(event), event.GetMessage()),
-		"allowed_mentions": map[string]any{"parse": []string{}},
-	})
+	endpoint, role := discordEndpoint(target.GetUrl())
+	content := fmt.Sprintf("[%s] %s", eventTone(event), event.GetMessage())
+	mentions := map[string]any{"parse": []string{}}
+	if role != "" {
+		content = fmt.Sprintf("<@&%s> %s", role, content)
+		mentions["roles"] = []string{role}
+	}
+	payload, err := json.Marshal(map[string]any{"username": "Cineko", "content": content, "allowed_mentions": mentions})
 	if err != nil {
 		return err
 	}
-	request, err := http.NewRequestWithContext(ctx, http.MethodPost, target.GetUrl(), bytes.NewReader(payload))
+	request, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(payload))
 	if err != nil {
 		return err
 	}
 	request.Header.Set("Content-Type", "application/json")
 	request.Header.Set("User-Agent", "Cineko-Hook/1")
 	return send(client, request)
+}
+
+// discordEndpoint splits a hook URL into the URL to post to and the role to
+// mention. normalizeTarget has already checked that the URL and role parse.
+func discordEndpoint(rawURL string) (string, string) {
+	parsed, err := url.Parse(rawURL)
+	if err != nil || !parsed.Query().Has(discordMentionRole) {
+		return rawURL, ""
+	}
+	query := parsed.Query()
+	role := query.Get(discordMentionRole)
+	query.Del(discordMentionRole)
+	parsed.RawQuery = query.Encode()
+	return parsed.String(), role
+}
+
+// isDiscordID reports whether value has the form of a Discord snowflake.
+func isDiscordID(value string) bool {
+	if len(value) < 15 || len(value) > 20 {
+		return false
+	}
+	for _, digit := range value {
+		if digit < '0' || digit > '9' {
+			return false
+		}
+	}
+	return true
 }
 
 type slackAdapter struct{}

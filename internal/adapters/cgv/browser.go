@@ -32,6 +32,9 @@ var (
 	ErrCaptchaRequired        = errors.New("manual CAPTCHA entry is required")
 	ErrProviderThrottled      = errors.New("CGV temporarily limited requests")
 	ErrProviderAccessBlocked  = errors.New("CGV blocked the current request")
+	// ErrShowtimeClosed means the page works but CGV does not take bookings
+	// for the target: the date is not offered or the showtime is closed.
+	ErrShowtimeClosed = errors.New("CGV is not taking bookings for this showtime")
 )
 
 type BrowserConfig struct {
@@ -41,12 +44,17 @@ type BrowserConfig struct {
 	ArtifactsDir     string
 	Headless         bool
 	StartMinimized   bool
-	RestoreSession   bool
-	BlockResources   bool
-	UserAgentMode    UserAgentMode
-	Proxy            *BrowserProxy
-	Capacity         int
-	NetworkCapture   *networkcapture.Store
+	// FillScreenAtPayment maximizes the payment window instead of placing
+	// it at a fixed size. It is for a screen that is a remote view: such a
+	// screen takes the size of the device looking at it, and a maximized
+	// window follows the screen.
+	FillScreenAtPayment bool
+	RestoreSession      bool
+	BlockResources      bool
+	UserAgentMode       UserAgentMode
+	Proxy               *BrowserProxy
+	Capacity            int
+	NetworkCapture      *networkcapture.Store
 }
 
 // BrowserProxy is the proxy identity assigned to one browser process. Secrets
@@ -93,6 +101,7 @@ type Adapter struct {
 	processPID            int
 	browserProcessPID     int
 	hideUntilPayment      bool
+	fillScreenAtPayment   bool
 	profileDir            string
 	sessionStatePath      string
 	processCrashed        chan error
@@ -122,24 +131,28 @@ type Adapter struct {
 	mu                    sync.Mutex
 	selectedRegion        string
 	selectedTheater       string
-	preparedPayment       bool
-	preparedCancel        bool
-	blockedRequests       atomic.Uint64
-	continuedRequests     atomic.Uint64
-	blockResources        bool
-	seatResponses         chan seatNetworkResponse
-	scheduleResponseMu    sync.Mutex
-	providerResponses     []capturedProviderResponse
-	networkStarts         sync.Map
-	networkCompleted      sync.Map
-	networkCapture        *networkcapture.Store
-	rateLimit             *networkcapture.RateLimitGate
-	rateLimitAutomated    bool
-	paymentHandoff        atomic.Bool
-	userAgent             browserUserAgent
-	userAgentMetadata     userAgentBootstrapIdentity
-	webGLIdentity         webGLIdentity
-	authEvidence          authenticationEvidence
+	// partySize is the number of seats chosen on the open seat page.
+	partySize          int
+	preparedPayment    bool
+	preparedCancel     bool
+	blockedRequests    atomic.Uint64
+	continuedRequests  atomic.Uint64
+	blockResources     bool
+	seatResponses      chan seatNetworkResponse
+	scheduleResponseMu sync.Mutex
+	providerResponses  []capturedProviderResponse
+	seatHoldMu         sync.Mutex
+	seatHoldResponses  []seatHoldResponse
+	networkStarts      sync.Map
+	networkCompleted   sync.Map
+	networkCapture     *networkcapture.Store
+	rateLimit          *networkcapture.RateLimitGate
+	rateLimitAutomated bool
+	paymentHandoff     atomic.Bool
+	userAgent          browserUserAgent
+	userAgentMetadata  userAgentBootstrapIdentity
+	webGLIdentity      webGLIdentity
+	authEvidence       authenticationEvidence
 }
 
 type BrowserPool struct {
@@ -360,8 +373,8 @@ func newAdapter(
 		identitySession: identity.session,
 		stopPlaywright:  stopPlaywright, artifactsDir: config.ArtifactsDir,
 		processPID: pw.Pid(), profileDir: config.ProfileDir, sessionStatePath: config.SessionStatePath,
-		hideUntilPayment: config.StartMinimized && !config.Headless,
-		processCrashed:   make(chan error, 1), processDone: make(chan struct{}),
+		hideUntilPayment: config.StartMinimized && !config.Headless, fillScreenAtPayment: config.FillScreenAtPayment,
+		processCrashed: make(chan error, 1), processDone: make(chan struct{}),
 		closeAttemptDone: make(chan struct{}), forceWait: make(chan struct{}),
 		processWaitDone:   make(chan struct{}),
 		seatResponses:     make(chan seatNetworkResponse, 8),
@@ -614,6 +627,7 @@ func (adapter *Adapter) installPageHooks() {
 	}
 	adapter.page.OnResponse(adapter.captureProviderResponse)
 	adapter.page.OnResponse(adapter.handleSeatResponse)
+	adapter.page.OnResponse(adapter.captureSeatHoldResponse)
 	root := adapter.rootAdapter()
 	if root != nil && root.hideUntilPayment {
 		adapter.page.OnFrameNavigated(func(frame playwright.Frame) {
@@ -1440,5 +1454,10 @@ func (adapter *Adapter) bodyContains(text string) (bool, error) {
 
 func jsString(value string) string {
 	encoded, _ := json.Marshal(value)
+	return string(encoded)
+}
+
+func jsStringList(values []string) string {
+	encoded, _ := json.Marshal(values)
 	return string(encoded)
 }

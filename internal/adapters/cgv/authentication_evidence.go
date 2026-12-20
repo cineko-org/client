@@ -118,8 +118,11 @@ func (adapter *Adapter) observeAuthenticationResponse(response playwright.Respon
 	}
 	known, valid := authenticationResponse(response.Status(), body)
 	if known && adapter.authEvidence.observe(started, valid) && !valid {
-		logging.WarnUnexpected(adapter.ctx, "account.authentication.rejected", "authentication", "observe_account_response",
-			"a valid authenticated CGV session", "CGV rejected the session; login is required",
+		// CGV answers the first request after its token expires with 401 and
+		// then refreshes the token itself, so one rejection is not a lost
+		// login yet. Whoever acts on the evidence reports the outcome.
+		logging.Info(adapter.ctx, "account.authentication.rejected", "event", "account.authentication.rejected",
+			"scenario", "authentication", "operation", "observe_account_response", "outcome", "awaiting_refresh",
 			"request_path", path, "status", response.Status())
 	}
 }
@@ -143,15 +146,22 @@ func (adapter *Adapter) waitForAuthentication(ctx context.Context) (bool, error)
 		case <-adapter.ctx.Done():
 			return false, adapter.ctx.Err()
 		case <-timer.C:
-			// Allow CGV's own token refresh to complete before treating an
-			// initial expired response as the final authentication outcome.
-			if known, valid := adapter.authEvidence.snapshot(); known && !valid {
-				return false, nil
-			}
-			return false, ErrAuthenticationUnverified
+			return adapter.authenticationTimedOut()
 		case <-ticker.C:
 		}
 	}
+}
+
+// authenticationTimedOut decides the outcome after CGV has had time to
+// refresh an expired token itself. A rejection that still stands is a lost
+// login and is reported here, not when the first 401 is seen.
+func (adapter *Adapter) authenticationTimedOut() (bool, error) {
+	if known, valid := adapter.authEvidence.snapshot(); known && !valid {
+		logging.WarnUnexpected(adapter.ctx, "account.authentication.lost", "authentication", "verify_account",
+			"a valid authenticated CGV session", "CGV rejected the session and did not refresh it; login is required")
+		return false, nil
+	}
+	return false, ErrAuthenticationUnverified
 }
 
 func (adapter *Adapter) sessionAuthenticationError() error {

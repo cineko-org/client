@@ -3,6 +3,7 @@ import { ActionIcon, Alert, AppShell, Box, Center, Divider, Group, Indicator, Lo
 import {
   IconBell,
   IconBookmark,
+  IconChartBar,
   IconDeviceDesktop,
   IconHome,
   IconLayoutSidebarLeftCollapse,
@@ -39,7 +40,7 @@ export interface AppShellViewProps {
   onOpenBrowserView?: () => void;
 }
 
-export type MainSection = 'home' | 'monitors' | 'presets' | 'operations';
+export type MainSection = 'home' | 'monitors' | 'presets' | 'openings' | 'operations';
 
 const feedbackColor = { info: 'blue', success: 'green', warning: 'yellow', error: 'red' } as const;
 
@@ -47,6 +48,7 @@ const navigation = [
   { section: 'home', label: '홈', icon: IconHome },
   { section: 'monitors', label: '예매 찾기', icon: IconRadar },
   { section: 'presets', label: '좌석 프리셋', icon: IconBookmark },
+  { section: 'openings', label: '오픈 통계', icon: IconChartBar },
 	{ section: 'operations', label: '관제', icon: IconActivityHeartbeat },
 ] as const;
 

@@ -4,8 +4,12 @@
 set -euo pipefail
 
 display="${DISPLAY:-:99}"
-# Larger than the 1440x1100 booking window, which opens 80 pixels from the corner.
-geometry="${CINEKO_SCREEN_GEOMETRY:-1600x1240}"
+# Larger than the 1440x1100 booking window, which opens 80 pixels from the
+# corner. The remote view resizes the screen to the device looking at it, and
+# the server sets it back with xrandr, which only takes the sizes Xtigervnc
+# offers by itself. 1920x1200 is one of them.
+geometry="${CINEKO_SCREEN_GEOMETRY:-1920x1200}"
+export CINEKO_SCREEN_GEOMETRY="$geometry"
 view_port=6080
 vnc_port=5900
 

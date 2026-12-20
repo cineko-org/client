@@ -35,14 +35,25 @@ COPY --from=build /opt/playwright /opt/playwright
 # install-deps adds the shared libraries this Chromium build needs. The rest
 # is the display stack: an X server that speaks VNC, a window manager so the
 # booking window can be minimized and restored, and noVNC with its WebSocket
-# bridge.
+# bridge. xprintidle reads how long the display has had no input, which
+# tells a person paying in the remote view from a view left open in a tab.
+# xrandr, from x11-xserver-utils, puts the screen back to its own size after
+# a phone has looked at it.
 RUN apt-get update \
  && apt-get install -y --no-install-recommends \
       ca-certificates tzdata tini \
-      tigervnc-standalone-server openbox novnc websockify \
+      tigervnc-standalone-server openbox novnc websockify xprintidle x11-xserver-utils \
       fonts-noto-cjk fonts-noto-color-emoji \
  && /opt/playwright/driver/node /opt/playwright/driver/package/cli.js install-deps chromium \
  && rm -rf /var/lib/apt/lists/*
+
+# A payment provider's window is a Chrome pop-up with a size of its own
+# choosing, often wider than a phone. Maximized, it fits whatever screen the
+# remote view has given the display. Chrome marks such windows with the
+# "pop-up" role; the booking windows have the "browser" role and are left
+# alone.
+RUN sed -i 's#</applications>#  <application role="pop-up"><maximized>true</maximized></application>\n</applications>#' /etc/xdg/openbox/rc.xml \
+ && grep -q 'role="pop-up"' /etc/xdg/openbox/rc.xml
 
 # UID 1000 matches the usual first user on a Linux host, which keeps a
 # bind-mounted token file readable. The base image's own UID 1000 user goes.

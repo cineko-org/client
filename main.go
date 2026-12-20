@@ -105,7 +105,8 @@ func runDesktop() (runErr error) {
 	monitoringSummary := newMonitoringSummary(time.Now())
 	stopMonitoringSummary := monitoringSummary.start(5 * time.Minute)
 	defer stopMonitoringSummary()
-	embeddedProbe, err := startEmbeddedProbe(context.Background(), store, dataDir, scheduleChanged, networkCapture, monitoringSummary)
+	openings := loadShowtimeOpenings(context.Background(), store)
+	embeddedProbe, err := startEmbeddedProbe(context.Background(), store, dataDir, scheduleChanged, networkCapture, monitoringSummary, openings)
 	if err != nil {
 		return err
 	}
@@ -121,6 +122,8 @@ func runDesktop() (runErr error) {
 		Factory:       newAutomationFactory(browsers, bookingHost, embeddedProbe, store.UserID()),
 		IDs:           platform.IDGenerator{}, Clock: platform.Clock{}, Waiter: platform.Waiter{}, Events: hooks,
 		UserID: store.UserID(), PosterCacheDir: filepath.Join(dataDir, "posters"),
+		OpeningReport:     openings.Report,
+		SetSurveyTheaters: surveyTheaterSetter(openings, store),
 		LogPath:           filepath.Join(dataDir, "client.log"),
 		NetworkCaptureDir: networkCapture.Root(),
 		NetworkStatistics: networkCapture.SessionStatistics,
@@ -155,7 +158,7 @@ func runDesktop() (runErr error) {
 	app := newDesktopApp(server, store, browsers, hooks)
 	app.scanner = embeddedProbe.scanner
 	app.setUserID(store.UserID())
-	app.monitor = &desktopMonitorWorker{store: store, server: server, scheduleChanged: scheduleChanged, summary: monitoringSummary}
+	app.monitor = &desktopMonitorWorker{store: store, server: server, scheduleChanged: scheduleChanged, summary: monitoringSummary, hold: bookingHost.Hold}
 	err = runClientRuntime(clientRuntime{
 		app: app, server: server, store: store, probe: embeddedProbe, browsers: browsers,
 		dataDir: dataDir, startupReadyNonce: startupReadyNonce,

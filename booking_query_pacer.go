@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/cineko-org/client/internal/adapters/cgv"
+	"github.com/cineko-org/client/internal/application"
 	"github.com/cineko-org/client/internal/logging"
 	observationpb "github.com/cineko-org/contracts/v3/gen/go/cineko/observation"
 	seatmappb "github.com/cineko-org/contracts/v3/gen/go/cineko/seatmap"
@@ -100,7 +101,17 @@ func (automation *bookingTabAutomation) OpenSeatSelection(ctx context.Context, t
 		observation, err = automation.Adapter.OpenSeatSelection(ctx, task, count)
 		return err
 	})
-	return observation, err
+	return observation, closedShowtimeAsNotOpen(err)
+}
+
+// closedShowtimeAsNotOpen reports a target CGV does not take bookings for as
+// an unavailable round. The monitor then retries it quietly instead of
+// treating a finished or not yet scheduled showtime as a broken page.
+func closedShowtimeAsNotOpen(err error) error {
+	if errors.Is(err, cgv.ErrShowtimeClosed) {
+		return errors.Join(application.ErrBookingNotOpen, err)
+	}
+	return err
 }
 
 func (automation *bookingTabAutomation) RefreshSeatSelection(ctx context.Context, task *observationpb.SeatAvailabilityTask) (*seatmappb.LiveSeatObservation, error) {
@@ -110,5 +121,5 @@ func (automation *bookingTabAutomation) RefreshSeatSelection(ctx context.Context
 		observation, err = automation.Adapter.RefreshSeatSelection(ctx, task)
 		return err
 	})
-	return observation, err
+	return observation, closedShowtimeAsNotOpen(err)
 }

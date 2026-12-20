@@ -38,15 +38,23 @@ func (service *MonitorService) updateActiveMonitor(
 	current, request *clientpb.Monitor,
 	revision int64,
 ) (*clientpb.Resource, error) {
+	// Both settings only narrow or widen which seats are taken next; neither
+	// touches a booking already under way.
 	currentWithoutToggle := cloneMonitor(current)
 	requestWithoutToggle := cloneMonitor(request)
 	currentWithoutToggle.SetWatchCancellationSeats(false)
 	requestWithoutToggle.SetWatchCancellationSeats(false)
+	currentWithoutToggle.SetMinDaysAhead(0)
+	requestWithoutToggle.SetMinDaysAhead(0)
 	if !proto.Equal(currentWithoutToggle, requestWithoutToggle) {
-		return nil, fmt.Errorf("%w: only cancellation-seat watching can change on an active monitor", ErrConflict)
+		return nil, fmt.Errorf("%w: only cancellation-seat watching and the days ahead can change on an active monitor", ErrConflict)
+	}
+	if err := validateMonitorMessage(request); err != nil {
+		return nil, err
 	}
 	updated := cloneMonitor(current)
 	updated.SetWatchCancellationSeats(request.GetWatchCancellationSeats())
+	updated.SetMinDaysAhead(request.GetMinDaysAhead())
 	updated.SetUpdatedAt(timestamppb.New(service.clock.Now()))
 	updatedResource := resourceForMonitor(updated, revision)
 	if err := service.monitors.PutMonitor(ctx, updatedResource); err != nil {

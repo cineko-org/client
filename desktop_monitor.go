@@ -4,7 +4,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
 	"sort"
+	"strconv"
+	"strings"
 	"time"
 
 	"github.com/cineko-org/client/internal/adapters/cgv"
@@ -16,6 +19,28 @@ import (
 )
 
 const localMonitorTick = time.Second
+
+// bookingBrowserGrace is how long the booking browser may take to become
+// ready before waiting for it is reported as a fault.
+const bookingBrowserGrace = time.Minute
+
+// Every watched showtime holds one browser tab with a full CGV seat page, so
+// a monitor that matches a hundred showtimes cannot have a tab for each. Up
+// to the limit each showtime keeps its own tab until it starts; beyond it the
+// tabs take turns, one short round per showtime.
+const (
+	bookingTabLimitEnv     = "CINEKO_BOOKING_TABS"
+	defaultBookingTabLimit = 8
+	maximumBookingTabLimit = 32
+)
+
+func bookingTabLimit() int {
+	value, err := strconv.Atoi(strings.TrimSpace(os.Getenv(bookingTabLimitEnv)))
+	if err != nil || value < 1 {
+		return defaultBookingTabLimit
+	}
+	return min(value, maximumBookingTabLimit)
+}
 
 const (
 	localMonitorSignalCancellation = "cancellation_round"
@@ -36,6 +61,11 @@ type localExecutionServer interface {
 	RecordLocalSystemEvent(*clientpb.AppEvent)
 }
 
+// rotatingExecutionServer can look at a showtime once without refreshing it.
+type rotatingExecutionServer interface {
+	ExecuteRotation(context.Context, string, *catalogpb.Showtime) error
+}
+
 // desktopMonitorWorker prioritizes newly opened schedules and rotates short
 // cancellation-seat rounds across the existing matching showtimes.
 type desktopMonitorWorker struct {
@@ -43,6 +73,9 @@ type desktopMonitorWorker struct {
 	store           localMonitorStore
 	server          localExecutionServer
 	scheduleChanged <-chan struct{}
+	// hold names why the booking browser cannot take a showtime; nil when
+	// the caller cannot tell.
+	hold func() string
 
 	initializedMonitors map[string]struct{}
 	knownTargets        map[string]struct{}
@@ -55,6 +88,8 @@ type localMonitorTarget struct {
 	showtime           *catalogpb.Showtime
 	signal             string
 	watchCancellations bool
+	// seatCount is the party size the monitor books.
+	seatCount int
 }
 
 type localMonitorResult struct {
@@ -68,6 +103,14 @@ type localMonitorResult struct {
 type localMonitorExecution struct {
 	target *localMonitorTarget
 	cancel context.CancelFunc
+	// rotating marks one short round that hands its tab to the next target.
+	rotating  bool
+	startedAt time.Time
+}
+
+// holdsTab reports whether the execution keeps its tab until the showtime.
+func (execution *localMonitorExecution) holdsTab() bool {
+	return execution.target.watchCancellations && !execution.rotating
 }
 
 type localMonitorInventory struct {
@@ -86,14 +129,15 @@ func (worker *desktopMonitorWorker) Run(ctx context.Context) error {
 		executionChanged = notifier.ExecutionAvailable()
 	}
 	runtime := &localMonitorRuntime{
-		worker: worker,
-		active: make(map[string]*localMonitorExecution),
-		done:   make(chan localMonitorResult, 256),
+		worker:   worker,
+		active:   make(map[string]*localMonitorExecution),
+		done:     make(chan localMonitorResult, 256),
+		capacity: bookingTabLimit(),
 	}
 	for {
 		select {
 		case <-ctx.Done():
-			runtime.cancelAll(nil)
+			runtime.cancelAll()
 			return nil
 		case result := <-runtime.done:
 			runtime.handleResult(ctx, result)
@@ -107,11 +151,18 @@ func (worker *desktopMonitorWorker) Run(ctx context.Context) error {
 }
 
 type localMonitorRuntime struct {
-	worker            *desktopMonitorWorker
-	active            map[string]*localMonitorExecution
-	done              chan localMonitorResult
-	waitingForBrowser bool
-	retries           map[string]localMonitorRetry
+	worker *desktopMonitorWorker
+	active map[string]*localMonitorExecution
+	done   chan localMonitorResult
+	// waitReason is why showtimes are waiting for a tab, "" when none is.
+	waitReason   string
+	waitSince    time.Time
+	waitReported bool
+	retries      map[string]localMonitorRetry
+	// capacity is the most tabs open at once; zero means no limit.
+	capacity int
+	// starts counts rotation picks, to alternate between the two queues.
+	starts int
 }
 
 type localMonitorRetry struct {
@@ -119,11 +170,8 @@ type localMonitorRetry struct {
 	failures int
 }
 
-func (runtime *localMonitorRuntime) cancelAll(except *localMonitorExecution) {
+func (runtime *localMonitorRuntime) cancelAll() {
 	for key, execution := range runtime.active {
-		if execution == except {
-			continue
-		}
 		execution.cancel()
 		logMonitorCancellation(execution.target, "monitor_stopped_or_other_tab_won")
 		delete(runtime.active, key)
@@ -143,7 +191,7 @@ func (runtime *localMonitorRuntime) handleResult(ctx context.Context, result loc
 			"event", "monitor.execution.completed", "scenario", "booking_monitoring",
 			"operation", "watch_showtime_tab", "outcome", "succeeded",
 			"monitor_id", result.monitorID, "showtime_id", result.showtimeID, "signal_kind", result.signal)
-		runtime.cancelAll(nil)
+		runtime.cancelAll()
 		return
 	}
 	if errors.Is(result.err, context.Canceled) {
@@ -153,8 +201,7 @@ func (runtime *localMonitorRuntime) handleResult(ctx context.Context, result loc
 			return
 		}
 		logLocalMonitorFailure(ctx, result)
-		if !result.execution.target.watchCancellations &&
-			(errors.Is(result.err, application.ErrSeatUnavailable) || errors.Is(result.err, application.ErrBookingNotOpen)) {
+		if roundEndedWithoutRetry(result) {
 			delete(runtime.retries, key)
 			return
 		}
@@ -182,6 +229,19 @@ func (runtime *localMonitorRuntime) handleResult(ctx context.Context, result loc
 			}
 		}
 	}
+}
+
+// roundEndedWithoutRetry reports whether a round that found no seats is
+// simply over. A rotating round goes back in line and is opened again when its
+// turn comes, except for a closed showtime, which keeps its backoff so it does
+// not cost a tab every turn. Without cancellation watching a round is one-shot.
+func roundEndedWithoutRetry(result localMonitorResult) bool {
+	unavailable := errors.Is(result.err, application.ErrSeatUnavailable)
+	notOpen := errors.Is(result.err, application.ErrBookingNotOpen)
+	if result.execution.rotating && unavailable && !notOpen {
+		return true
+	}
+	return !result.execution.target.watchCancellations && (unavailable || notOpen)
 }
 
 func (runtime *localMonitorRuntime) recordSharedQueryPause(key string, result localMonitorResult) bool {
@@ -245,7 +305,73 @@ func (runtime *localMonitorRuntime) removeStaleExecutions(targets []*localMonito
 }
 
 func (runtime *localMonitorRuntime) startExecutions(ctx context.Context, targets []*localMonitorTarget) {
+	candidates := runtime.startable(targets)
+	rotating := runtime.capacity > 0 && len(runtime.active)+len(candidates) > runtime.capacity
 	waiting := false
+	for len(candidates) > 0 {
+		if !runtime.worker.server.CanAcceptExecution() {
+			waiting = true
+			break
+		}
+		if runtime.capacity > 0 && len(runtime.active) >= runtime.capacity && !runtime.releaseHeldTab() {
+			break
+		}
+		index := runtime.nextCandidate(candidates)
+		target := candidates[index]
+		candidates = append(candidates[:index], candidates[index+1:]...)
+		runtime.startExecution(ctx, localMonitorTargetKey(target), target, rotating)
+	}
+	runtime.noteWait(ctx, waiting, len(targets))
+}
+
+// noteWait records why showtimes are waiting for a tab. The browser warming
+// up, an open payment window and a query pause are ordinary holds and are
+// logged as such; a browser that is still not ready after bookingBrowserGrace
+// is reported once as a fault.
+func (runtime *localMonitorRuntime) noteWait(ctx context.Context, waiting bool, targetCount int) {
+	now := time.Now()
+	if !waiting {
+		if runtime.waitReason != "" {
+			logging.Info(ctx, "monitor.execution.waiting.ended", "event", "monitor.execution.waiting.ended",
+				"scenario", "booking_monitoring", "operation", "wait_for_booking_browser", "outcome", "no_waiting_targets",
+				"reason", runtime.waitReason, "waited_ms", now.Sub(runtime.waitSince).Milliseconds())
+		}
+		runtime.waitReason, runtime.waitReported = "", false
+		return
+	}
+	reason := bookingHoldBrowser
+	if runtime.worker.hold != nil {
+		if named := runtime.worker.hold(); named != "" {
+			reason = named
+		}
+	}
+	if reason != runtime.waitReason {
+		runtime.waitReason, runtime.waitSince, runtime.waitReported = reason, now, false
+		logging.Info(ctx, "monitor.execution.waiting.started", "event", "monitor.execution.waiting.started",
+			"scenario", "booking_monitoring", "operation", "wait_for_booking_browser", "outcome", "waiting",
+			"reason", reason, "target_count", targetCount)
+	}
+	if reason == bookingHoldBrowser && !runtime.waitReported && now.Sub(runtime.waitSince) >= bookingBrowserGrace {
+		runtime.waitReported = true
+		logging.WarnUnexpected(ctx, "monitor.execution.waiting", "booking_monitoring", "wait_for_booking_browser",
+			"booking browser ready within one minute", "booking browser is still not ready; seat selection has not started",
+			"target_count", targetCount, "waited_ms", now.Sub(runtime.waitSince).Milliseconds())
+	}
+}
+
+// execute runs one execution. A cancellation watch that is taking turns looks
+// once; one that has its own tab stays on it until the showtime.
+func (runtime *localMonitorRuntime) execute(ctx context.Context, execution *localMonitorExecution) error {
+	target := execution.target
+	if rotation, ok := runtime.worker.server.(rotatingExecutionServer); ok && execution.rotating && target.watchCancellations {
+		return rotation.ExecuteRotation(ctx, target.monitorID, target.showtime)
+	}
+	return runtime.worker.server.ExecuteAvailability(ctx, target.monitorID, target.showtime, execution.holdsTab())
+}
+
+// startable lists the targets that could be opened now.
+func (runtime *localMonitorRuntime) startable(targets []*localMonitorTarget) []*localMonitorTarget {
+	candidates := make([]*localMonitorTarget, 0, len(targets))
 	for _, target := range targets {
 		key := localMonitorTargetKey(target)
 		if key == "" || runtime.active[key] != nil || !localMonitorTargetRunnable(target) {
@@ -254,20 +380,78 @@ func (runtime *localMonitorRuntime) startExecutions(ctx context.Context, targets
 		if time.Now().Before(runtime.retries[key].after) {
 			continue
 		}
-		if !runtime.worker.server.CanAcceptExecution() {
-			waiting = true
+		candidates = append(candidates, target)
+	}
+	return candidates
+}
+
+// releaseHeldTab ends the longest-running tab that was opened to stay on one
+// showtime, so that waiting targets get a turn once there are more targets
+// than tabs. Rounds that are already rotating end on their own.
+func (runtime *localMonitorRuntime) releaseHeldTab() bool {
+	var oldestKey string
+	for key, execution := range runtime.active {
+		if !execution.holdsTab() {
 			continue
 		}
-		runtime.startExecution(ctx, key, target)
+		if oldestKey == "" || execution.startedAt.Before(runtime.active[oldestKey].startedAt) {
+			oldestKey = key
+		}
 	}
-	if waiting && !runtime.waitingForBrowser {
-		logging.WarnUnexpected(ctx, "monitor.execution.waiting", "booking_monitoring", "wait_for_booking_browser",
-			"browser capacity available for discovered schedules", "seat selection has not started; browser is not ready",
-			"target_count", len(targets))
-	} else if !waiting && runtime.waitingForBrowser {
-		logging.Info(ctx, "monitor.execution.waiting.ended", "event", "monitor.execution.waiting.ended", "scenario", "booking_monitoring", "outcome", "no_waiting_targets")
+	if oldestKey == "" {
+		return false
 	}
-	runtime.waitingForBrowser = waiting
+	execution := runtime.active[oldestKey]
+	execution.cancel()
+	runtime.worker.markAttempt(execution.target, time.Now())
+	logMonitorCancellation(execution.target, "tab_released_for_rotation")
+	delete(runtime.active, oldestKey)
+	return true
+}
+
+// nextCandidate picks the target to open next. A newly opened schedule always
+// goes first. After that the picks alternate between the targets whose
+// catalog entry shows enough free seats for the party and all targets, each
+// in least-recently-opened order: likely showtimes are checked more often,
+// and none is left out when the catalog count is stale or wrong.
+func (runtime *localMonitorRuntime) nextCandidate(candidates []*localMonitorTarget) int {
+	runtime.worker.ensureTargetState()
+	best := func(include func(*localMonitorTarget) bool) int {
+		chosen := -1
+		for index, candidate := range candidates {
+			if include(candidate) && (chosen < 0 || runtime.openedBefore(candidate, candidates[chosen])) {
+				chosen = index
+			}
+		}
+		return chosen
+	}
+	if index := best(func(target *localMonitorTarget) bool {
+		return target.signal == localMonitorSignalNewSchedule
+	}); index >= 0 {
+		return index
+	}
+	runtime.starts++
+	if runtime.starts%2 == 1 {
+		if index := best(localMonitorTargetLikely); index >= 0 {
+			return index
+		}
+	}
+	return best(func(*localMonitorTarget) bool { return true })
+}
+
+func (runtime *localMonitorRuntime) openedBefore(left, right *localMonitorTarget) bool {
+	leftAttempt := runtime.worker.lastAttempt[localMonitorTargetKey(left)]
+	rightAttempt := runtime.worker.lastAttempt[localMonitorTargetKey(right)]
+	if !leftAttempt.Equal(rightAttempt) {
+		return leftAttempt.Before(rightAttempt)
+	}
+	return localMonitorTargetLess(left, right)
+}
+
+// localMonitorTargetLikely reports whether the catalog shows enough free
+// seats for the monitor's party.
+func localMonitorTargetLikely(target *localMonitorTarget) bool {
+	return target.seatCount > 0 && int(target.showtime.GetAvailableSeats()) >= target.seatCount
 }
 
 func logMonitorCancellation(target *localMonitorTarget, reason string) {
@@ -280,20 +464,24 @@ func localMonitorTargetRunnable(target *localMonitorTarget) bool {
 	return target.watchCancellations || target.signal == localMonitorSignalNewSchedule
 }
 
-func (runtime *localMonitorRuntime) startExecution(ctx context.Context, key string, target *localMonitorTarget) {
-	runtime.worker.markAttempt(target, time.Now())
+func (runtime *localMonitorRuntime) startExecution(
+	ctx context.Context,
+	key string,
+	target *localMonitorTarget,
+	rotating bool,
+) {
+	started := time.Now()
+	runtime.worker.markAttempt(target, started)
 	executionContext, cancel := context.WithCancel(ctx)
-	execution := &localMonitorExecution{target: target, cancel: cancel}
+	execution := &localMonitorExecution{target: target, cancel: cancel, rotating: rotating, startedAt: started}
 	runtime.active[key] = execution
 	logging.Info(ctx, "monitor.execution.started",
 		"event", "monitor.execution.started", "scenario", "booking_monitoring",
 		"operation", "watch_showtime_tab", "outcome", "started",
 		"monitor_id", target.monitorID, "showtime_id", target.showtime.GetId(), "signal_kind", target.signal,
-		"active_executions", len(runtime.active))
+		"active_executions", len(runtime.active), "rotating", rotating)
 	go func() {
-		err := runtime.worker.server.ExecuteAvailability(
-			executionContext, target.monitorID, target.showtime, target.watchCancellations,
-		)
+		err := runtime.execute(executionContext, execution)
 		result := localMonitorResult{
 			monitorID: target.monitorID, showtimeID: target.showtime.GetId(), signal: target.signal,
 			err: err, execution: execution,
@@ -345,6 +533,7 @@ func (worker *desktopMonitorWorker) inventory(ctx context.Context) (*localMonito
 				inventory.targets = append(inventory.targets, &localMonitorTarget{
 					monitorID: monitor.GetId(), showtime: showtime, signal: localMonitorSignalCancellation,
 					watchCancellations: monitor.GetWatchCancellationSeats(),
+					seatCount:          int(monitor.GetSeatCount()),
 				})
 			}
 		}
@@ -500,7 +689,7 @@ func localShowtimeMatches(
 		return false
 	}
 	startsAt := showtime.GetStartsAt().AsTime().In(now.Location())
-	if !localMonitorTimeMatches(monitor, startsAt) {
+	if !localMonitorTimeMatches(monitor, startsAt) || !application.ShowtimeFarEnoughAhead(monitor, showtime, now) {
 		return false
 	}
 	weekdays := monitor.GetTargetWeekdays()

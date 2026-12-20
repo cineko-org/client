@@ -21,6 +21,38 @@ export function isServerRuntime(): boolean {
 		&& document.querySelector<HTMLMetaElement>('meta[name="cineko-runtime"]')?.content === 'server';
 }
 
+/** What signing in again needs from the page; window provides it. */
+export interface SignInHost {
+	fetch: typeof fetch;
+	sessionStorage: Pick<Storage, 'getItem' | 'setItem'>;
+	location: Pick<Location, 'reload'>;
+}
+
+const signInReloadKey = 'cineko.signInReloadAt';
+/** A refused sign-in must not turn into a reload loop. */
+const signInReloadPause = 60_000;
+
+/**
+ * Behind the sign-in proxy of a public address, API calls of an expired
+ * session answer 401; Cineko itself never does. Loading the page again signs
+ * in again, without a prompt while the account is still signed in.
+ */
+export function installSignInRecovery(host: SignInHost, now: () => number = Date.now): void {
+	if (!isServerRuntime()) return;
+	const original = host.fetch.bind(host);
+	host.fetch = async (input, init) => {
+		const response = await original(input, init);
+		if (response.status === 401) {
+			const last = Number(host.sessionStorage.getItem(signInReloadKey) ?? 0);
+			if (now() - last >= signInReloadPause) {
+				host.sessionStorage.setItem(signInReloadKey, String(now()));
+				host.location.reload();
+			}
+		}
+		return response;
+	};
+}
+
 function failureMessage(body: string, status: number): string {
 	try {
 		const value: unknown = JSON.parse(body);

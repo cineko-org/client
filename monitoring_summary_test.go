@@ -133,10 +133,21 @@ func TestScannerStatusTracksActualWork(t *testing.T) {
 	if embedded.ScanStatus() != "failed" {
 		t.Fatal("cancellation erased failure")
 	}
-	_ = embedded.withScan(t.Context(), func(context.Context) error { return nil })
+	_ = embedded.withScan(t.Context(), func(context.Context) error {
+		if embedded.ScanStatus() != "failed" {
+			t.Fatal("a scan in progress hid the last failure")
+		}
+		return nil
+	})
 	if embedded.ScanStatus() != "ready" {
 		t.Fatal("successful scan did not recover")
 	}
+	_ = embedded.withScan(t.Context(), func(context.Context) error {
+		if embedded.ScanStatus() != "ready" {
+			t.Fatal("a scan in progress turned a healthy scanner back to checking")
+		}
+		return nil
+	})
 }
 
 func TestConfiguredScannerStartsCheckingNotOff(t *testing.T) {

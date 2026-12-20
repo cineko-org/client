@@ -1,10 +1,11 @@
 import { useCallback, useState } from 'react';
 import { create } from '@bufbuild/protobuf';
-import { api, errorMessage } from '../../api/client';
+import { api, createRequestID, errorMessage } from '../../api/client';
 import {
-	WebUICancellationResultSchema, WebUIReservationCancellationRequestSchema, type WebUIState,
+	MutationIdentitySchema, ReservationResourceSchema, ResourceKindSchema, WebUIActionStatusSchema,
+	WebUICancellationResultSchema, WebUIReservationCancellationRequestSchema, WebUIResourceDeletionSchema, type WebUIState,
 } from '../../api/proto';
-import { stateReservations } from '../../api/resources';
+import { resourceRevision, stateMonitors, stateReservations } from '../../api/resources';
 import type { Notify } from '../../components/core/feedback';
 import { useExclusiveOperation } from '../../shared/useExclusiveOperation';
 import { refreshAfterMutation } from '../../shared/refreshAfterMutation';
@@ -36,8 +37,35 @@ export function useReservations(state: WebUIState, userId: string, reload: () =>
     }
 	}, [notify, reload, start, state]);
 
+  // Removes the record of a seat hold that ended without a payment.
+  const remove = useCallback(async (reservationId: string) => {
+    const release = start(reservationId);
+    if (!release) return;
+    try {
+      const resource = state.resources.find((item) => item.resource.case === 'reservation' && item.resource.value.id === reservationId);
+      const requestID = createRequestID();
+      await api('/api/reservations', WebUIActionStatusSchema, {
+        method: 'DELETE', headers: { 'X-Request-Id': requestID },
+      }, WebUIResourceDeletionSchema,
+        create(WebUIResourceDeletionSchema, {
+          mutation: create(MutationIdentitySchema, {
+            commandId: requestID, expectedRevision: BigInt(resourceRevision(resource)),
+          }),
+          userId, id: reservationId,
+          kind: create(ResourceKindSchema, { kind: { case: 'reservation', value: create(ReservationResourceSchema) } }),
+        }));
+      notify('예약 기록을 삭제했습니다.');
+      await refreshAfterMutation(reload, notify);
+    } catch (error) {
+      notify(errorMessage(error), { tone: 'error' });
+      await reload();
+    } finally {
+      release();
+    }
+  }, [notify, reload, start, state, userId]);
+
   return {
-			reservations: stateReservations(state), cancelId, setCancelId: (id: string | null) => { if (!isRunning()) setCancelId(id); }, cancelling: active !== null,
+			reservations: stateReservations(state), monitors: stateMonitors(state), remove, cancelId, setCancelId: (id: string | null) => { if (!isRunning()) setCancelId(id); }, cancelling: active !== null,
     reviewCancellation: (id: string) => cancel(id, false),
     confirmCancellation: () => cancelId ? cancel(cancelId, true) : undefined,
   };

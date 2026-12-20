@@ -138,13 +138,27 @@ func (server *Server) deleteMonitor(writer http.ResponseWriter, request *http.Re
 		server.writeError(writer, application.ErrNotFound)
 		return
 	}
-	if _, err = server.abandonPaymentSession(request.Context(), input.GetId()); err != nil {
+	// Closing an open payment session rewrites the monitor. The caller's
+	// revision is therefore checked before that, and the delete then expects
+	// the revision the rewrite left.
+	expected := input.GetMutation().GetExpectedRevision()
+	if job.GetIdentity().GetRevision() != expected {
+		server.writeError(writer, application.ErrConflict)
+		return
+	}
+	abandoned, err := server.abandonPaymentSession(request.Context(), input.GetId())
+	if err == nil && abandoned {
+		if job, err = server.repository.GetMonitor(request.Context(), input.GetId()); err == nil {
+			expected = job.GetIdentity().GetRevision()
+		}
+	}
+	if err != nil {
 		server.writeError(writer, err)
 		return
 	}
 	err = application.NewMonitorService(
 		server.repository, server.repository, server.ids, server.clock,
-	).Delete(request.Context(), input.GetUserId(), input.GetId(), input.GetMutation().GetExpectedRevision())
+	).Delete(request.Context(), input.GetUserId(), input.GetId(), expected)
 	if err != nil {
 		server.writeError(writer, err)
 		return

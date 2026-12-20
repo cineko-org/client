@@ -27,6 +27,7 @@ type rawSeat struct {
 
 const (
 	showtimeRenderTimeout = 3 * time.Second
+	seatRenderTimeout     = 6 * time.Second
 	showtimePollInterval  = 100 * time.Millisecond
 )
 
@@ -44,7 +45,12 @@ func (adapter *Adapter) OpenSeatSelection(
 	}
 	selection, err := adapter.openSeats(ctx, showtime, seatCount)
 	if err != nil {
-		if !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
+		if errors.Is(err, ErrShowtimeClosed) {
+			logging.Info(ctx, "cgv.seat_selection.closed",
+				"event", "cgv.seat_selection.closed", "scenario", "seat_selection",
+				"operation", "open_seat_selection", "outcome", "unavailable", "reason", err.Error(),
+				"showtime_id", showtime.ID, "auditorium_id", showtime.AuditoriumID)
+		} else if !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
 			logging.ErrorUnexpected(ctx, "cgv.seat_selection.open.failed", "seat_selection", "open_seat_selection",
 				"exact showtime seat page and live layout", "seat selection could not be opened", err,
 				"showtime_id", showtime.ID, "auditorium_id", showtime.AuditoriumID, "seat_count", seatCount)
@@ -76,6 +82,17 @@ func (adapter *Adapter) RefreshSeatSelection(
 	}
 	adapter.mu.Lock()
 	defer adapter.mu.Unlock()
+	observation, err := adapter.refreshSeatSelectionLocked(ctx, showtime)
+	if err != nil {
+		adapter.recordUIEvidence(ctx, "refresh_seat_selection", err)
+	}
+	return observation, err
+}
+
+func (adapter *Adapter) refreshSeatSelectionLocked(
+	ctx context.Context,
+	showtime domain.Showtime,
+) (*seatmappb.LiveSeatObservation, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -104,7 +121,7 @@ func (adapter *Adapter) RefreshSeatSelection(
 		"operation", "refresh_seat_selection", "outcome", "succeeded",
 		"showtime_id", showtime.ID, "auditorium_id", showtime.AuditoriumID,
 		"seat_count", len(snapshot.Seats), "available_count", availableLiveSeatCount(snapshot.Live))
-	return liveSeatObservationProto(protoSnapshot, showtime.ID, intersectAvailability(snapshot.Live, raw)), nil
+	return liveSeatObservationProto(protoSnapshot, showtime.ID, intersectAvailability(snapshot.Live, raw, adapter.partySize)), nil
 }
 
 func availableLiveSeatCount(seats []domain.LiveSeat) int {
@@ -149,6 +166,20 @@ func (adapter *Adapter) openSeats(
 ) (seatSelection, error) {
 	adapter.mu.Lock()
 	defer adapter.mu.Unlock()
+	selection, err := adapter.openSeatsLocked(ctx, showtime, seatCount)
+	if err != nil {
+		adapter.recordUIEvidence(ctx, "open_seat_selection", err)
+	} else {
+		adapter.logSeatPageControlsOnce(ctx)
+	}
+	return selection, err
+}
+
+func (adapter *Adapter) openSeatsLocked(
+	ctx context.Context,
+	showtime domain.Showtime,
+	seatCount int,
+) (seatSelection, error) {
 	if err := ctx.Err(); err != nil {
 		return seatSelection{}, err
 	}
@@ -170,8 +201,9 @@ func (adapter *Adapter) openSeats(
 	if err != nil {
 		return seatSelection{}, err
 	}
+	adapter.partySize = seatCount
 	return seatSelection{
-		live: intersectAvailability(snapshot.Live, raw), snapshot: snapshot, domSeatCount: len(raw),
+		live: intersectAvailability(snapshot.Live, raw, seatCount), snapshot: snapshot, domSeatCount: len(raw),
 	}, nil
 }
 
@@ -189,7 +221,7 @@ func (adapter *Adapter) openShowtime(showtime domain.Showtime) (domain.Showtime,
 	if err := adapter.selectDate(showtime.Date); err != nil {
 		return domain.Showtime{}, err
 	}
-	rows, err := adapter.captureScheduleRows()
+	rows, err := adapter.awaitScheduleRows(showtimeSiteNo(showtime.SourceKey), showtime.Date)
 	if err != nil {
 		return domain.Showtime{}, fmt.Errorf("capture commanded CGV showtime: %w", err)
 	}
@@ -234,7 +266,14 @@ func commandedShowtime(rows []providerScheduleRow, command domain.Showtime) (dom
 		return domain.Showtime{}, err
 	}
 	var matches []providerScheduleRow
+	// sameDay is set once the response is known to describe the commanded
+	// theater and date. Without it a missing row says nothing about the
+	// showtime: the page may be showing another theater or day.
+	sameDay := false
 	for _, row := range rows {
+		if strings.HasPrefix(command.SourceKey, showtimeDayPrefix(row.SiteNo, row.Date)) {
+			sameDay = true
+		}
 		if showtimeSourceKey(row.SiteNo, row.Date, row.AuditoriumNo, row.Sequence) != command.SourceKey {
 			continue
 		}
@@ -242,6 +281,13 @@ func commandedShowtime(rows []providerScheduleRow, command domain.Showtime) (dom
 			return domain.Showtime{}, fmt.Errorf("%w: provider tuple movie does not match command", ErrUIContractChanged)
 		}
 		matches = append(matches, row)
+	}
+	if len(matches) == 0 {
+		if !sameDay {
+			return domain.Showtime{}, fmt.Errorf(
+				"%w: CGV schedule response does not cover the theater and date of %s", ErrUIContractChanged, command.SourceKey)
+		}
+		return domain.Showtime{}, fmt.Errorf("%w: %s is no longer in CGV's schedule", ErrShowtimeClosed, command.SourceKey)
 	}
 	if len(matches) != 1 {
 		return domain.Showtime{}, fmt.Errorf("%w: expected one provider row for %s, got %d", ErrUIContractChanged, command.SourceKey, len(matches))
@@ -282,33 +328,61 @@ func (adapter *Adapter) clickExactShowtime(showtime domain.Showtime) (bool, erro
 			}
 			return values.join(' ');
 		};
-		const matches = window.__cinekoQueryAll('button').filter(candidate => {
-			if (candidate.disabled) return false;
+		// "4관" inside "14관" is another auditorium's name.
+		const namesAuditorium = text => {
+			const name = normalize(expectedRow[1]);
+			for (let at = text.indexOf(name); at >= 0; at = text.indexOf(name, at + 1)) {
+				if (at === 0 || !/[0-9]/.test(text[at - 1])) return true;
+			}
+			return false;
+		};
+		// Two auditoriums can show the same film at the same time. The row then
+		// names both, so the button whose own group names the auditorium wins.
+		const auditoriumDepth = element => {
+			let current = element;
+			for (let depth = 0; current && depth < 6; depth += 1, current = current.parentElement) {
+				if (namesAuditorium(normalize(current.innerText || current.textContent))) return depth;
+			}
+			return 6;
+		};
+		let rendered = window.__cinekoQueryAll('button').filter(candidate => {
 			const buttonText = normalize(candidate.innerText || candidate.textContent);
 			const renderedText = scopeText(candidate);
-			return expectedRow.every(value => renderedText.includes(normalize(value))) &&
+			return renderedText.includes(normalize(expectedRow[0])) && namesAuditorium(renderedText) &&
 				expectedButton.every(value => buttonText.includes(normalize(value)));
 		});
-		if (matches.length !== 1) return {count: matches.length, clicked: false};
+		if (rendered.length > 1) {
+			const depths = rendered.map(auditoriumDepth);
+			const nearest = Math.min(...depths);
+			rendered = rendered.filter((_, index) => depths[index] === nearest);
+		}
+		const matches = rendered.filter(candidate => !candidate.disabled);
+		if (matches.length !== 1) {
+			return {count: matches.length, clicked: false, closed: matches.length === 0 && rendered.length > 0};
+		}
 		matches[0].scrollIntoView({block: 'center'});
 		matches[0].click();
-		return {count: 1, clicked: true};
+		return {count: 1, clicked: true, closed: false};
 	})()`, jsString(showtime.Movie), jsString(showtime.AuditoriumName), jsString(showtime.ProviderStartsAt), jsString(showtime.ProviderEndsAt))
-	var result struct {
+	type clickResult struct {
 		Count   int  `json:"count"`
 		Clicked bool `json:"clicked"`
+		// Closed means CGV renders the showtime but takes no bookings for
+		// it, for example "예매종료" once the screening has started.
+		Closed bool `json:"closed"`
 	}
+	var result clickResult
 	deadline := time.Now().Add(showtimeRenderTimeout)
 	for {
-		result = struct {
-			Count   int  `json:"count"`
-			Clicked bool `json:"clicked"`
-		}{}
+		result = clickResult{}
 		if err := adapter.evaluate(expression, &result); err != nil {
 			return false, err
 		}
 		if result.Count > 1 {
 			return false, fmt.Errorf("%w: showtime display is ambiguous for provider tuple %s", ErrUIContractChanged, showtime.SourceKey)
+		}
+		if result.Closed {
+			return false, fmt.Errorf("%w: %s is rendered but not bookable", ErrShowtimeClosed, showtime.SourceKey)
 		}
 		if result.Clicked || !time.Now().Before(deadline) {
 			return result.Clicked, nil
@@ -329,13 +403,27 @@ func (adapter *Adapter) configureSeatSelection(showtime domain.Showtime, seatCou
 	return adapter.wait(500 * time.Millisecond)
 }
 
+// validatedSeatNodes reads the rendered seat buttons once they match the
+// provider snapshot. CGV draws several hundred buttons after the party size
+// is chosen, which takes longer than a fixed pause on a slow or busy host, so
+// an incomplete map is read again until seatRenderTimeout.
 func (adapter *Adapter) validatedSeatNodes(snapshot parsedSeatSnapshot) ([]rawSeat, error) {
-	raw, err := adapter.extractSeatNodes()
-	if err != nil {
-		return nil, err
+	deadline := time.Now().Add(seatRenderTimeout)
+	var raw []rawSeat
+	for {
+		var err error
+		if raw, err = adapter.extractSeatNodes(); err != nil {
+			return nil, err
+		}
+		if len(raw) == len(snapshot.Seats) && len(raw) > 0 || !time.Now().Before(deadline) {
+			break
+		}
+		if err := adapter.wait(showtimePollInterval); err != nil {
+			return nil, err
+		}
 	}
 	if len(raw) == 0 {
-		return nil, fmt.Errorf("%w: no seat nodes found", ErrUIContractChanged)
+		return nil, fmt.Errorf("%w: no seat nodes found (%s)", ErrUIContractChanged, adapter.seatNodeDiagnosis())
 	}
 	if len(raw) != len(snapshot.Seats) {
 		return nil, fmt.Errorf(
@@ -447,11 +535,18 @@ func (adapter *Adapter) verifySeatPageShowtime(showtime domain.Showtime) error {
 	expression := fmt.Sprintf(`(() => {
 		const text = (document.body && (document.body.innerText || document.body.textContent) || '').replace(/\s+/g, ' ').trim();
 		const displays = %s;
+		// The seat page lists every showtime of the auditorium, so the clocks
+		// are read from the one it marks as chosen when it marks any.
+		const chosen = Array.from(document.querySelectorAll('button[aria-pressed="true"]'))
+			.map(button => (button.innerText || button.textContent || '').replace(/\s+/g, ' ').trim())
+			.filter(label => /\d{1,2}:\d{2}/.test(label));
+		const clocks = chosen.length ? chosen : [text];
 		return {
 			movie: text.includes(%s),
 			theater: text.includes(%s),
 			auditorium: text.includes(%s),
-			schedule: displays.some(value => text.includes(value.start) && text.includes(value.end) && value.dates.some(date => text.includes(date)))
+			schedule: displays.some(value => value.dates.some(date => text.includes(date)) &&
+				clocks.some(label => label.includes(value.start) && label.includes(value.end)))
 		};
 	})()`, encoded, jsString(showtime.Movie), jsString(showtime.TheaterName), jsString(showtime.AuditoriumName))
 	var result struct {
@@ -537,33 +632,61 @@ func (adapter *Adapter) selectPartySize(count int) error {
 	return nil
 }
 
-func (adapter *Adapter) extractSeatNodes() ([]rawSeat, error) {
-	const expression = `(() => {
-		const normalize = value => (value || '').replace(/\s+/g, ' ').trim();
-		const pattern = /(?:^|\s)([A-Z])\s?(\d{1,2})(?:\s|$)/i;
-		const elements = window.__cinekoQueryAll('button,[role="button"],[data-seatlocno]');
-		const seats = [];
+// seatControlsScript declares seatControls(), one control per seat. CGV
+// renders every seat twice, in the seat map and in a miniature of it, and
+// marks both with data-seatlocno, a numeric position code. The seat name is
+// therefore read from whichever text source spells one, and of two controls
+// for the same seat the larger one is the seat map's. Visibility cannot tell
+// them apart: CGV keeps the seat map hidden until its sheet is opened. A name
+// can follow Korean text without a space, as in "연접좌석I5".
+const seatControlsScript = `
+	const normalize = value => (value || '').replace(/\s+/g, ' ').trim();
+	const seatPattern = /(?:^|[^A-Za-z0-9])([A-Z])\s?(\d{1,2})(?![A-Za-z0-9])/i;
+	const seatControls = () => {
+		const marked = window.__cinekoQueryAll('[data-seatlocno]');
+		const elements = marked.length ? marked : window.__cinekoQueryAll('button,[role="button"]');
+		const controls = new Map();
 		for (const element of elements) {
-			const source = normalize(
-				element.getAttribute('aria-label') || element.getAttribute('title') ||
-				element.getAttribute('data-seatlocno') || element.innerText || element.textContent
-			);
-			const match = source.match(pattern);
+			let match = null;
+			let source = '';
+			for (const candidate of [
+				element.getAttribute('aria-label'), element.getAttribute('title'),
+				element.innerText, element.textContent, element.getAttribute('data-seatlocno')
+			]) {
+				source = normalize(candidate);
+				match = source.match(seatPattern);
+				if (match) break;
+			}
 			if (!match) continue;
 			const rect = element.getBoundingClientRect();
 			if (rect.width <= 0 || rect.height <= 0) continue;
+			const label = match[1].toUpperCase() + Number(match[2]);
+			const area = rect.width * rect.height;
+			const known = controls.get(label);
+			if (known && known.area >= area) continue;
 			const classes = String(element.className || '').split(/\s+/).filter(Boolean);
-			seats.push({
-				label: match[1].toUpperCase() + Number(match[2]),
-				source,
-				classes,
-				x: rect.x + rect.width / 2,
-				y: rect.y + rect.height / 2,
+			controls.set(label, {
+				element, source, classes, rect, label, area,
+				selected: element.getAttribute('title') === '선택됨' ||
+					classes.some(value => /(?:^|_)(?:active|selected)(?:_|$)/i.test(value)),
 				disabled: !!element.disabled || element.getAttribute('aria-disabled') === 'true' ||
 					classes.some(value => /disabled|sold|reserved|unavailable/i.test(value))
 			});
 		}
-		return seats;
+		return Array.from(controls.values());
+	};
+`
+
+func (adapter *Adapter) extractSeatNodes() ([]rawSeat, error) {
+	const expression = `(() => {` + seatControlsScript + `
+		return seatControls().map(control => ({
+			label: control.label,
+			source: control.source,
+			classes: control.classes,
+			x: control.rect.x + control.rect.width / 2,
+			y: control.rect.y + control.rect.height / 2,
+			disabled: control.disabled
+		}));
 	})()`
 	var raw []rawSeat
 	if err := adapter.evaluate(expression, &raw); err != nil {
@@ -581,15 +704,71 @@ func (adapter *Adapter) extractSeatNodes() ([]rawSeat, error) {
 	return raw, nil
 }
 
-func intersectAvailability(live []domain.LiveSeat, raw []rawSeat) []domain.LiveSeat {
-	enabled := make(map[string]bool, len(raw))
+// seatNodeDiagnosis describes the seat-like elements that extractSeatNodes
+// rejected, so a failure names the reason instead of only the empty result.
+func (adapter *Adapter) seatNodeDiagnosis() string {
+	const expression = `(() => {
+		const normalize = value => (value || '').replace(/\s+/g, ' ').trim();
+		const queryAll = window.__cinekoQueryAll || ((selector, root = document) => Array.from(root.querySelectorAll(selector)));
+		const seatText = /^[A-Z]\s?\d{1,2}$/i;
+		const describe = element => {
+			const rect = element.getBoundingClientRect();
+			const chain = [];
+			for (let node = element.parentElement; node && chain.length < 5; node = node.parentElement) {
+				const box = node.getBoundingClientRect();
+				const style = getComputedStyle(node);
+				chain.push(node.tagName.toLowerCase() + '.' + String(node.className || '').slice(0, 40) +
+					'[' + Math.round(box.width) + 'x' + Math.round(box.height) + ',' + style.display + ',' + style.visibility + ']');
+			}
+			return {
+				html: element.outerHTML.replace(/\s+/g, ' ').slice(0, 200),
+				rect: Math.round(rect.x) + ',' + Math.round(rect.y) + ' ' + rect.width.toFixed(1) + 'x' + rect.height.toFixed(1),
+				visibility: getComputedStyle(element).visibility,
+				chain: chain.join(' < ')
+			};
+		};
+		const elements = queryAll('button,[role="button"],[data-seatlocno]');
+		const byText = elements.filter(element => seatText.test(normalize(element.innerText || element.textContent)));
+		const locno = queryAll('[data-seatlocno]');
+		const sized = byText.filter(element => {
+			const rect = element.getBoundingClientRect();
+			return rect.width > 0 && rect.height > 0;
+		});
+		return JSON.stringify({
+			candidates: elements.length, seat_text: byText.length, seat_text_sized: sized.length, seatlocno: locno.length,
+			samples: byText.slice(0, 2).concat(byText.slice(-1)).map(describe)
+		});
+	})()`
+	var diagnosis string
+	if err := adapter.evaluate(expression, &diagnosis); err != nil {
+		return "diagnosis failed: " + err.Error()
+	}
+	return diagnosis
+}
+
+// firstPressPartySize is the party size from which CGV's disabled seats stop
+// meaning "cannot be chosen". CGV takes seats two at a time and disables a
+// seat when neither pair it could form is allowed. For one or two seats that
+// is every seat the request cannot contain. From three seats on it is only
+// what the first press cannot take: the middle of five free seats is disabled
+// until one end pair is chosen, and then completes that end's group of three.
+const firstPressPartySize = 3
+
+// intersectAvailability keeps a seat available when CGV's snapshot offers it
+// and the seat map has a control that can still become part of the choice.
+func intersectAvailability(live []domain.LiveSeat, raw []rawSeat, partySize int) []domain.LiveSeat {
+	usable := make(map[string]bool, len(raw))
 	for _, seat := range raw {
-		enabled[seat.Label] = !seat.Disabled
+		usable[seat.Label] = !seat.Disabled || partySize >= firstPressPartySize
+	}
+	source := "cgv-seat-snapshot+enabled-button"
+	if partySize >= firstPressPartySize {
+		source = "cgv-seat-snapshot+seat-button"
 	}
 	result := append([]domain.LiveSeat(nil), live...)
 	for index := range result {
-		result[index].Available = result[index].Available && enabled[result[index].Label]
-		result[index].Source = "cgv-seat-snapshot+enabled-button"
+		result[index].Available = result[index].Available && usable[result[index].Label]
+		result[index].Source = source
 	}
 	return result
 }

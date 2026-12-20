@@ -85,7 +85,10 @@ func (adapter *Adapter) CaptureSchedulesForWeekdays(
 type ScheduleCycle struct {
 	Window  time.Duration
 	MovieNo string
-	Publish func(ScheduleCapture) error
+	// SelectDates, when set, receives the listed dates after the weekday
+	// filter and returns those to read in this cycle.
+	SelectDates func([]string) []string
+	Publish     func(ScheduleCapture) error
 }
 
 // CaptureScheduleWeekdayCycle discovers dates and publishes every matching
@@ -121,6 +124,9 @@ func (adapter *Adapter) CaptureScheduleWeekdayCycle(
 	dates, err = filterScheduleDatesByWeekdays(dates, weekdays)
 	if err != nil {
 		return err
+	}
+	if cycle.SelectDates != nil {
+		dates = cycle.SelectDates(append([]string(nil), dates...))
 	}
 	if adapter.logger != nil {
 		adapter.logger.DebugContext(ctx, "CGV schedule scan planned",
@@ -488,8 +494,21 @@ func (adapter *Adapter) logReusedCinemaTheater(theaterName string) {
 	)
 }
 
+// regionButtonWait bounds the wait for the region list, which the booking
+// page renders after its script loads: a freshly opened page may not show
+// it yet.
+const (
+	regionButtonWait     = 5 * time.Second
+	regionButtonInterval = 250 * time.Millisecond
+)
+
 func (adapter *Adapter) selectCinemaRegion(region string) error {
 	clicked, err := adapter.clickButtonPrefix(region + "(")
+	for deadline := time.Now().Add(regionButtonWait); err == nil && !clicked && time.Now().Before(deadline); {
+		if err = adapter.wait(regionButtonInterval); err == nil {
+			clicked, err = adapter.clickButtonPrefix(region + "(")
+		}
+	}
 	if err != nil {
 		return err
 	}

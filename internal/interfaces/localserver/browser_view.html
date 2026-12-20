@@ -1,0 +1,131 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex">
+<title>Cineko 예매 브라우저</title>
+<style>
+  html, body, iframe { margin: 0; width: 100%; height: 100%; border: 0; display: block; background: #000; }
+  body { overflow: hidden; }
+</style>
+</head>
+<body>
+<iframe id="view" title="예매 브라우저"></iframe>
+<script>
+(() => {
+  // A screen whose short side is below this is a phone's. On a phone the
+  // booking browser's screen takes the phone's size (resize=remote), so the
+  // payment window is laid out for it; the fit mark on the socket tells the
+  // server to give the screen its own size back when the phone leaves. A
+  // larger screen sees the booking browser scaled down (resize=scale) and
+  // leaves its size alone.
+  const phoneShortSide = 768;
+  // Chrome does not make a window narrower than this. A phone is narrower,
+  // so its page is laid out this wide and the browser scales it down to fit.
+  const narrowestWindow = 500;
+  // A finger that travels less than this has tapped, not scrolled.
+  const tapSlop = 10;
+  // VNC carries a scroll as whole wheel steps. noVNC 1.3 sends one step for
+  // a wheel event of at least 50 pixels, and the remote Chrome scrolled its
+  // page 120 pixels for each step when measured on 2026-12-20.
+  const wheelEventPixels = 100;
+  const scrollStepPixels = 120;
+
+  const viewport = document.querySelector('meta[name=viewport]');
+  const portrait = matchMedia('(orientation: portrait)');
+  const fitViewport = () => {
+    // iOS reports the portrait size in both orientations.
+    const short = Math.min(screen.width, screen.height);
+    const long = Math.max(screen.width, screen.height);
+    const width = portrait.matches ? short : long;
+    viewport.content = width < narrowestWindow
+      ? `width=${narrowestWindow}`
+      : 'width=device-width, initial-scale=1';
+  };
+  const phone = Math.min(screen.width, screen.height) < phoneShortSide;
+  if (phone) {
+    portrait.addEventListener('change', fitViewport);
+    fitViewport();
+  }
+
+  // noVNC turns a one-finger drag into a mouse drag, which selects text in
+  // the remote page instead of scrolling it. Touches on the remote screen
+  // are taken here first: a drag becomes wheel steps and a tap a click.
+  const view = document.getElementById('view');
+  view.addEventListener('load', () => {
+    const remote = view.contentWindow;
+    const page = view.contentDocument;
+    let finger = null;
+
+    const mouse = (target, type, x, y) => target.dispatchEvent(new remote.MouseEvent(type, {
+      bubbles: true, cancelable: true, view: remote, clientX: x, clientY: y, button: 0,
+    }));
+    const tap = (screenCanvas, x, y) => {
+      mouse(screenCanvas, 'mousemove', x, y);
+      mouse(screenCanvas, 'mousedown', x, y);
+      // While a button is down noVNC covers the page with an element that
+      // takes the mouse, and only a release on that element frees it.
+      mouse(page.elementFromPoint(x, y) ?? screenCanvas, 'mouseup', x, y);
+    };
+    const wheel = (screenCanvas, x, y, deltaX, deltaY) => screenCanvas.dispatchEvent(new remote.WheelEvent('wheel', {
+      bubbles: true, cancelable: true, view: remote, clientX: x, clientY: y, deltaX, deltaY, deltaMode: 0,
+    }));
+    // Sends the wheel steps the finger has earned on one axis and returns
+    // the travel that is left over for the next move.
+    const scroll = (travel, step) => {
+      for (; Math.abs(travel) >= scrollStepPixels; travel -= Math.sign(travel) * scrollStepPixels) {
+        step(Math.sign(travel) * wheelEventPixels);
+      }
+      return travel;
+    };
+    const touchOf = (event) => [...event.changedTouches].find((touch) => touch.identifier === finger.id);
+
+    const handlers = {
+      touchstart(event, screenCanvas) {
+        if (finger || event.touches.length !== 1) return;
+        const touch = event.changedTouches[0];
+        finger = { id: touch.identifier, screenCanvas, startX: touch.clientX, startY: touch.clientY,
+          x: touch.clientX, y: touch.clientY, travelX: 0, travelY: 0, scrolling: false };
+      },
+      touchmove(event) {
+        const touch = finger && touchOf(event);
+        if (!touch) return;
+        finger.scrolling ||= Math.hypot(touch.clientX - finger.startX, touch.clientY - finger.startY) > tapSlop;
+        if (!finger.scrolling) return;
+        // The page follows the finger, so it scrolls the opposite way. The
+        // steps go to where the finger came down, which keeps one swipe on
+        // one scrollable part of the page.
+        const { screenCanvas, startX, startY } = finger;
+        finger.travelX = scroll(finger.travelX + finger.x - touch.clientX, (delta) => wheel(screenCanvas, startX, startY, delta, 0));
+        finger.travelY = scroll(finger.travelY + finger.y - touch.clientY, (delta) => wheel(screenCanvas, startX, startY, 0, delta));
+        finger.x = touch.clientX;
+        finger.y = touch.clientY;
+      },
+      touchend(event) {
+        const touch = finger && touchOf(event);
+        if (!touch) return;
+        if (!finger.scrolling) tap(finger.screenCanvas, touch.clientX, touch.clientY);
+        finger = null;
+      },
+      touchcancel(event) {
+        if (finger && touchOf(event)) finger = null;
+      },
+    };
+    for (const [type, handle] of Object.entries(handlers)) {
+      page.addEventListener(type, (event) => {
+        const screenCanvas = finger?.screenCanvas ?? event.target;
+        if (!event.isTrusted || screenCanvas.tagName !== 'CANVAS') return;
+        event.preventDefault();
+        event.stopPropagation();
+        handle(event, screenCanvas);
+      }, { capture: true, passive: false });
+    }
+  });
+  view.src = phone
+    ? 'vnc.html?autoconnect=1&reconnect=1&resize=remote&path=browser/websockify%3Ffit'
+    : 'vnc.html?autoconnect=1&reconnect=1&resize=scale&path=browser/websockify';
+})();
+</script>
+</body>
+</html>

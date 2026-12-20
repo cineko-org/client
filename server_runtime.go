@@ -10,6 +10,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"syscall"
+	"time"
 
 	"github.com/cineko-org/client/internal/adapters/soxy"
 	"github.com/cineko-org/client/internal/interfaces/localserver"
@@ -17,6 +18,9 @@ import (
 )
 
 var errServerStopped = errors.New("client runtime stopped itself")
+
+// displayRestoreTimeout bounds one change of the display size.
+const displayRestoreTimeout = 5 * time.Second
 
 func runBindingGeneration() error {
 	return errors.New("the server build has no Wails bindings to generate")
@@ -33,6 +37,7 @@ func runClientRuntime(deps clientRuntime) error {
 	if err != nil {
 		return err
 	}
+	deps.server.SetRemoteLinks(config.AppLink(), config.PaymentLink())
 	signalContext, stopSignals := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stopSignals()
 	ctx, cancel := context.WithCancelCause(signalContext)
@@ -47,9 +52,16 @@ func runClientRuntime(deps clientRuntime) error {
 	}
 	logBookingEgress(ctx, state, err)
 	changes := localserver.NewChanges()
+	viewers := localserver.NewViewers(localserver.DisplayIdle)
+	if config.BrowserView != nil {
+		deps.server.SetPaymentAttendance(viewers.UsedSince)
+	}
+	if config.ScreenSize != "" {
+		viewers.WhenFittingViewersLeft(func() { restoreDisplaySize(ctx, config.ScreenSize) })
+	}
 	handler, err := localserver.NewHandler(localserver.Options{
 		Application: deps.server.ServerHandler(), Bridge: deps.app, Changes: changes,
-		AllowedHosts: config.AllowedHosts, BrowserView: config.BrowserView,
+		AllowedHosts: config.AllowedHosts, BrowserView: config.BrowserView, BrowserViewers: viewers,
 		Info: func() localserver.Info {
 			return localserver.Info{Version: desktopVersion, BookingEgress: bookingEgress.State()}
 		},
@@ -79,6 +91,21 @@ func runClientRuntime(deps clientRuntime) error {
 		err = errors.Join(err, errServerStopped)
 	}
 	return err
+}
+
+// restoreDisplaySize undoes the size the last viewer gave the display. The
+// booking windows are 1440 wide, and a screen left at a phone's size would
+// be narrower than the windows on it, which no real desktop is.
+func restoreDisplaySize(ctx context.Context, size string) {
+	restoreContext, cancel := context.WithTimeout(context.WithoutCancel(ctx), displayRestoreTimeout)
+	defer cancel()
+	if err := localserver.SetDisplaySize(restoreContext, size); err != nil {
+		logging.Warn(ctx, "Booking display kept the viewer's size", "event", "client.display.size_restored",
+			"outcome", "failed", "size", size, "error", err.Error())
+		return
+	}
+	logging.Info(ctx, "Booking display size restored", "event", "client.display.size_restored",
+		"outcome", "succeeded", "size", size)
 }
 
 func logBookingEgress(ctx context.Context, state string, err error) {

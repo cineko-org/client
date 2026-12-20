@@ -1,0 +1,94 @@
+package cgv
+
+import (
+	"errors"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync"
+	"testing"
+)
+
+func TestSeatHoldAnswerDecidesWhetherTheSeatsAreKept(t *testing.T) {
+	type answer struct {
+		status int
+		body   string
+	}
+	var mu sync.Mutex
+	hold := answer{}
+	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		switch request.URL.Path {
+		case seatHoldPath:
+			mu.Lock()
+			current := hold
+			mu.Unlock()
+			writer.WriteHeader(current.status)
+			_, _ = fmt.Fprint(writer, current.body)
+		case seatHoldPath + "Cncl":
+			// Releasing an earlier hold is a different request and may fail
+			// without saying anything about the new one.
+			writer.WriteHeader(http.StatusInternalServerError)
+		default:
+			writer.Header().Set("Content-Type", "text/html; charset=utf-8")
+			_, _ = fmt.Fprintf(writer, `<script>window.released = false;
+				fetch('%sCncl', {method: 'POST'}).finally(() => { window.released = true; });</script>
+				<button onclick="fetch('%s', {method: 'POST'})">선택완료</button>`, seatHoldPath, seatHoldPath)
+		}
+	}))
+	defer server.Close()
+	root, err := NewAdapter(t.Context(), localBrowserTestConfig(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer root.Close()
+
+	for name, test := range map[string]struct {
+		answer    answer
+		refusal   string
+		loggedOut bool
+		known     bool
+		code      string
+		message   string
+	}{
+		"CGV accepts the hold":      {answer{200, `{"statusCode":0,"statusMessage":"조회 되었습니다."}`}, "", false, true, "0", "조회 되었습니다."},
+		"CGV refuses with an error": {answer{409, `{"statusCode":"4001","statusMessage":"이미 선택된 좌석입니다."}`}, "HTTP 409", false, true, "4001", "이미 선택된 좌석입니다."},
+		"CGV refuses with its code": {answer{200, `{"statusCode":4001,"statusMessage":"이미 선택된 좌석입니다."}`}, `code 4001 "이미 선택된 좌석입니다."`, false, true, "4001", "이미 선택된 좌석입니다."},
+		"the login has expired":     {answer{200, `{"statusCode":-1001,"statusMessage":"로그인이 필요합니다."}`}, "", true, true, "-1001", "로그인이 필요합니다."},
+		"answer without CGV's code": {answer{200, `ok`}, "", false, false, "", ""},
+	} {
+		t.Run(name, func(t *testing.T) {
+			mu.Lock()
+			hold = test.answer
+			mu.Unlock()
+			root.resetSeatHoldResponses()
+			if err := root.navigate(server.URL); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := root.page.WaitForFunction("window.released === true", nil); err != nil {
+				t.Fatal(err)
+			}
+			if err := root.confirmSeatSelection(); err != nil {
+				t.Fatal(err)
+			}
+			err := root.verifySeatHold(t.Context(), "showtime", []string{"D3", "D4"})
+			if test.loggedOut != errors.Is(err, ErrAuthenticationRequired) {
+				t.Fatalf("verifySeatHold() error = %v, want a login error: %t", err, test.loggedOut)
+			}
+			if test.refusal == "" && !test.loggedOut && err != nil {
+				t.Fatalf("verifySeatHold() error = %v, want the hold accepted", err)
+			}
+			if test.refusal != "" && (err == nil || !strings.Contains(err.Error(), "seats D3,D4 are no longer selectable") ||
+				!strings.Contains(err.Error(), test.refusal)) {
+				t.Fatalf("verifySeatHold() error = %v, want a refusal naming %s", err, test.refusal)
+			}
+			root.seatHoldMu.Lock()
+			captured := append([]seatHoldResponse(nil), root.seatHoldResponses...)
+			root.seatHoldMu.Unlock()
+			want := seatHoldResponse{httpStatus: test.answer.status, known: test.known, code: test.code, message: test.message}
+			if len(captured) != 1 || captured[0] != want {
+				t.Fatalf("hold answers = %+v, want only %+v", captured, want)
+			}
+		})
+	}
+}

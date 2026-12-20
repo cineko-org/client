@@ -66,6 +66,18 @@ describe('actual monitoring status', () => {
     expect(result.getByText('중지됨')).not.toBeNull();
   });
 
+  it('says why a monitor stopped after holds nobody paid for', () => {
+    const list = (reason: string) => render(<MantineProvider><MonitorListView
+      runtime={{ state: 'ready', reason: '' }}
+      monitors={[create(MonitorSchema, { ...monitor, state: { state: { case: 'stopped', value: { reason } } } })]}
+      mutationId={null} deleteId={null} onOpen={vi.fn<() => void>()} onDelete={vi.fn<() => void>()} onDeleteRequest={vi.fn<() => void>()}
+      onStop={vi.fn<() => void>()} onRetry={vi.fn<() => void>()} onEdit={vi.fn<() => void>()} onToggleCancellationWatch={vi.fn<() => void>()}
+    /></MantineProvider>);
+    expect(list('payment_unattended').getByText('좌석을 잡았지만 결제하지 않아 멈췄습니다 · 켜면 다시 찾습니다')).toBeTruthy();
+    cleanup();
+    expect(list('user_disabled').getByText('켜면 감시를 시작합니다')).toBeTruthy();
+  });
+
   it('reads only the local snapshot and fails closed if the response is invalid', async () => {
     const fetchMock = vi.fn<typeof fetch>().mockResolvedValue(new Response(JSON.stringify({ state: 'ready', reason: '', account: { authenticated: {} }, tasks: { tasks: [] } })));
     vi.stubGlobal('fetch', fetchMock);

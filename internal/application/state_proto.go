@@ -150,6 +150,9 @@ func validateCandidateSeats(labels []string) error {
 	return nil
 }
 
+// maxMinDaysAhead matches the contract's bound on Monitor.min_days_ahead.
+const maxMinDaysAhead = 30
+
 func validateMonitorMessage(value *clientpb.Monitor) error {
 	if err := validateMonitorIdentity(value); err != nil {
 		return err
@@ -163,6 +166,9 @@ func validateMonitorMessage(value *clientpb.Monitor) error {
 	if err := validateTargetWeekdays(value.GetTargetWeekdays()); err != nil {
 		return err
 	}
+	if value.GetMinDaysAhead() < 0 || value.GetMinDaysAhead() > maxMinDaysAhead {
+		return fmt.Errorf("monitor minimum days ahead must be between 0 and %d", maxMinDaysAhead)
+	}
 	if err := validateLocalTime(value.GetEarliestTime()); err != nil {
 		return err
 	}
@@ -173,8 +179,10 @@ func validateMonitorIdentity(value *clientpb.Monitor) error {
 	if value == nil || strings.TrimSpace(value.GetId()) == "" || strings.TrimSpace(value.GetUserId()) == "" || strings.TrimSpace(value.GetPresetId()) == "" {
 		return errors.New("monitor id, user id, and preset id are required")
 	}
-	if strings.TrimSpace(value.GetMovieId()) == "" || len(value.GetTargetWeekdays()) == 0 {
-		return errors.New("monitor movie id and at least one target weekday are required")
+	// No target weekday means every weekday, as an absent time bound means
+	// no bound.
+	if strings.TrimSpace(value.GetMovieId()) == "" {
+		return errors.New("monitor movie id is required")
 	}
 	return nil
 }

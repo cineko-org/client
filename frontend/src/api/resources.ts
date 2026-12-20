@@ -28,8 +28,13 @@ export function resourceRevision(resource: Resource | undefined): number {
 	return Number(resource?.identity?.revision ?? 0);
 }
 
+/**
+ * The monitor's state under the name the UI uses for it. The contract calls
+ * one state "paymentUnknown"; every screen knows it as "payment_unknown".
+ */
 export function monitorStatus(monitor: Monitor): string {
-	return monitor.state?.state.case ?? 'pending';
+	const state = monitor.state?.state.case ?? 'pending';
+	return state === 'paymentUnknown' ? 'payment_unknown' : state;
 }
 
 export function monitorMovie(monitor: Monitor): string {

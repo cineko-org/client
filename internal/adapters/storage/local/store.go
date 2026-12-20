@@ -227,6 +227,12 @@ func writeProtoAtomic(path string, value proto.Message) error {
 	if err != nil {
 		return err
 	}
+	return writeFileAtomic(path, contents)
+}
+
+// writeFileAtomic replaces path with contents so that a reader sees either
+// the old file or the new one, never a part.
+func writeFileAtomic(path string, contents []byte) error {
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		return err
 	}
@@ -625,6 +631,9 @@ func (store *Store) GetReservation(ctx context.Context, id string) (*clientpb.Re
 }
 func (store *Store) ListReservationsByUser(ctx context.Context, userID string) ([]*clientpb.Resource, error) {
 	return store.list(ctx, "reservations", userID)
+}
+func (store *Store) DeleteReservation(ctx context.Context, id string) error {
+	return store.delete(ctx, "reservations", id)
 }
 func (store *Store) PutExternalOperation(ctx context.Context, value *clientpb.Resource) error {
 	return store.put(ctx, "external-operations", value)

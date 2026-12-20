@@ -150,21 +150,41 @@ func (host *bookingAutomationHost) watchParent(parent *browserfactory.WarmAutoma
 	host.invalidate(parent)
 }
 
-func (host *bookingAutomationHost) CanAccept() bool {
+// Reasons no showtime tab can be opened right now. A closed host, an open
+// payment window and a query pause end by themselves or are reported where
+// they start; only a browser that stays unready is a fault of its own.
+const (
+	bookingHoldClosed  = "host_closed"
+	bookingHoldPayment = "payment_open"
+	bookingHoldQueries = "queries_paused"
+	bookingHoldBrowser = "browser_not_ready"
+)
+
+// Hold names why no showtime tab can be opened now, or "" when one can.
+func (host *bookingAutomationHost) Hold() string {
 	if host == nil {
-		return false
+		return bookingHoldClosed
 	}
 	host.mu.Lock()
-	unavailable := host.closed || host.winner != nil
+	closed, paying := host.closed, host.winner != nil
 	available := host.parent != nil || host.opening != nil
 	host.mu.Unlock()
-	if unavailable || host.queryPacer.pauseError() != nil {
-		return false
+	switch {
+	case closed:
+		return bookingHoldClosed
+	case paying:
+		return bookingHoldPayment
+	case host.queryPacer.pauseError() != nil:
+		return bookingHoldQueries
+	case available || host.pool != nil && host.pool.Stats().Ready > 0:
+		return ""
+	default:
+		return bookingHoldBrowser
 	}
-	if available {
-		return true
-	}
-	return host.pool != nil && host.pool.Stats().Ready > 0
+}
+
+func (host *bookingAutomationHost) CanAccept() bool {
+	return host.Hold() == ""
 }
 
 func (host *bookingAutomationHost) SetDemand(active bool) {
