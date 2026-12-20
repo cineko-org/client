@@ -178,16 +178,7 @@ func (scanner *LocalScanner) captureSchedules(
 	if scanner.closed {
 		return nil, errors.New("local scanner is closed")
 	}
-	if scanner.scheduleSession != nil && time.Since(scanner.scheduleOpened) >= scheduleSessionMaxAge {
-		scanner.scheduleSession.Close()
-		scanner.scheduleSession = nil
-		if scanner.logger != nil {
-			scanner.logger.InfoContext(ctx, "Probe schedule browser recycled",
-				"event", "scanner.schedule.session.recycled", "scenario", "schedule_collection",
-				"operation", "recycle_schedule_browser", "outcome", "succeeded",
-				"max_age_ms", scheduleSessionMaxAge.Milliseconds())
-		}
-	}
+	scanner.recycleAgedScheduleSessionLocked(ctx)
 	reused := scanner.scheduleSession != nil
 	if scanner.scheduleSession == nil {
 		session, err := scanner.executor.OpenScheduleSession(scanner.scheduleContext, task)
@@ -229,6 +220,21 @@ func (scanner *LocalScanner) captureSchedules(
 		scanner.scheduleSession = nil
 	}
 	return captures, err
+}
+
+// Caller holds scheduleMu.
+func (scanner *LocalScanner) recycleAgedScheduleSessionLocked(ctx context.Context) {
+	if scanner.scheduleSession == nil || time.Since(scanner.scheduleOpened) < scheduleSessionMaxAge {
+		return
+	}
+	scanner.scheduleSession.Close()
+	scanner.scheduleSession = nil
+	if scanner.logger != nil {
+		scanner.logger.InfoContext(ctx, "Probe schedule browser recycled",
+			"event", "scanner.schedule.session.recycled", "scenario", "schedule_collection",
+			"operation", "recycle_schedule_browser", "outcome", "succeeded",
+			"max_age_ms", scheduleSessionMaxAge.Milliseconds())
+	}
 }
 
 func (scanner *LocalScanner) CaptureSeatMap(

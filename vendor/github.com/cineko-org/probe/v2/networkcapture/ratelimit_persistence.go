@@ -19,14 +19,14 @@ type persistedRateLimit struct {
 func newPersistentRateLimitGate(path string, logger *slog.Logger) (*RateLimitGate, error) {
 	gate := NewRateLimitGate()
 	gate.statePath, gate.logger = path, logger
-	file, err := os.Open(path)
+	file, err := os.Open(path) // #nosec G304 -- path is the store-owned rate-limit.json under the capture root.
 	if errors.Is(err, os.ErrNotExist) {
 		return gate, nil
 	}
 	if err != nil {
 		return nil, fmt.Errorf("read provider cooldown: %w", err)
 	}
-	defer file.Close()
+	defer func() { _ = file.Close() }()
 	data, err := io.ReadAll(io.LimitReader(file, (1<<20)+1))
 	if err != nil {
 		return nil, err
@@ -73,13 +73,13 @@ func writeRateLimitState(path string, data []byte) error {
 	if err != nil {
 		return err
 	}
-	defer os.Remove(file.Name())
+	defer func() { _ = os.Remove(file.Name()) }()
 	if _, err := file.Write(data); err != nil {
-		file.Close()
+		_ = file.Close()
 		return err
 	}
 	if err := file.Sync(); err != nil {
-		file.Close()
+		_ = file.Close()
 		return err
 	}
 	if err := file.Close(); err != nil {
