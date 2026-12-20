@@ -356,35 +356,6 @@ func sessionProfileName(sessionKey string) (string, error) {
 	return hex.EncodeToString(digest[:]), nil
 }
 
-// MigrateSessionProfile hands the persistent account profile of one session
-// key to another, so a person keeps the CGV login a single-user Cineko saved
-// under its own key. It does nothing when the old profile is gone or the new
-// key already has a profile, which makes it safe to run on every start.
-func (factory *Factory) MigrateSessionProfile(fromKey, toKey string) (bool, error) {
-	from, err := sessionProfilePath(factory.base.ProfileDir, fromKey)
-	if err != nil {
-		return false, err
-	}
-	to, err := sessionProfilePath(factory.base.ProfileDir, toKey)
-	if err != nil {
-		return false, err
-	}
-	if _, err := os.Stat(from); errors.Is(err, os.ErrNotExist) {
-		return false, nil
-	} else if err != nil {
-		return false, err
-	}
-	if _, err := os.Stat(to); err == nil {
-		return false, nil
-	} else if !errors.Is(err, os.ErrNotExist) {
-		return false, err
-	}
-	if err := os.Rename(from, to); err != nil {
-		return false, fmt.Errorf("move browser session profile: %w", err)
-	}
-	return true, nil
-}
-
 func (factory *Factory) Close() {
 	factory.closeOnce.Do(func() {
 		factory.mu.Lock()

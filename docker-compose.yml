@@ -37,9 +37,6 @@ services:
       # listener only (`CINEKO_SERVER_DEV_USER=local-dev make dev`); this
       # container listens on every interface, so it refuses to start with one.
       CINEKO_SERVER_DEV_USER: ${CINEKO_SERVER_DEV_USER:-}
-      # The sign-in subject who takes over the presets, monitors, and CGV
-      # sign-in of the earlier single-person server. Unset leaves them hidden.
-      CINEKO_LEGACY_USER: ${CINEKO_LEGACY_USER:-}
       # Booking tabs open at once: in total, and for each person.
       CINEKO_BOOKING_TABS: ${CINEKO_BOOKING_TABS:-8}
       CINEKO_BOOKING_TABS_PER_USER: ${CINEKO_BOOKING_TABS_PER_USER:-2}

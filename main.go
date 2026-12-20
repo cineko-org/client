@@ -77,7 +77,6 @@ func runClient() (runErr error) {
 		return err
 	}
 	defer browsers.Close()
-	migrateLegacyData(context.Background(), store, browsers, os.Getenv(legacyUserVariable))
 	scheduleChanged := make(chan struct{}, 1)
 	monitoringSummary := newMonitoringSummary(time.Now())
 	stopMonitoringSummary := monitoringSummary.start(5 * time.Minute)
@@ -99,35 +98,6 @@ func runClient() (runErr error) {
 		scanner: scannerApp, store: store, probe: embeddedProbe, browsers: browsers, dataDir: dataDir,
 		scheduleChanged: scheduleChanged,
 	})
-}
-
-// legacyUserVariable names the person who inherits the data of a
-// single-user Cineko.
-const legacyUserVariable = "CINEKO_LEGACY_USER"
-
-// migrateLegacyData gives the records, settings, and CGV browser profile of
-// a single-user Cineko to subject. Without a subject they stay where they
-// are, and nobody sees them. Every step does nothing the second time.
-func migrateLegacyData(ctx context.Context, store *localstore.Store, browsers *browserfactory.Factory, subject string) {
-	subject = strings.TrimSpace(subject)
-	if subject == "" {
-		return
-	}
-	result, err := store.MigrateLegacyOwner(ctx, subject)
-	if err != nil {
-		logging.ErrorUnexpected(ctx, "client.legacy_data.migration.failed", "startup", "migrate_legacy_data",
-			"single-user records belong to the named person", "records stay with the legacy owner", err)
-		return
-	}
-	profileMoved, err := browsers.MigrateSessionProfile(localstore.LegacyUserID, subject)
-	if err != nil {
-		logging.ErrorUnexpected(ctx, "client.legacy_data.migration.failed", "startup", "migrate_legacy_profile",
-			"the CGV login of the single-user profile belongs to the named person", "profile stays with the legacy owner", err)
-	}
-	if result.Records > 0 || result.Settings || profileMoved {
-		logging.Info(ctx, "Single-user data moved to its person", "event", "client.legacy_data.migrated",
-			"user_hash", userHash(subject), "records", result.Records, "settings", result.Settings, "browser_profile", profileMoved)
-	}
 }
 
 func providerMonitoringBlockReason(capture *networkcapture.Store) string {

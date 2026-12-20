@@ -1,7 +1,6 @@
 package local
 
 import (
-	"context"
 	"errors"
 	"os"
 	"path/filepath"
@@ -181,9 +180,6 @@ func TestOnePersonCannotReachAnotherPersonsRecords(t *testing.T) {
 	if _, err := store.ForUser("sub-c").GetSettings(ctx, settings); !errors.Is(err, application.ErrNotFound) {
 		t.Fatalf("a newcomer read somebody's settings: %v", err)
 	}
-	if _, err := store.GetSettings(ctx, settings); !errors.Is(err, application.ErrNotFound) {
-		t.Fatalf("legacy settings = %v", err)
-	}
 
 	// A view without a person reaches nothing.
 	nobody := store.ForUser(" ")
@@ -247,63 +243,42 @@ func TestChangesNameThePersonWhoseRecordChanged(t *testing.T) {
 	}
 }
 
-func TestLegacyRecordsMoveToTheNamedPersonOnce(t *testing.T) {
+func TestSingleUserDataBelongsToNobody(t *testing.T) {
 	t.Parallel()
 	dataDir := t.TempDir()
+	state := filepath.Join(dataDir, "state")
+	if err := os.MkdirAll(state, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	// The settings files a single-user Cineko left behind are never read,
+	// not even when they do not parse.
+	for _, name := range []string{"settings.json", "settings.json.migrated"} {
+		if err := os.WriteFile(filepath.Join(state, name), []byte("not json"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
 	store, err := Open(dataDir)
 	if err != nil {
 		t.Fatal(err)
 	}
 	ctx := t.Context()
-	// What a single-user Cineko wrote: records of "local", one of nobody,
-	// and the settings file.
+	// What a single-user Cineko wrote: records of "local" and one of nobody.
 	for _, put := range []func() error{
 		func() error { return store.PutPreset(ctx, presetOf("preset-1", LegacyUserID)) },
 		func() error { return store.PutMonitor(ctx, monitorOf("monitor-1", LegacyUserID)) },
 		func() error { return store.PutReservation(ctx, reservationOf("reservation-1", "")) },
 		func() error { return store.PutAppEvent(ctx, eventOf("event-1", LegacyUserID, time.Now())) },
-		func() error { return store.PutPreset(ctx, presetOf("preset-other", "sub-b")) },
-		func() error {
-			return store.PutSettings(ctx, clientpb.Settings_builder{Webhooks: []*clientpb.WebhookTarget{
-				clientpb.WebhookTarget_builder{Id: proto.String("legacy-hook")}.Build(),
-			}}.Build(), 0)
-		},
 	} {
 		if err := put(); err != nil {
 			t.Fatal(err)
 		}
 	}
-	if owners := store.ActiveMonitorOwners(ctx); len(owners) != 0 {
-		t.Fatalf("legacy monitors counted as somebody's: %v", owners)
-	}
-	// Before the migration nobody signed in sees the legacy records.
-	if presets, _ := store.ForUser("sub-a").ListPresetsByUser(ctx, "sub-a"); len(presets) != 0 {
-		t.Fatalf("legacy presets visible before migration: %v", presets)
-	}
-	if _, err := store.MigrateLegacyOwner(ctx, LegacyUserID); err == nil {
-		t.Fatal("legacy data was given to the legacy owner")
-	}
-
-	result, err := store.MigrateLegacyOwner(ctx, "sub-a")
-	if err != nil || result.Records != 4 || !result.Settings {
-		t.Fatalf("migration = %+v, %v", result, err)
-	}
-	again, err := store.MigrateLegacyOwner(ctx, "sub-a")
-	if err != nil || again.Records != 0 || again.Settings {
-		t.Fatalf("second migration = %+v, %v", again, err)
-	}
-	if _, err := os.Stat(filepath.Join(dataDir, "state", "settings.json")); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("legacy settings file still in place: %v", err)
-	}
-	if _, err := os.Stat(filepath.Join(dataDir, "state", legacySettingsMigrated)); err != nil {
-		t.Fatalf("legacy settings were not kept aside: %v", err)
-	}
-
-	// The move is on disk: a restarted server finds the records with their
-	// ids and revisions, now the person's, and bob's untouched.
 	reopened, err := Open(dataDir)
 	if err != nil {
-		t.Fatal(err)
+		t.Fatalf("open beside single-user settings files: %v", err)
+	}
+	if owners := reopened.ActiveMonitorOwners(ctx); len(owners) != 0 {
+		t.Fatalf("single-user monitors counted as somebody's: %v", owners)
 	}
 	alice := reopened.ForUser("sub-a")
 	for name, get := range map[string]func(string) (*clientpb.Resource, error){
@@ -311,50 +286,15 @@ func TestLegacyRecordsMoveToTheNamedPersonOnce(t *testing.T) {
 		"monitor-1":     func(id string) (*clientpb.Resource, error) { return alice.GetMonitor(ctx, id) },
 		"reservation-1": func(id string) (*clientpb.Resource, error) { return alice.GetReservation(ctx, id) },
 	} {
-		if value, err := get(name); err != nil || value.GetIdentity().GetRevision() != 1 {
-			t.Errorf("migrated %s = %v, %v", name, value, err)
+		if value, err := get(name); !errors.Is(err, application.ErrNotFound) || value != nil {
+			t.Errorf("a signed-in person read single-user %s: %v, %v", name, value, err)
 		}
 	}
-	if events, err := alice.ListAppEvents(ctx, "sub-a", 0); err != nil || len(events) != 1 {
-		t.Fatalf("migrated events = %v, %v", events, err)
+	if events, err := alice.ListAppEvents(ctx, "sub-a", 0); err != nil || len(events) != 0 {
+		t.Fatalf("a signed-in person read single-user events: %v, %v", events, err)
 	}
-	if value, err := alice.GetPreset(ctx, "preset-other"); !errors.Is(err, application.ErrNotFound) || value != nil {
-		t.Fatalf("bob's preset moved: %v", err)
-	}
-	settings := &clientpb.Settings{}
-	if _, err := alice.GetSettings(ctx, settings); err != nil || settings.GetWebhooks()[0].GetId() != "legacy-hook" {
-		t.Fatalf("migrated settings = %v, %v", settings, err)
-	}
-	if owners := reopened.ActiveMonitorOwners(ctx); !slices.Equal(owners, []string{"sub-a"}) {
-		t.Fatalf("active monitor owners = %v", owners)
-	}
-	all, err := reopened.ListAllPresets(ctx)
-	if err != nil || len(all) != 2 {
-		t.Fatalf("all presets = %v, %v", all, err)
-	}
-}
-
-func TestLegacySettingsDoNotReplaceThePersonsOwn(t *testing.T) {
-	t.Parallel()
-	store, err := Open(t.TempDir())
-	if err != nil {
-		t.Fatal(err)
-	}
-	ctx := context.Background()
-	if err := store.PutSettings(ctx, clientpb.Settings_builder{}.Build(), 0); err != nil {
-		t.Fatal(err)
-	}
-	seedPerson(t, store.ForUser("sub-a"), "a")
-	result, err := store.MigrateLegacyOwner(ctx, "sub-a")
-	if err != nil || result.Settings {
-		t.Fatalf("migration = %+v, %v", result, err)
-	}
-	settings := &clientpb.Settings{}
-	if _, err := store.ForUser("sub-a").GetSettings(ctx, settings); err != nil || settings.GetWebhooks()[0].GetId() != "hook-a" {
-		t.Fatalf("the person's settings = %v, %v", settings, err)
-	}
-	if _, err := store.MigrateLegacyOwner(ctx, " "); err == nil {
-		t.Fatal("legacy data was given to nobody")
+	if _, err := alice.GetSettings(ctx, &clientpb.Settings{}); !errors.Is(err, application.ErrNotFound) {
+		t.Fatalf("a signed-in person read single-user settings: %v", err)
 	}
 }
 

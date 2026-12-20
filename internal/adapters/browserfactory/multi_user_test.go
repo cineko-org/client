@@ -3,13 +3,9 @@ package browserfactory
 import (
 	"context"
 	"errors"
-	"os"
 	"path/filepath"
 	"testing"
 	"time"
-
-	"github.com/cineko-org/client/internal/adapters/cgv"
-	"github.com/cineko-org/client/internal/adapters/egress"
 )
 
 func TestSessionsOfDifferentPeopleDoNotWaitForEachOther(t *testing.T) {
@@ -60,61 +56,6 @@ func TestSessionsOfDifferentPeopleDoNotWaitForEachOther(t *testing.T) {
 	defer locks.mu.Unlock()
 	if remaining := len(locks.locks); remaining != 0 {
 		t.Fatalf("%d session locks kept after their tasks ended", remaining)
-	}
-}
-
-func TestLegacyProfileMovesToTheNamedPersonOnce(t *testing.T) {
-	t.Parallel()
-	manager, err := egress.New(egress.Config{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	config := cgv.DefaultBrowserConfig()
-	config.ProfileDir = filepath.Join(t.TempDir(), "chrome-profile")
-	factory, err := New(config, manager)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer factory.Close()
-	if moved, err := factory.MigrateSessionProfile("local", "sub-a"); err != nil || moved {
-		t.Fatalf("migration without a legacy profile = %t, %v", moved, err)
-	}
-	legacy, err := sessionProfilePath(config.ProfileDir, "local")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := os.MkdirAll(legacy, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(sessionStatePath(legacy), []byte(`{"cookies":[]}`), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	moved, err := factory.MigrateSessionProfile("local", "sub-a")
-	if err != nil || !moved {
-		t.Fatalf("migration = %t, %v", moved, err)
-	}
-	target, err := sessionProfilePath(config.ProfileDir, "sub-a")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := os.Stat(sessionStatePath(target)); err != nil {
-		t.Fatalf("the person's profile has no saved session: %v", err)
-	}
-	if moved, err := factory.MigrateSessionProfile("local", "sub-a"); err != nil || moved {
-		t.Fatalf("second migration = %t, %v", moved, err)
-	}
-	// A person who already has a profile keeps it.
-	if err := os.MkdirAll(legacy, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	if moved, err := factory.MigrateSessionProfile("local", "sub-a"); err != nil || moved {
-		t.Fatalf("migration over an existing profile = %t, %v", moved, err)
-	}
-	if _, err := factory.MigrateSessionProfile("", "sub-a"); err == nil {
-		t.Fatal("a migration without a source key was accepted")
-	}
-	if _, err := factory.MigrateSessionProfile("local", " "); err == nil {
-		t.Fatal("a migration without a target key was accepted")
 	}
 }
 

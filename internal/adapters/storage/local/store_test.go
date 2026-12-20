@@ -47,7 +47,7 @@ func TestStorePersistsPosterSeatMapAndResourceAcrossRestart(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	presetID, userID, name := "preset-1", localUserID, "용산 중앙"
+	presetID, userID, name := "preset-1", "sub-a", "용산 중앙"
 	revision := int64(0)
 	preset := clientpb.Resource_builder{
 		Identity: commonpb.ResourceIdentity_builder{Id: &presetID, Revision: &revision}.Build(),
@@ -115,7 +115,7 @@ func TestStoreRejectsStaleResourceRevision(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	id, userID, name := "preset-1", localUserID, "original"
+	id, userID, name := "preset-1", "sub-a", "original"
 	revision := int64(0)
 	resource := clientpb.Resource_builder{
 		Identity: commonpb.ResourceIdentity_builder{Id: &id, Revision: &revision}.Build(),
