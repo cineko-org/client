@@ -16,8 +16,9 @@ type desktopSettingsRepository interface {
 	PutSettings(context.Context, *clientpb.Settings, int64) error
 }
 
-// DesktopApp holds the local settings, hook, and monitor wiring that the HTTP
-// server runtime exposes to the UI.
+// DesktopApp holds the settings, hook, and monitor wiring that the HTTP
+// server runtime exposes to the UI: one per signed-in person, and one more
+// without a person for the scanner settings, which concern everyone.
 type DesktopApp struct {
 	scanner  scannerSettingsService
 	server   *webui.Server
@@ -44,30 +45,19 @@ func newDesktopApp(
 	return app
 }
 
-// startup binds the application lifetime to the HTTP server runtime. emit
-// delivers UI events over the change stream and quit ends the process.
+// startup binds the application lifetime to one person's runtime. emit
+// delivers UI events over that person's change stream and quit ends the
+// runtime.
 func (app *DesktopApp) startup(ctx context.Context, emit func(string, ...any), quit func()) {
 	app.contextMu.Lock()
 	app.ctx = ctx
 	app.emitEvent = emit
 	app.contextMu.Unlock()
-	if changes, ok := app.settings.(interface{ ResourceChanged() <-chan struct{} }); ok {
-		go func() {
-			for {
-				select {
-				case <-changes.ResourceChanged():
-					app.emit("data:changed")
-					if app.server != nil {
-						app.server.NotifyExecutionEvent()
-					}
-				case <-ctx.Done():
-					return
-				}
-			}
-		}()
-	}
-	if err := app.applySavedHookSettings(); err != nil {
+	if err := app.applySavedHookSettings(); err != nil && app.server != nil {
 		app.server.RecordLocalSystemEvent(desktopErrorEvent(app.activeUserID(), "hook.invalid", "저장된 외부 알림 설정을 적용하지 못했습니다. 설정을 확인하세요."))
+	}
+	if app.server == nil {
+		return
 	}
 	app.server.Start(ctx)
 	if app.monitor != nil {
@@ -76,7 +66,7 @@ func (app *DesktopApp) startup(ctx context.Context, emit func(string, ...any), q
 			defer app.server.SetMonitoringRunning(false)
 			if err := app.monitor.Run(ctx); err != nil {
 				app.server.RecordLocalSystemEvent(desktopErrorEvent(
-					app.activeUserID(), "monitor.supervisor_failed", "로컬 예매 모니터가 중지되었습니다. 앱을 다시 시작하세요.",
+					app.activeUserID(), "monitor.supervisor_failed", "예매 모니터가 중지되었습니다. 페이지를 새로 고친 뒤 다시 시도하세요.",
 				))
 				quit()
 			}
@@ -156,13 +146,4 @@ func (app *DesktopApp) contextOrBackground() context.Context {
 		return ctx
 	}
 	return context.Background()
-}
-
-func (app *DesktopApp) emit(name string, args ...any) {
-	app.contextMu.RLock()
-	emitter := app.emitEvent
-	app.contextMu.RUnlock()
-	if emitter != nil {
-		emitter(name, args...)
-	}
 }

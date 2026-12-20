@@ -40,3 +40,17 @@ export function routeSection(route: Route): MainSection | null {
 export function sectionRoute(section: MainSection): Route {
   return { name: section };
 }
+
+/** Sections only an operator sees: the logs reveal every person's bookings. */
+const operatorSections: ReadonlySet<MainSection> = new Set(['operations']);
+
+/** Whether a person with this role may open the section. */
+export function sectionAllowed(section: MainSection, operator: boolean): boolean {
+  return operator || !operatorSections.has(section);
+}
+
+/** The route a person with this role sees: an operator-only route shows home to others. */
+export function allowedRoute(route: Route, operator: boolean): Route {
+  const section = routeSection(route);
+  return section === null || sectionAllowed(section, operator) ? route : homeRoute;
+}

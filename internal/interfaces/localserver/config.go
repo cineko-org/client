@@ -9,15 +9,19 @@ import (
 	"net/url"
 	"regexp"
 	"strings"
+	"unicode"
 )
 
 const (
-	listenVariable       = "CINEKO_SERVER_LISTEN"
-	allowedHostsVariable = "CINEKO_SERVER_ALLOWED_HOSTS"
-	browserViewVariable  = "CINEKO_BROWSER_VIEW_URL"
-	publicURLVariable    = "CINEKO_SERVER_PUBLIC_URL"
-	screenSizeVariable   = "CINEKO_SCREEN_GEOMETRY"
-	defaultListenAddress = "127.0.0.1:8787"
+	listenVariable          = "CINEKO_SERVER_LISTEN"
+	allowedHostsVariable    = "CINEKO_SERVER_ALLOWED_HOSTS"
+	virtualDisplaysVariable = "CINEKO_VIRTUAL_DISPLAYS"
+	publicURLVariable       = "CINEKO_SERVER_PUBLIC_URL"
+	screenSizeVariable      = "CINEKO_SCREEN_GEOMETRY"
+	devUserVariable         = "CINEKO_SERVER_DEV_USER"
+	operatorsVariable       = "CINEKO_OPERATORS"
+	defaultListenAddress    = "127.0.0.1:8787"
+	defaultScreenSize       = "1920x1200"
 )
 
 var screenSizePattern = regexp.MustCompile(`^[1-9][0-9]{2,4}x[1-9][0-9]{2,4}$`)
@@ -28,16 +32,25 @@ type Config struct {
 	Listen string
 	// AllowedHosts are the extra Host header names accepted besides loopback.
 	AllowedHosts []string
-	// BrowserView is the noVNC origin that shows the booking browser. Nil
-	// means the remote browser view is not available.
-	BrowserView *url.URL
+	// BrowserView tells whether each person's booking browser opens on a
+	// virtual display of their own that /browser/ shows. False leaves the
+	// browsers on the screen of the process and serves no remote view.
+	BrowserView bool
 	// PublicURL is the address people open the UI at from other devices. It
 	// only goes into notification messages. Nil means messages carry no link.
 	PublicURL *url.URL
 	// ScreenSize is the size the booking browser's display starts with, as
 	// "1920x1200". The remote view changes the size to fit the device that
-	// looks at it, and this is what it goes back to. Empty means unknown.
+	// looks at it, and this is what it goes back to. xrandr only takes the
+	// sizes Xtigervnc offers by itself; 1920x1200 is one of them and is
+	// larger than the 1440x1100 booking window.
 	ScreenSize string
+	// DevUser is the person requests without the sign-in proxy's headers
+	// are made for. Empty refuses them. For local development only.
+	DevUser string
+	// Operators are the people who may see the logs and change the
+	// settings that concern everyone.
+	Operators []string
 }
 
 // AppLink is the UI address for notification messages, or "" when unknown.
@@ -51,7 +64,7 @@ func (config Config) AppLink() string {
 // PaymentLink is where a person on another device finds the retained
 // payment window: the remote browser view when there is one, else the UI.
 func (config Config) PaymentLink() string {
-	if config.PublicURL == nil || config.BrowserView == nil {
+	if config.PublicURL == nil || !config.BrowserView {
 		return config.AppLink()
 	}
 	return config.PublicURL.String() + browserViewPrefix + "/"
@@ -77,12 +90,12 @@ func ConfigFromEnvironment(lookup func(string) (string, bool)) (Config, error) {
 		}
 		config.AllowedHosts = append(config.AllowedHosts, host)
 	}
-	if value := lookupTrimmed(lookup, browserViewVariable); value != "" {
-		target, err := parseBrowserView(value)
-		if err != nil {
-			return Config{}, err
-		}
-		config.BrowserView = target
+	switch strings.ToLower(lookupTrimmed(lookup, virtualDisplaysVariable)) {
+	case "", "0", "false", "no", "off":
+	case "1", "true", "yes", "on":
+		config.BrowserView = true
+	default:
+		return Config{}, fmt.Errorf("%s must be on or off", virtualDisplaysVariable)
 	}
 	if value := lookupTrimmed(lookup, publicURLVariable); value != "" {
 		target, err := parsePublicURL(value)
@@ -91,13 +104,32 @@ func ConfigFromEnvironment(lookup func(string) (string, bool)) (Config, error) {
 		}
 		config.PublicURL = target
 	}
+	config.ScreenSize = defaultScreenSize
 	if value := lookupTrimmed(lookup, screenSizeVariable); value != "" {
 		if !screenSizePattern.MatchString(value) {
 			return Config{}, fmt.Errorf("%s must be a size such as 1920x1200", screenSizeVariable)
 		}
 		config.ScreenSize = value
 	}
+	if err := readIdentityConfig(lookup, &config); err != nil {
+		return Config{}, err
+	}
 	return config, nil
+}
+
+// readIdentityConfig reads who requests without the proxy are made for and
+// who the operators are.
+func readIdentityConfig(lookup func(string) (string, bool), config *Config) error {
+	config.DevUser = lookupTrimmed(lookup, devUserVariable)
+	if len(config.DevUser) > maximumUserIDLength || strings.IndexFunc(config.DevUser, unicode.IsControl) >= 0 {
+		return fmt.Errorf("%s must be a short user id", devUserVariable)
+	}
+	for _, operator := range strings.Split(lookupTrimmed(lookup, operatorsVariable), ",") {
+		if operator = strings.TrimSpace(operator); operator != "" {
+			config.Operators = append(config.Operators, operator)
+		}
+	}
+	return nil
 }
 
 func parsePublicURL(value string) (*url.URL, error) {
@@ -110,18 +142,6 @@ func parsePublicURL(value string) (*url.URL, error) {
 	}
 	target.Path = strings.TrimRight(target.Path, "/")
 	target.RawPath = ""
-	return target, nil
-}
-
-func parseBrowserView(value string) (*url.URL, error) {
-	target, err := url.Parse(value)
-	if err != nil || target.Host == "" || (target.Scheme != "http" && target.Scheme != "https") {
-		return nil, fmt.Errorf("%s must be an http or https origin", browserViewVariable)
-	}
-	if target.User != nil || target.RawQuery != "" || target.Fragment != "" || strings.Trim(target.Path, "/") != "" {
-		return nil, errors.New(browserViewVariable + " must not contain credentials, a path, or a query")
-	}
-	target.Path = ""
 	return target, nil
 }
 

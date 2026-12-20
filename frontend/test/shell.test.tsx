@@ -30,6 +30,8 @@ describe('application shell', () => {
 					connection={{ status: 'ready', message: '', lastSuccessfulAt: '', retrying: false }}
 					account={unauthenticatedAccount}
 					soxyStatus="ready"
+					userName="김운영"
+					operator
 					unreadNotices={0}
 					feedback={null}
 					onNavigate={noop}
@@ -55,5 +57,35 @@ describe('application shell', () => {
 		expect(screen.getAllByRole('button', { name: '예매 찾기' })).toHaveLength(2);
 		expect(screen.getAllByRole('button', { name: '좌석 프리셋' })).toHaveLength(2);
 		expect(screen.getAllByRole('button', { name: '관제' })).toHaveLength(2);
+		expect(screen.getByRole('status', { name: '로그인: 김운영' })).not.toBeNull();
+	});
+
+	it('hides the operations section from a person who is not an operator', () => {
+		const noop = vi.fn<() => void>();
+		render(
+			<MantineProvider theme={cinekoTheme}>
+				<AppShellView
+					activeSection="home"
+					loading={false}
+					connection={{ status: 'ready', message: '', lastSuccessfulAt: '', retrying: false }}
+					account={unauthenticatedAccount}
+					soxyStatus="ready"
+					userName=""
+					operator={false}
+					unreadNotices={0}
+					feedback={null}
+					onNavigate={noop}
+					onOpenNotifications={noop}
+					onOpenSettings={noop}
+					onDismissFeedback={noop}
+					onRetryConnection={noop}
+				>
+					<div>본문</div>
+				</AppShellView>
+			</MantineProvider>,
+		);
+		expect(screen.queryByRole('button', { name: '관제' })).toBeNull();
+		expect(screen.getAllByRole('button', { name: '오픈 통계' })).toHaveLength(2);
+		expect(screen.queryByRole('status', { name: /^로그인:/ })).toBeNull();
 	});
 });

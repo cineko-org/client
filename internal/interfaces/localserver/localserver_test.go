@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -18,8 +19,6 @@ type fakeBridge struct {
 	saved     []string
 	saveError error
 }
-
-func (bridge *fakeBridge) GetUserID() (string, error) { return "user-1", nil }
 
 func (bridge *fakeBridge) GetScannerSettings() (string, error) {
 	return `{"url":"http://soxy.test:8080","hasToken":true}`, nil
@@ -37,16 +36,76 @@ func (bridge *fakeBridge) GetHookSettings() (string, error) { return `{"webhooks
 
 func (bridge *fakeBridge) SaveHookSettings(input string) (string, error) { return input, nil }
 
+// fakeSession is one person's session; its application names the person.
+type fakeSession struct {
+	userID      string
+	application http.Handler
+	hooks       *fakeBridge
+	view        *url.URL
+	viewers     *Viewers
+	releases    int
+	mu          sync.Mutex
+}
+
+func (session *fakeSession) Application() http.Handler {
+	if session.application != nil {
+		return session.application
+	}
+	return http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		// #nosec G705 -- test double; the path is echoed as plain text.
+		_, _ = io.WriteString(writer, "application "+request.URL.Path)
+	})
+}
+
+func (session *fakeSession) Hooks() HookBridge { return session.hooks }
+
+func (session *fakeSession) BrowserView(context.Context) (*url.URL, *Viewers, func(), error) {
+	if session.view == nil {
+		return nil, nil, nil, errors.New("no display")
+	}
+	return session.view, session.viewers, func() {
+		session.mu.Lock()
+		session.releases++
+		session.mu.Unlock()
+	}, nil
+}
+
+type fakeSessions struct {
+	mu       sync.Mutex
+	sessions map[string]*fakeSession
+	// prepare adjusts a session when it is made.
+	prepare func(*fakeSession)
+}
+
+func (sessions *fakeSessions) Session(_ context.Context, identity Identity) (Session, error) {
+	return sessions.session(identity.ID), nil
+}
+
+func (sessions *fakeSessions) session(userID string) *fakeSession {
+	sessions.mu.Lock()
+	defer sessions.mu.Unlock()
+	if sessions.sessions == nil {
+		sessions.sessions = make(map[string]*fakeSession)
+	}
+	session := sessions.sessions[userID]
+	if session == nil {
+		session = &fakeSession{userID: userID, hooks: &fakeBridge{}, viewers: NewViewers(nil)}
+		if sessions.prepare != nil {
+			sessions.prepare(session)
+		}
+		sessions.sessions[userID] = session
+	}
+	return session
+}
+
 func newTestHandler(t *testing.T, adjust func(*Options)) http.Handler {
 	t.Helper()
 	options := Options{
-		Application: http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
-			// #nosec G705 -- test double; the path is echoed as plain text.
-			_, _ = io.WriteString(writer, "application "+request.URL.Path)
-		}),
-		Bridge:  &fakeBridge{},
-		Changes: NewChanges(),
-		Info:    func() Info { return Info{Version: "2.8.10", BookingEgress: "soxy"} },
+		Sessions:  &fakeSessions{},
+		Scanner:   &fakeBridge{},
+		Changes:   NewChanges(),
+		Info:      func() Info { return Info{Version: "2.8.10", BookingEgress: "soxy"} },
+		Operators: []string{"operator-1"},
 	}
 	if adjust != nil {
 		adjust(&options)
@@ -58,12 +117,20 @@ func newTestHandler(t *testing.T, adjust func(*Options)) http.Handler {
 	return handler
 }
 
+// serve sends one request. It is made for operator-1, the sign-in proxy's
+// person, unless headers name another X-Forwarded-User; an empty one sends
+// none.
 func serve(t *testing.T, handler http.Handler, method, target, body string, headers map[string]string) *httptest.ResponseRecorder {
 	t.Helper()
 	request := httptest.NewRequestWithContext(t.Context(), method, target, strings.NewReader(body))
+	request.Header.Set(forwardedUserHeader, "operator-1")
 	for name, value := range headers {
 		if name == "Host" {
 			request.Host = value
+			continue
+		}
+		if value == "" {
+			request.Header.Del(name)
 			continue
 		}
 		request.Header.Set(name, value)
@@ -82,13 +149,16 @@ func TestConfigFromEnvironment(t *testing.T) {
 		}
 	}
 	config, err := ConfigFromEnvironment(lookup(nil))
-	if err != nil || config.Listen != "127.0.0.1:8787" || len(config.AllowedHosts) != 0 || config.BrowserView != nil {
+	if err != nil || config.Listen != "127.0.0.1:8787" || len(config.AllowedHosts) != 0 || config.BrowserView ||
+		config.DevUser != "" || len(config.Operators) != 0 || config.ScreenSize != "1920x1200" {
 		t.Fatalf("default config = %+v, %v, want loopback only", config, err)
 	}
 	config, err = ConfigFromEnvironment(lookup(map[string]string{
 		"CINEKO_SERVER_LISTEN":        "0.0.0.0:8080",
 		"CINEKO_SERVER_ALLOWED_HOSTS": " Cineko.Home.Test:8787 , ,[fd00::7]",
-		"CINEKO_BROWSER_VIEW_URL":     "http://127.0.0.1:6080/",
+		"CINEKO_VIRTUAL_DISPLAYS":     "on",
+		"CINEKO_SERVER_DEV_USER":      " dev ",
+		"CINEKO_OPERATORS":            " sub-a, ,sub-b ",
 	}))
 	if err != nil {
 		t.Fatalf("ConfigFromEnvironment() error = %v", err)
@@ -96,17 +166,15 @@ func TestConfigFromEnvironment(t *testing.T) {
 	if config.Listen != "0.0.0.0:8080" || strings.Join(config.AllowedHosts, ",") != "cineko.home.test,fd00::7" {
 		t.Fatalf("config = %+v", config)
 	}
-	if config.BrowserView == nil || config.BrowserView.String() != "http://127.0.0.1:6080" {
-		t.Fatalf("browser view = %v", config.BrowserView)
+	if !config.BrowserView || config.DevUser != "dev" || strings.Join(config.Operators, ",") != "sub-a,sub-b" {
+		t.Fatalf("config = %+v", config)
 	}
 	for name, values := range map[string]map[string]string{
-		"listen without port": {"CINEKO_SERVER_LISTEN": "localhost"},
-		"wildcard host":       {"CINEKO_SERVER_ALLOWED_HOSTS": "*"},
-		"host with path":      {"CINEKO_SERVER_ALLOWED_HOSTS": "cineko.test/admin"},
-		"browser view scheme": {"CINEKO_BROWSER_VIEW_URL": "ws://127.0.0.1:6080"},
-		"browser view path":   {"CINEKO_BROWSER_VIEW_URL": "http://127.0.0.1:6080/vnc"},
-		// #nosec G101 -- placeholder credentials that the parser must reject.
-		"browser view credentials": {"CINEKO_BROWSER_VIEW_URL": "http://user:pass@127.0.0.1:6080"},
+		"listen without port":     {"CINEKO_SERVER_LISTEN": "localhost"},
+		"wildcard host":           {"CINEKO_SERVER_ALLOWED_HOSTS": "*"},
+		"host with path":          {"CINEKO_SERVER_ALLOWED_HOSTS": "cineko.test/admin"},
+		"virtual displays switch": {"CINEKO_VIRTUAL_DISPLAYS": "sometimes"},
+		"development user":        {"CINEKO_SERVER_DEV_USER": strings.Repeat("x", 300)},
 	} {
 		if _, err := ConfigFromEnvironment(lookup(values)); err == nil {
 			t.Errorf("%s: invalid configuration was accepted", name)
@@ -122,7 +190,7 @@ func TestNotificationLinksFollowThePublicAddress(t *testing.T) {
 			return value, found
 		}
 	}
-	config, err := ConfigFromEnvironment(lookup(map[string]string{"CINEKO_BROWSER_VIEW_URL": "http://127.0.0.1:6080"}))
+	config, err := ConfigFromEnvironment(lookup(map[string]string{"CINEKO_VIRTUAL_DISPLAYS": "on"}))
 	if err != nil || config.AppLink() != "" || config.PaymentLink() != "" {
 		t.Fatalf("links without a public address = %q, %q, %v; want none", config.AppLink(), config.PaymentLink(), err)
 	}
@@ -132,7 +200,7 @@ func TestNotificationLinksFollowThePublicAddress(t *testing.T) {
 	}
 	config, err = ConfigFromEnvironment(lookup(map[string]string{
 		"CINEKO_SERVER_PUBLIC_URL": "http://cineko.home.test:8787",
-		"CINEKO_BROWSER_VIEW_URL":  "http://127.0.0.1:6080",
+		"CINEKO_VIRTUAL_DISPLAYS":  "1",
 	}))
 	if err != nil || config.AppLink() != "http://cineko.home.test:8787/" || config.PaymentLink() != "http://cineko.home.test:8787/browser/" {
 		t.Fatalf("links with a browser view = %q, %q, %v", config.AppLink(), config.PaymentLink(), err)
@@ -171,9 +239,7 @@ func TestHandlerAcceptsOnlyKnownHosts(t *testing.T) {
 
 func TestHandlerRefusesRequestsFromOtherSites(t *testing.T) {
 	t.Parallel()
-	handler := newTestHandler(t, func(options *Options) {
-		options.BrowserView = &url.URL{Scheme: "http", Host: "127.0.0.1:1"}
-	})
+	handler := newTestHandler(t, func(options *Options) { options.BrowserView = true })
 	const host = "localhost:8787"
 	cases := []struct {
 		name, method, target string
@@ -214,7 +280,7 @@ func TestSettingsBridgeRelaysPayloadsAndErrors(t *testing.T) {
 	bridge := &fakeBridge{}
 	reloads := 0
 	handler := newTestHandler(t, func(options *Options) {
-		options.Bridge = bridge
+		options.Scanner = bridge
 		options.ScannerSettingsSaved = func(context.Context) { reloads++ }
 	})
 	headers := map[string]string{"Host": "localhost:8787"}
@@ -225,10 +291,6 @@ func TestSettingsBridgeRelaysPayloadsAndErrors(t *testing.T) {
 	}
 	if read.Header().Get("Cache-Control") != "no-store" {
 		t.Fatal("settings response may be cached")
-	}
-	user := serve(t, handler, http.MethodGet, "/api/server/user", "", headers)
-	if user.Code != http.StatusOK || strings.TrimSpace(user.Body.String()) != `{"userId":"user-1"}` {
-		t.Fatalf("user = %d %s", user.Code, user.Body.String())
 	}
 
 	const input = `{"url":"http://soxy.test:8080","token":"secret"}`
@@ -260,9 +322,7 @@ func TestInfoReportsRuntimeStateAndBrowserView(t *testing.T) {
 	if strings.TrimSpace(without.Body.String()) != `{"version":"2.8.10","bookingEgress":"soxy","browserView":false}` {
 		t.Fatalf("info without browser view = %s", without.Body.String())
 	}
-	handler := newTestHandler(t, func(options *Options) {
-		options.BrowserView = &url.URL{Scheme: "http", Host: "127.0.0.1:1"}
-	})
+	handler := newTestHandler(t, func(options *Options) { options.BrowserView = true })
 	if with := serve(t, handler, http.MethodGet, "/api/server/info", "", headers); !strings.Contains(with.Body.String(), `"browserView":true`) {
 		t.Fatalf("info with browser view = %s", with.Body.String())
 	}
@@ -285,9 +345,11 @@ func TestUnmatchedRoutesReachTheApplication(t *testing.T) {
 func TestFaviconIsServedWithoutReachingTheApplication(t *testing.T) {
 	t.Parallel()
 	handler := newTestHandler(t, func(options *Options) {
-		options.Application = http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
-			t.Error("the favicon request reached the application")
-		})
+		options.Sessions = &fakeSessions{prepare: func(session *fakeSession) {
+			session.application = http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+				t.Error("the favicon request reached the application")
+			})
+		}}
 	})
 
 	response := serve(t, handler, http.MethodGet, "/favicon.ico", "", map[string]string{"Host": "localhost:8787"})
@@ -316,6 +378,7 @@ func TestChangeStreamDeliversEmittedEvents(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	request.Header.Set(forwardedUserHeader, "user-a")
 	response, err := server.Client().Do(request)
 	if err != nil {
 		t.Fatal(err)
@@ -336,8 +399,8 @@ func TestChangeStreamDeliversEmittedEvents(t *testing.T) {
 	if line := readLine(); line != ": connected" {
 		t.Fatalf("first line = %q", line)
 	}
-	changes.Emit("bad\nname")
-	changes.Emit("data:changed", "ignored payload")
+	changes.Emit("user-a", "bad\nname")
+	changes.Emit("user-a", "data:changed")
 	if blank, event, data := readLine(), readLine(), readLine(); blank != "" || event != "event: data:changed" || data != "data: {}" {
 		t.Fatalf("stream = %q, %q, %q", blank, event, data)
 	}
@@ -370,8 +433,11 @@ func TestBrowserViewProxiesPagesAndWebSocket(t *testing.T) {
 	viewers.WhenFittingViewersLeft(func() { fittingLeft <- struct{}{} })
 	started := time.Now()
 	later := started.Add(time.Hour)
+	sessions := &fakeSessions{prepare: func(session *fakeSession) {
+		session.view, session.viewers = target, viewers
+	}}
 	server := httptest.NewServer(newTestHandler(t, func(options *Options) {
-		options.BrowserView, options.BrowserViewers = target, viewers
+		options.BrowserView, options.Sessions = true, sessions
 	}))
 	t.Cleanup(server.Close)
 	host := strings.TrimPrefix(server.URL, "http://")
@@ -383,6 +449,7 @@ func TestBrowserViewProxiesPagesAndWebSocket(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		request.Header.Set(forwardedUserHeader, "user-a")
 		response, err := client.Do(request)
 		if err != nil {
 			t.Fatal(err)
@@ -416,7 +483,7 @@ func TestBrowserViewProxiesPagesAndWebSocket(t *testing.T) {
 	t.Cleanup(func() { _ = connection.Close() })
 	_ = connection.SetDeadline(time.Now().Add(5 * time.Second))
 	_, _ = io.WriteString(connection, "GET /browser/websockify?fit HTTP/1.1\r\nHost: "+host+
-		"\r\nOrigin: http://"+host+"\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n")
+		"\r\nOrigin: http://"+host+"\r\nX-Forwarded-User: user-a\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n")
 	reader := bufio.NewReader(connection)
 	status, err := reader.ReadString('\n')
 	if err != nil || !strings.HasPrefix(status, "HTTP/1.1 101") {
@@ -497,7 +564,7 @@ func TestDisplaySizeIsCheckedBeforeItIsSet(t *testing.T) {
 		if _, err := ConfigFromEnvironment(lookup(size)); err == nil {
 			t.Fatalf("configuration accepted the screen size %q", size)
 		}
-		if err := SetDisplaySize(t.Context(), size); err == nil {
+		if err := SetDisplaySize(t.Context(), ":101", size); err == nil {
 			t.Fatalf("SetDisplaySize accepted %q", size)
 		}
 	}
@@ -517,6 +584,7 @@ func TestServeStopsWithOpenChangeStream(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	request.Header.Set(forwardedUserHeader, "user-a")
 	response, err := http.DefaultClient.Do(request)
 	if err != nil {
 		t.Fatal(err)

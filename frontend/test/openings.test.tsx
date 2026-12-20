@@ -200,4 +200,11 @@ describe('opening statistics view', () => {
     fireEvent.click(save);
     await waitFor(() => expect(screen.queryByText('수집 극장을 저장하지 못했습니다.')).toBeNull());
   });
+
+  it('shows the statistics without the survey picker to a person who may not change it', () => {
+    render(view({ report: { surveyTheaterIds: [], theaters: [] }, onSaveSurvey: undefined }));
+    expect(screen.queryByRole('button', { name: '저장' })).toBeNull();
+    expect(screen.queryByPlaceholderText('극장 검색')).toBeNull();
+    expect(screen.getByRole('button', { name: '새로고침' })).toBeTruthy();
+  });
 });

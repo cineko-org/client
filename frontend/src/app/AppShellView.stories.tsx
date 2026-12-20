@@ -16,6 +16,8 @@ const meta = {
     connection: { status: 'ready', message: '', lastSuccessfulAt: '2026-08-12T08:00:00Z', retrying: false },
     account: authenticatedAccount,
     soxyStatus: 'off',
+    userName: '김운영',
+    operator: true,
     unreadNotices: 2,
     feedback: null,
     onNavigate: noop,
@@ -30,6 +32,10 @@ const meta = {
 export default meta;
 type Story = StoryObj<typeof meta>;
 export const Home: Story = {};
+/** A signed-in admin who is not an operator: no operations section. */
+export const NonOperator: Story = { args: { userName: 'guest-admin@example.com', operator: false } };
+/** The name is not known yet while the server has not answered. */
+export const UnknownUser: Story = { args: { userName: '', operator: false } };
 export const DirectAndSignedOut: Story = { args: { account: unauthenticatedAccount, soxyStatus: 'off', unreadNotices: 0 } };
 export const CheckingServices: Story = { args: { account: checkingAccount, soxyStatus: 'checking' } };
 export const ReadyServices: Story = { args: { account: authenticatedAccount, soxyStatus: 'ready' } };
@@ -46,5 +52,9 @@ export const CentralRetrying: Story = {
   args: { connection: { status: 'unavailable', message: 'connection refused', lastSuccessfulAt: '', retrying: true } },
 };
 export const MobileHome: Story = {
+  globals: { viewport: { value: 'phone', isRotated: false } },
+};
+export const MobileNonOperator: Story = {
+  args: { userName: '이관리', operator: false },
   globals: { viewport: { value: 'phone', isRotated: false } },
 };

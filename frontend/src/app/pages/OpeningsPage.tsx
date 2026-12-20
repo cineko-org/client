@@ -4,7 +4,14 @@ import type { CatalogIndex, Preset } from '../../api/proto';
 import { OpeningStatsView } from '../../features/openings/ui/OpeningStatsView';
 import { useOpenings } from '../../features/openings/useOpenings';
 
-export function OpeningsPage({ catalog, presets }: { catalog: CatalogIndex; presets: Preset[] }) {
+interface OpeningsPageProps {
+  catalog: CatalogIndex;
+  presets: Preset[];
+  /** Only operators change the surveyed theaters; everyone sees the statistics. */
+  operator: boolean;
+}
+
+export function OpeningsPage({ catalog, presets, operator }: OpeningsPageProps) {
   const openings = useOpenings();
   const presetAuditoriumIds = new Set(presets.map((preset) => preset.auditoriumId));
   return (
@@ -17,7 +24,7 @@ export function OpeningsPage({ catalog, presets }: { catalog: CatalogIndex; pres
         theaters={catalog.theaters}
         presetAuditoriumIds={presetAuditoriumIds}
         onReload={() => void openings.reload()}
-        onSaveSurvey={openings.saveSurvey}
+        onSaveSurvey={operator ? openings.saveSurvey : undefined}
       />
     </Stack>
   );

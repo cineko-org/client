@@ -138,7 +138,7 @@ export const Settings: Story = {
   render: () => (
     <Canvas>
       <SettingsPage
-        account={authenticatedAccount} onAuthenticate={noop} serverRuntime={settingsRuntime}
+        account={authenticatedAccount} onAuthenticate={noop} serverRuntime={settingsRuntime} operator
         hookLoadState="ready" hookSaving={false} onHookAdd={noop} onHookReload={noop} onHookChange={noop} onHookRemove={noop} onHookSave={noop}
         hookForms={[{ id: 'discord', name: '예매 알림', kind: 'discord', url: 'https://discord.com/api/webhooks/…', secret: '', eventKinds: ['monitor.completed', 'reservation.cancelled'], enabled: true }]}
       />
@@ -146,10 +146,19 @@ export const Settings: Story = {
   ),
 };
 
+export const SettingsNonOperator: Story = {
+  render: () => (
+    <Canvas><SettingsPage
+      account={authenticatedAccount} onAuthenticate={noop} serverRuntime={settingsRuntime} operator={false}
+      hookForms={[]} hookLoadState="ready" hookSaving={false} onHookAdd={noop} onHookReload={noop} onHookChange={noop} onHookRemove={noop} onHookSave={noop}
+    /></Canvas>
+  ),
+};
+
 export const SettingsSignedOut: Story = {
   render: () => (
     <Canvas><SettingsPage
-      account={unauthenticatedAccount} onAuthenticate={noop} serverRuntime={settingsRuntime}
+      account={unauthenticatedAccount} onAuthenticate={noop} serverRuntime={settingsRuntime} operator
       hookForms={[]} hookLoadState="ready" hookSaving={false} onHookAdd={noop} onHookReload={noop} onHookChange={noop} onHookRemove={noop} onHookSave={noop}
     /></Canvas>
   ),
@@ -158,7 +167,7 @@ export const SettingsSignedOut: Story = {
 export const SettingsLoading: Story = {
   render: () => (
     <Canvas><SettingsPage
-      account={checkingAccount} onAuthenticate={noop} serverRuntime={settingsRuntime}
+      account={checkingAccount} onAuthenticate={noop} serverRuntime={settingsRuntime} operator
       hookForms={[]} hookLoadState="loading" hookSaving={false} onHookAdd={noop} onHookReload={noop}
       onHookChange={noop} onHookRemove={noop} onHookSave={noop}
     /></Canvas>
@@ -168,7 +177,7 @@ export const SettingsLoading: Story = {
 export const SettingsLoadFailed: Story = {
   render: () => (
     <Canvas><SettingsPage
-      account={checkingAccount} onAuthenticate={noop} serverRuntime={settingsRuntime}
+      account={checkingAccount} onAuthenticate={noop} serverRuntime={settingsRuntime} operator
       hookForms={[]} hookLoadState="error" hookSaving={false} onHookAdd={noop} onHookReload={noop}
       onHookChange={noop} onHookRemove={noop} onHookSave={noop}
     /></Canvas>

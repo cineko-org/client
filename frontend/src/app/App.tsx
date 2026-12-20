@@ -10,6 +10,7 @@ import { useNotifications } from '../features/notifications/useNotifications';
 import { usePresets } from '../features/presets/usePresets';
 import { useReservations } from '../features/reservations/useReservations';
 import { useServerRuntime } from '../features/application/useServerRuntime';
+import { userDisplayName } from '../features/application/model';
 import { useHookSettings } from '../features/settings/useHookSettings';
 import { AppShellView } from '../features/shell/ui/AppShellView';
 import { AppRoutes } from './AppRoutes';
@@ -21,12 +22,13 @@ function applicationStyleNonce(): string {
 }
 
 function CinekoApplication() {
-  const {
-    route, activeSection, navigate, navigateSection, openSettings,
-  } = useRouter();
   const [notificationsOpened, setNotificationsOpened] = useState(false);
   const notifications = useNotifications();
 	const application = useApplicationState(notifications.notify, notifications.load);
+  const { operator } = application.user;
+  const {
+    route, activeSection, navigate, navigateSection, openSettings,
+  } = useRouter(operator);
   const goToMonitors = useCallback(() => navigate({ name: 'monitors' }), [navigate]);
   const goToPresets = useCallback(() => navigate({ name: 'presets' }), [navigate]);
   const serverRuntime = useServerRuntime();
@@ -54,6 +56,8 @@ function CinekoApplication() {
         connection={application.connection}
         account={application.runtime.account}
         soxyStatus={application.runtime.scanner ?? 'checking'}
+        userName={userDisplayName(application.user)}
+        operator={operator}
         unreadNotices={unreadNoticeCount(notifications.notices)}
         feedback={notifications.feedback}
         onNavigate={navigateSection}
@@ -71,6 +75,7 @@ function CinekoApplication() {
           reservations={reservations}
           hooks={hooks}
           serverRuntime={serverRuntime}
+          operator={operator}
           onNavigate={navigate}
           onMonitors={goToMonitors}
           onPresets={goToPresets}

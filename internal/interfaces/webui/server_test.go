@@ -435,7 +435,7 @@ func TestEventAPIUsesDurableStore(t *testing.T) {
 	store := memoryrepo.New()
 	now := time.Date(2026, 8, 10, 10, 0, 0, 0, time.UTC)
 	publisher := &webEventPublisher{}
-	server := &Server{repository: store, ids: &webAtomicIDs{}, clock: webTestClock{now}, eventPublisher: publisher}
+	server := &Server{repository: store, ids: &webAtomicIDs{}, clock: webTestClock{now}, eventPublisher: publisher, userID: "user"}
 	handler := server.apiRoutes()
 
 	create := httptest.NewRequestWithContext(context.Background(), http.MethodPost, "/api/events",

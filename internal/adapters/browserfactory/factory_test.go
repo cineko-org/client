@@ -63,9 +63,6 @@ func TestFactoryUsesThreeIsolatedSlotsAndUserIsolatedSessionProfiles(t *testing.
 	if got := cap(factory.slots); got != 3 {
 		t.Fatalf("browser capacity = %d", got)
 	}
-	if got := cap(factory.sessions); got != 1 {
-		t.Fatalf("session capacity = %d", got)
-	}
 	first, cleanup, err := factory.profileForTask(Task{Purpose: egress.PurposeScan}, 0)
 	if err != nil {
 		t.Fatal(err)

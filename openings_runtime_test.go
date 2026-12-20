@@ -34,9 +34,7 @@ func (store *openingStoreFake) PutOpeningHistory(_ context.Context, history appl
 	return nil
 }
 
-func (*openingStoreFake) UserID() string { return "user" }
-
-func (store *openingStoreFake) ListPresetsByUser(context.Context, string) ([]*clientpb.Resource, error) {
+func (store *openingStoreFake) ListAllPresets(context.Context) ([]*clientpb.Resource, error) {
 	return store.presets, store.presetsErr
 }
 

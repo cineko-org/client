@@ -1,4 +1,4 @@
-import type { SettingsBridge } from './desktop';
+import type { SettingsBridge, SignedInUser } from './desktop';
 
 /** How the booking browser reaches CGV. */
 export type BookingEgress = 'soxy' | 'direct' | 'blocked';
@@ -75,17 +75,19 @@ async function save(path: string, body: string): Promise<string> {
 	return readResponse(await fetch(path, { method: 'PUT', body, headers: { 'Content-Type': 'application/json' } }));
 }
 
-function decodeUserID(payload: string): string {
+function decodeUser(payload: string): SignedInUser {
 	const value: unknown = JSON.parse(payload);
 	if (!value || typeof value !== 'object' || !('userId' in value) || typeof value.userId !== 'string' || value.userId === '') {
-		throw new Error('로컬 사용자 응답이 올바르지 않습니다.');
+		throw new Error('로그인 사용자 응답이 올바르지 않습니다.');
 	}
-	return value.userId;
+	const displayName = 'displayName' in value && typeof value.displayName === 'string' ? value.displayName : '';
+	const operator = 'operator' in value && value.operator === true;
+	return { userId: value.userId, displayName, operator };
 }
 
 // One shared object: hooks keep the bridge in dependency lists.
 const bridge: SettingsBridge = {
-	GetUserID: async () => decodeUserID(await read('/api/server/user')),
+	GetUser: async () => decodeUser(await read('/api/server/user')),
 	GetScannerSettings: () => read('/api/server/settings/scanner'),
 	SaveScannerSettings: (input) => save('/api/server/settings/scanner', input),
 	GetHookSettings: () => read('/api/server/settings/hooks'),

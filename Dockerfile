@@ -1,7 +1,9 @@
 # syntax=docker/dockerfile:1
 
-# Cineko local server: the client, a Chromium that Playwright drives, and a
-# virtual display that /browser/ shows through noVNC.
+# Cineko local server: the client, a Chromium that Playwright drives, and the
+# programs for the virtual displays that /browser/ shows through noVNC. The
+# server starts one display per signed-in person when that person first needs
+# it, and stops it when they leave.
 
 ARG GO_VERSION=1.27
 ARG UBUNTU_VERSION=24.04
@@ -63,15 +65,14 @@ RUN (userdel --remove ubuntu 2>/dev/null || true) \
  && install -d -m 1777 /tmp/.X11-unix
 
 COPY --from=build /out/cineko-server /usr/local/bin/cineko-server
-COPY docker/entrypoint.sh /usr/local/bin/cineko-entrypoint
 
 ENV CINEKO_DATA_DIR=/data \
     CINEKO_SERVER_LISTEN=0.0.0.0:8080 \
-    CINEKO_BROWSER_VIEW_URL=http://127.0.0.1:6080 \
+    CINEKO_VIRTUAL_DISPLAYS=on \
+    CINEKO_SCREEN_GEOMETRY=1920x1200 \
     CINEKO_PLAYWRIGHT_DRIVER_PATH=/opt/playwright/driver \
     PLAYWRIGHT_DRIVER_PATH=/opt/playwright/driver \
     PLAYWRIGHT_BROWSERS_PATH=/opt/playwright/browsers \
-    DISPLAY=:99 \
     LANG=C.UTF-8 \
     TZ=Asia/Seoul
 
@@ -83,5 +84,5 @@ EXPOSE 8080
 HEALTHCHECK --interval=30s --timeout=5s --start-period=30s --retries=3 \
   CMD python3 -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/healthz', timeout=3)"
 
-ENTRYPOINT ["tini", "--", "cineko-entrypoint"]
+ENTRYPOINT ["tini", "--"]
 CMD ["cineko-server"]

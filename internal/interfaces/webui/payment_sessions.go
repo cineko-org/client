@@ -132,6 +132,13 @@ func (server *Server) watchPaymentFailure(monitorID string, expected *paymentSes
 	}()
 }
 
+// PaymentSessionCount is how many held seats wait for their payment.
+func (server *Server) PaymentSessionCount() int {
+	server.paymentMu.Lock()
+	defer server.paymentMu.Unlock()
+	return len(server.paymentSessions)
+}
+
 func (server *Server) hasPaymentSession(monitorID string) bool {
 	server.paymentMu.Lock()
 	defer server.paymentMu.Unlock()

@@ -31,12 +31,46 @@ func decodeProtoJSON(server *Server, writer http.ResponseWriter, request *http.R
 		server.writeAPIError(writer, request, http.StatusBadRequest, "invalid_json", "request body is invalid", false)
 		return false
 	}
+	server.bindRequestUser(output)
 	if err := protovalidate.Validate(output); err != nil {
 		logRequestContractError(request, "http.server.request.validation_failed", payload, err)
 		server.writeAPIError(writer, request, http.StatusBadRequest, "invalid_request", "request body violates the contract", false)
 		return false
 	}
 	return true
+}
+
+// bindRequestUser makes a request act for the person this server belongs
+// to, whatever user id its body names. A body cannot reach another
+// person's records: they are not in this server's repository either.
+func (server *Server) bindRequestUser(message proto.Message) {
+	if server.userID == "" {
+		return
+	}
+	userID := server.userID
+	switch value := message.(type) {
+	case *clientpb.WebUIResourceMutation:
+		if preset := value.GetPreset(); preset != nil {
+			preset.SetUserId(userID)
+		}
+		if monitor := value.GetMonitor(); monitor != nil {
+			monitor.SetUserId(userID)
+		}
+	case *clientpb.WebUIResourceDeletion:
+		value.SetUserId(userID)
+	case *clientpb.WebUIMonitorRetryRequest:
+		if monitor := value.GetMonitor(); monitor != nil {
+			monitor.SetUserId(userID)
+		}
+	case *clientpb.WebUIReservationCancellationRequest:
+		if reservation := value.GetReservation(); reservation != nil {
+			reservation.SetUserId(userID)
+		}
+	case *clientpb.WebUIAppEventUserRequest:
+		value.SetUserId(userID)
+	case *clientpb.AppEvent:
+		value.SetUserId(userID)
+	}
 }
 
 func logRequestContractError(request *http.Request, event string, payload []byte, err error) {

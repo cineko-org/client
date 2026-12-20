@@ -3,7 +3,9 @@ package localserver
 import (
 	"context"
 	"fmt"
+	"os"
 	"os/exec"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -13,13 +15,22 @@ import (
 // received no pointer or keyboard input.
 const displayIdleCommand = "xprintidle"
 
-// DisplayIdle reports how long the virtual display has gone without input.
+// displayNamePattern matches a local X display name such as ":101".
+var displayNamePattern = regexp.MustCompile(`^:[0-9]{1,4}$`)
+
+// DisplayIdle reports how long the virtual X display named display, as
+// ":101", has gone without input.
 // Only a person at the remote view produces such input: Cineko drives the
 // booking browser over the DevTools protocol, which the X server never sees.
 // Checked on 2026-12-20 against Xtigervnc: a VNC pointer event resets the
 // time, and an idle connected viewer does not.
-func DisplayIdle(ctx context.Context) (time.Duration, error) {
-	output, err := exec.CommandContext(ctx, displayIdleCommand).Output()
+func DisplayIdle(ctx context.Context, display string) (time.Duration, error) {
+	if !displayNamePattern.MatchString(display) {
+		return 0, fmt.Errorf("display %q is not an X display name", display)
+	}
+	command := exec.CommandContext(ctx, displayIdleCommand)
+	command.Env = append(os.Environ(), "DISPLAY="+display)
+	output, err := command.Output()
 	if err != nil {
 		return 0, fmt.Errorf("read display idle time: %w", err)
 	}

@@ -17,14 +17,14 @@ import (
 // openingStore is what the opening statistics need from the local store.
 type openingStore interface {
 	application.OpeningJournal
-	UserID() string
-	ListPresetsByUser(context.Context, string) ([]*clientpb.Resource, error)
+	// ListAllPresets lists everyone's seat presets.
+	ListAllPresets(context.Context) ([]*clientpb.Resource, error)
 	GetTheater(context.Context, string) (*catalogpb.Theater, error)
 }
 
 // loadShowtimeOpenings reads the opening history. When it cannot be read the
 // statistics stop, and scanning and booking go on. A survey list that was
-// never chosen starts with the theaters of the seat presets.
+// never chosen starts with the theaters of everyone's seat presets.
 func loadShowtimeOpenings(ctx context.Context, store openingStore) *application.ShowtimeOpenings {
 	openings := application.NewShowtimeOpenings(store, time.Now)
 	if err := openings.Load(ctx); err != nil {
@@ -35,7 +35,7 @@ func loadShowtimeOpenings(ctx context.Context, store openingStore) *application.
 	if openings.SurveyTheaters() != nil {
 		return openings
 	}
-	presets, err := store.ListPresetsByUser(ctx, store.UserID())
+	presets, err := store.ListAllPresets(ctx)
 	if err != nil {
 		logging.WarnUnexpected(ctx, "scanner.openings.survey.seed.failed", "schedule_collection", "seed_survey_theaters",
 			"preset theaters listed", "presets unreadable; no theater is surveyed", "error", err.Error())

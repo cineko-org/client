@@ -112,7 +112,7 @@ describe('application connection controller', () => {
 
 		fetchMock.mockImplementation((input) => {
 			const path = String(input);
-			if (path === '/api/server/user') return Promise.resolve(response({ userId: 'local-user' }));
+			if (path === '/api/server/user') return Promise.resolve(response({ userId: 'user-1', displayName: '김운영', operator: true }));
 			if (path.startsWith('/api/state')) return Promise.resolve(protoResponse(WebUIStateSchema, emptyAppState));
 			if (path === '/api/runtime') return Promise.resolve(response({ state: 'login_required', reason: 'login required', account: { unauthenticated: {} }, tasks: { tasks: [] } }));
 			if (path === '/api/account') return Promise.resolve(protoResponse(WebUIAccountStateSchema, create(WebUIAccountStateSchema, { state: { case: 'unauthenticated', value: {} } })));
@@ -215,7 +215,7 @@ describe('notification controller', () => {
 		await act(async () => result.current.clear());
 		expect(result.current.notices).toEqual([]);
 		expect(fetchMock.mock.calls.map(([path]) => path)).toEqual([
-			'/api/events?user=user', '/api/events/read', '/api/events?user=user', '/api/events', '/api/events?user=user',
+			'/api/events', '/api/events/read', '/api/events', '/api/events', '/api/events',
 		]);
 	});
 });

@@ -46,12 +46,13 @@ const (
 )
 
 type localScannerStore interface {
-	UserID() string
 	GetCatalog(context.Context) (*catalogpb.CatalogIndex, error)
 	PutCatalogSnapshot(context.Context, *catalogpb.CatalogSnapshot) error
 	PutScheduleCaptures(context.Context, *catalogpb.Theater, []*observationpb.Capture) error
 	CachedPosterMovieIDs() []string
-	ListMonitorsByUser(context.Context, string) ([]*clientpb.Resource, error)
+	// ListAllMonitors lists everyone's monitors: the scanner reads the
+	// theaters any of them watches.
+	ListAllMonitors(context.Context) ([]*clientpb.Resource, error)
 	GetPreset(context.Context, string) (*clientpb.Resource, error)
 	GetTheater(context.Context, string) (*catalogpb.Theater, error)
 	GetAuditorium(context.Context, string) (*catalogpb.Auditorium, error)
@@ -347,7 +348,7 @@ type scheduleScanTarget struct {
 func (embedded *embeddedProbe) captureActiveSchedules(ctx context.Context) {
 	ctx, finish := embedded.beginMonitorScan(ctx)
 	defer finish()
-	monitors, err := embedded.store.ListMonitorsByUser(ctx, embedded.store.UserID())
+	monitors, err := embedded.store.ListAllMonitors(ctx)
 	if err != nil {
 		embedded.logFailure(ctx, "list-monitors", err)
 		return

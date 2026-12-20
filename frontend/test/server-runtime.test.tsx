@@ -44,13 +44,13 @@ describe('server settings bridge', () => {
 		expect(settingsBridge()).toBe(serverBridge());
 	});
 
-	it('reads the local user and saves Soxy settings over HTTP', async () => {
+	it('reads the signed-in user and saves Soxy settings over HTTP', async () => {
 		const fetchMock = respond({
-			'GET /api/server/user': { body: '{"userId":"user-1"}' },
+			'GET /api/server/user': { body: '{"userId":"user-1","displayName":"김운영","operator":true}' },
 			'PUT /api/server/settings/scanner': { body: scannerSettings },
 		});
 		const bridge = serverBridge();
-		await expect(bridge.GetUserID()).resolves.toBe('user-1');
+		await expect(bridge.GetUser()).resolves.toEqual({ userId: 'user-1', displayName: '김운영', operator: true });
 		const input = JSON.stringify({ url: 'http://soxy.local:8080', token: 'secret' });
 		await expect(bridge.SaveScannerSettings(input)).resolves.toBe(scannerSettings);
 		const [, init] = fetchMock.mock.calls[1];
@@ -67,7 +67,12 @@ describe('server settings bridge', () => {
 		const bridge = serverBridge();
 		await expect(bridge.SaveScannerSettings('{}')).rejects.toThrow('Soxy returned HTTP 401 (unauthorized)');
 		await expect(bridge.GetHookSettings()).rejects.toThrow('요청 실패 (403)');
-		await expect(bridge.GetUserID()).rejects.toThrow('로컬 사용자 응답');
+		await expect(bridge.GetUser()).rejects.toThrow('로그인 사용자 응답');
+	});
+
+	it('treats a user without a name or role as a non-operator', async () => {
+		respond({ 'GET /api/server/user': { body: '{"userId":"user-2","displayName":7,"operator":"yes"}' } });
+		await expect(serverBridge().GetUser()).resolves.toEqual({ userId: 'user-2', displayName: '', operator: false });
 	});
 
 	it('accepts only a complete server state', async () => {
@@ -154,6 +159,7 @@ describe('server screens', () => {
 					hookForms={[]} hookLoadState="ready" hookSaving={false}
 					onHookAdd={noop} onHookReload={noop} onHookChange={noop} onHookRemove={noop} onHookSave={noop}
 					serverRuntime={{ bookingEgress: 'soxy', onOpenBrowserView: openBrowserView, onSoxySaved: noop }}
+					operator
 				/>
 			</MantineProvider>,
 		);
@@ -163,6 +169,23 @@ describe('server screens', () => {
 		expect(openBrowserView).toHaveBeenCalledTimes(1);
 	});
 
+	it('leaves the scanner settings out for a person who is not an operator', () => {
+		const fetchMock = respond({});
+		render(
+			<MantineProvider theme={cinekoTheme}>
+				<SettingsPage
+					account={unauthenticatedAccount} onAuthenticate={noop}
+					hookForms={[]} hookLoadState="ready" hookSaving={false}
+					onHookAdd={noop} onHookReload={noop} onHookChange={noop} onHookRemove={noop} onHookSave={noop}
+					serverRuntime={{ bookingEgress: 'soxy', onSoxySaved: noop }}
+					operator={false}
+				/>
+			</MantineProvider>,
+		);
+		expect(screen.queryByText(/결제에 모두 사용합니다/)).toBeNull();
+		expect(fetchMock.mock.calls.some(([input]) => String(input).includes('/settings/scanner'))).toBe(false);
+	});
+
 	it('shows the remote browser action in the header only when it can open', () => {
 		const openBrowserView = vi.fn<() => void>();
 		const shell = (onOpenBrowserView?: () => void) => (
@@ -170,7 +193,7 @@ describe('server screens', () => {
 				<AppShellView
 					activeSection="home" loading={false}
 					connection={{ status: 'ready', message: '', lastSuccessfulAt: '', retrying: false }}
-					account={unauthenticatedAccount} soxyStatus="ready" unreadNotices={0} feedback={null}
+					account={unauthenticatedAccount} soxyStatus="ready" userName="" operator={false} unreadNotices={0} feedback={null}
 					onNavigate={noop} onOpenNotifications={noop} onOpenSettings={noop}
 					onDismissFeedback={noop} onRetryConnection={noop} onOpenBrowserView={onOpenBrowserView}
 				>

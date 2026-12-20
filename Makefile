@@ -74,7 +74,7 @@ storybook:
 storybook-build:
 	$(NPM) --prefix frontend run storybook:build
 
-SHELL_SCRIPTS := scripts/configure-ubuntu-mirror.sh scripts/playwright-version.sh scripts/unit-coverage.sh scripts/verify-behavior-contract.sh scripts/verify-release-please-pr.sh docker/entrypoint.sh
+SHELL_SCRIPTS := scripts/configure-ubuntu-mirror.sh scripts/playwright-version.sh scripts/unit-coverage.sh scripts/verify-behavior-contract.sh scripts/verify-release-please-pr.sh
 
 workflow-check:
 	$(GO) run github.com/rhysd/actionlint/cmd/actionlint@$(ACTIONLINT_VERSION) .github/workflows/*.yml

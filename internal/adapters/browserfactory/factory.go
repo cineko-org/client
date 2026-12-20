@@ -23,23 +23,34 @@ type Task struct {
 	SessionKey     string
 	Headless       bool
 	StartMinimized bool
+	// Display gives a headed browser the screen it opens on. Nil leaves the
+	// browser on the screen of the process.
+	Display Display
+}
+
+// Display is a screen a headed browser can open on, such as one person's
+// virtual X display.
+type Display interface {
+	// Acquire makes the screen ready and returns its X display name, as
+	// ":101". The screen stays up until release runs.
+	Acquire(context.Context) (name string, release func(), err error)
 }
 
 const (
-	defaultCapacity        = 3
-	maximumSessionCapacity = 1
-	sessionProfileDomain   = "cineko-browser-session-v1\x00"
+	defaultCapacity      = 3
+	sessionProfileDomain = "cineko-browser-session-v1\x00"
 )
 
 // Factory owns three isolated browser-task slots, the lazy Playwright runtime,
-// and egress leases. Authenticated work is serialized and each local user is
-// assigned one persistent account profile so cookies are never shared between
-// users.
+// and egress leases. Each session key, one per signed-in person, is assigned
+// one persistent account profile so cookies are never shared between people,
+// and the authenticated work of one key is serialized: Chrome opens a
+// profile only once at a time.
 type Factory struct {
 	base           cgv.BrowserConfig
 	egress         *egress.Manager
 	slots          chan int
-	sessions       chan struct{}
+	sessions       sessionLocks
 	done           chan struct{}
 	closeOnce      sync.Once
 	mu             sync.Mutex
@@ -59,14 +70,11 @@ func New(base cgv.BrowserConfig, egressManager *egress.Manager) (*Factory, error
 	sessionContext, cancelSession := context.WithCancel(context.Background())
 	factory := &Factory{
 		base: base, egress: egressManager, slots: make(chan int, defaultCapacity),
-		sessions: make(chan struct{}, maximumSessionCapacity), done: make(chan struct{}),
+		done:           make(chan struct{}),
 		sessionContext: sessionContext, cancelSession: cancelSession,
 	}
 	for slot := range defaultCapacity {
 		factory.slots <- slot
-	}
-	for range maximumSessionCapacity {
-		factory.sessions <- struct{}{}
 	}
 	return factory, nil
 }
@@ -85,9 +93,13 @@ func NewFromEnvironment(dataDir string, captures ...*networkcapture.Store) (*Fac
 	if chromePath := strings.TrimSpace(os.Getenv("CINEKO_CHROME_PATH")); chromePath != "" {
 		configuration.ChromePath = chromePath
 	}
-	// The image sets this variable when its screen is shown through
-	// the remote view, which takes the size of the device looking at it.
-	configuration.FillScreenAtPayment = strings.TrimSpace(os.Getenv("CINEKO_BROWSER_VIEW_URL")) != ""
+	// The image sets this variable when each person's screen is shown
+	// through the remote view, which takes the size of the device looking
+	// at it.
+	switch strings.ToLower(strings.TrimSpace(os.Getenv("CINEKO_VIRTUAL_DISPLAYS"))) {
+	case "1", "true", "yes", "on":
+		configuration.FillScreenAtPayment = true
+	}
 	return New(configuration, egressManager)
 }
 
@@ -114,22 +126,14 @@ func (factory *Factory) Open(ctx context.Context, task Task) (*cgv.Adapter, erro
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	sessionHeld := false
+	releaseSession := func() {}
 	if task.Purpose == egress.PurposeSession {
-		select {
-		case <-ctx.Done():
-			return nil, ctx.Err()
-		case <-factory.done:
-			return nil, ErrClosed
-		case <-factory.sessions:
-			sessionHeld = true
+		release, err := factory.sessions.acquire(ctx, factory.done, task.SessionKey)
+		if err != nil {
+			return nil, err
 		}
-	}
-	releaseSession := func() {
-		if sessionHeld {
-			factory.sessions <- struct{}{}
-			sessionHeld = false
-		}
+		var once sync.Once
+		releaseSession = func() { once.Do(release) }
 	}
 	select {
 	case <-ctx.Done():
@@ -202,6 +206,11 @@ func (factory *Factory) openInSlot(
 	if cleanupProfile != nil {
 		defer cleanupUnlessSucceeded(&succeeded, cleanupProfile)
 	}
+	releaseDisplay, err := acquireDisplay(ctx, task, &configuration)
+	if err != nil {
+		return nil, err
+	}
+	defer cleanupUnlessSucceeded(&succeeded, releaseDisplay)
 	if proxy := lease.Proxy(); proxy != nil {
 		configuration.Proxy = &cgv.BrowserProxy{
 			Server: proxy.Server, Username: proxy.Username, Password: proxy.Password,
@@ -212,6 +221,7 @@ func (factory *Factory) openInSlot(
 		return nil, err
 	}
 	adapter.AddCloseHook(func() {
+		releaseDisplay()
 		releaseBrowserContext()
 		if !sharedLease {
 			_ = lease.Close()
@@ -224,6 +234,20 @@ func (factory *Factory) openInSlot(
 	succeeded = true
 	releaseLease = false
 	return adapter, nil
+}
+
+// acquireDisplay puts a headed browser on the task's display and returns
+// what lets the display go.
+func acquireDisplay(ctx context.Context, task Task, configuration *cgv.BrowserConfig) (func(), error) {
+	if configuration.Headless || task.Display == nil {
+		return func() {}, nil
+	}
+	display, release, err := task.Display.Acquire(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("prepare the browser screen: %w", err)
+	}
+	configuration.Display = display
+	return release, nil
 }
 
 func cleanupUnlessSucceeded(succeeded *bool, cleanup func()) {
@@ -330,6 +354,35 @@ func sessionProfileName(sessionKey string) (string, error) {
 	}
 	digest := sha256.Sum256([]byte(sessionProfileDomain + sessionKey))
 	return hex.EncodeToString(digest[:]), nil
+}
+
+// MigrateSessionProfile hands the persistent account profile of one session
+// key to another, so a person keeps the CGV login a single-user Cineko saved
+// under its own key. It does nothing when the old profile is gone or the new
+// key already has a profile, which makes it safe to run on every start.
+func (factory *Factory) MigrateSessionProfile(fromKey, toKey string) (bool, error) {
+	from, err := sessionProfilePath(factory.base.ProfileDir, fromKey)
+	if err != nil {
+		return false, err
+	}
+	to, err := sessionProfilePath(factory.base.ProfileDir, toKey)
+	if err != nil {
+		return false, err
+	}
+	if _, err := os.Stat(from); errors.Is(err, os.ErrNotExist) {
+		return false, nil
+	} else if err != nil {
+		return false, err
+	}
+	if _, err := os.Stat(to); err == nil {
+		return false, nil
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return false, err
+	}
+	if err := os.Rename(from, to); err != nil {
+		return false, fmt.Errorf("move browser session profile: %w", err)
+	}
+	return true, nil
 }
 
 func (factory *Factory) Close() {

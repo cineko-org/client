@@ -10,7 +10,9 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/cineko-org/client/internal/adapters/display"
 	"github.com/cineko-org/client/internal/adapters/soxy"
+	localstore "github.com/cineko-org/client/internal/adapters/storage/local"
 	"github.com/cineko-org/client/internal/interfaces/localserver"
 	"github.com/cineko-org/client/internal/logging"
 )
@@ -27,11 +29,15 @@ func runClientRuntime(deps clientRuntime) error {
 	if err != nil {
 		return err
 	}
+	if value, set := os.LookupEnv("CINEKO_BROWSER_VIEW_URL"); set && value != "" {
+		logging.Warn(context.Background(), "CINEKO_BROWSER_VIEW_URL is no longer read",
+			"event", "client.config.ignored", "variable", "CINEKO_BROWSER_VIEW_URL",
+			"replacement", "CINEKO_VIRTUAL_DISPLAYS=on starts a display per person")
+	}
 	bookingEgress, err := soxy.NewBookingEgress(deps.browsers, filepath.Join(deps.dataDir, "scanner", "egress.json"), os.LookupEnv)
 	if err != nil {
 		return err
 	}
-	deps.server.SetRemoteLinks(config.AppLink(), config.PaymentLink())
 	signalContext, stopSignals := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stopSignals()
 	ctx, cancel := context.WithCancelCause(signalContext)
@@ -45,17 +51,24 @@ func runClientRuntime(deps clientRuntime) error {
 		return err
 	}
 	logBookingEgress(ctx, state, err)
-	changes := localserver.NewChanges()
-	viewers := localserver.NewViewers(localserver.DisplayIdle)
-	if config.BrowserView != nil {
-		deps.server.SetPaymentAttendance(viewers.UsedSince)
+	shared := deps.shared
+	shared.config = config
+	shared.changes = localserver.NewChanges()
+	if config.BrowserView {
+		shared.displays, err = display.New(display.Config{Geometry: config.ScreenSize, NoVNCDir: noVNCDirectory})
+		if err != nil {
+			return err
+		}
+		defer shared.displays.Close()
 	}
-	if config.ScreenSize != "" {
-		viewers.WhenFittingViewersLeft(func() { restoreDisplaySize(ctx, config.ScreenSize) })
-	}
+	runtimes := newUserRuntimes(ctx, shared)
+	defer runtimes.Close()
+	go runtimes.forwardScheduleChanges(deps.scheduleChanged)
 	handler, err := localserver.NewHandler(localserver.Options{
-		Application: deps.server.ServerHandler(), Bridge: deps.app, Changes: changes,
-		AllowedHosts: config.AllowedHosts, BrowserView: config.BrowserView, BrowserViewers: viewers,
+		Sessions: runtimes, Scanner: deps.scanner, Changes: shared.changes,
+		AllowedHosts: config.AllowedHosts, BrowserView: config.BrowserView,
+		DevUser: config.DevUser, Operators: config.Operators,
+		ReservedUserIDs: []string{localstore.LegacyUserID},
 		Info: func() localserver.Info {
 			return localserver.Info{Version: clientVersion, BookingEgress: bookingEgress.State()}
 		},
@@ -71,14 +84,15 @@ func runClientRuntime(deps clientRuntime) error {
 	if err != nil {
 		return err
 	}
-	deps.app.startup(ctx, changes.Emit, quit)
+	deps.scanner.startup(ctx, func(string, ...any) {}, quit)
+	runtimes.startActive(ctx)
 	go superviseEmbeddedProbe(ctx, deps.probe, func(error) {
-		deps.server.RecordLocalSystemEvent(desktopErrorEvent(deps.store.UserID(), "probe.runtime_failed",
-			"일정 스캐너가 중지되었습니다. 앱을 다시 시작하세요."))
+		runtimes.recordForEveryone("probe.runtime_failed", "일정 스캐너가 중지되었습니다. 앱을 다시 시작하세요.")
 		quit()
 	})
 	logging.Info(ctx, "Client server listening", "event", "client.server.listening",
-		"address", listener.Addr().String(), "browser_view", config.BrowserView != nil)
+		"address", listener.Addr().String(), "browser_view", config.BrowserView,
+		"operators", len(config.Operators), "development_user", config.DevUser != "")
 	err = localserver.Serve(ctx, listener, handler)
 	if errors.Is(context.Cause(ctx), errServerStopped) {
 		err = errors.Join(err, errServerStopped)
@@ -86,19 +100,25 @@ func runClientRuntime(deps clientRuntime) error {
 	return err
 }
 
-// restoreDisplaySize undoes the size the last viewer gave the display. The
-// booking windows are 1440 wide, and a screen left at a phone's size would
-// be narrower than the windows on it, which no real desktop is.
-func restoreDisplaySize(ctx context.Context, size string) {
+// noVNCDirectory is where the image installs the noVNC page.
+const noVNCDirectory = "/usr/share/novnc"
+
+// restoreDisplaySize undoes the size the last viewer gave a person's
+// display. The booking windows are 1440 wide, and a screen left at a phone's
+// size would be narrower than the windows on it, which no real desktop is.
+func restoreDisplaySize(ctx context.Context, displayName, size string) {
+	if displayName == "" {
+		return
+	}
 	restoreContext, cancel := context.WithTimeout(context.WithoutCancel(ctx), displayRestoreTimeout)
 	defer cancel()
-	if err := localserver.SetDisplaySize(restoreContext, size); err != nil {
+	if err := localserver.SetDisplaySize(restoreContext, displayName, size); err != nil {
 		logging.Warn(ctx, "Booking display kept the viewer's size", "event", "client.display.size_restored",
-			"outcome", "failed", "size", size, "error", err.Error())
+			"outcome", "failed", "size", size, "display", displayName, "error", err.Error())
 		return
 	}
 	logging.Info(ctx, "Booking display size restored", "event", "client.display.size_restored",
-		"outcome", "succeeded", "size", size)
+		"outcome", "succeeded", "size", size, "display", displayName)
 }
 
 func logBookingEgress(ctx context.Context, state string, err error) {

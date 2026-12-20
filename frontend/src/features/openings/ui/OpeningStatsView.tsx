@@ -19,7 +19,8 @@ export interface OpeningStatsViewProps {
   theaters: readonly CatalogTheater[];
   presetAuditoriumIds: ReadonlySet<string>;
   onReload: () => void;
-  onSaveSurvey: (theaterIds: string[]) => Promise<SurveySaveOutcome>;
+  /** Absent for a person who may not change the surveyed theaters. */
+  onSaveSurvey?: (theaterIds: string[]) => Promise<SurveySaveOutcome>;
 }
 
 const weekdayLabels = ['일', '월', '화', '수', '목', '금', '토'];
@@ -164,7 +165,7 @@ export function OpeningStatsView({ report, loading, error, theaters, presetAudit
         <SecondaryButton size="xs" onClick={onReload} loading={loading}>새로고침</SecondaryButton>
       </Group>
       {error ? <Alert color="red" variant="light">{error}</Alert> : null}
-      <SurveyPicker key={report.surveyTheaterIds.join()} saved={report.surveyTheaterIds} theaters={theaters} onSave={onSaveSurvey} />
+      {onSaveSurvey ? <SurveyPicker key={report.surveyTheaterIds.join()} saved={report.surveyTheaterIds} theaters={theaters} onSave={onSaveSurvey} /> : null}
       {shown.length === 0 && !loading
         ? <EmptyState>아직 기록된 오픈이 없습니다. 수집 극장을 고르거나 감시를 켜 두면 새 회차가 열릴 때마다 여기에 쌓입니다.</EmptyState>
         : shown.map((theater) => (

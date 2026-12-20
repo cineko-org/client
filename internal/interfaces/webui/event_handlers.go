@@ -3,7 +3,6 @@ package webui
 import (
 	"context"
 	"net/http"
-	"strings"
 	"time"
 
 	clientpb "github.com/cineko-org/contracts/v3/gen/go/cineko/client"
@@ -105,16 +104,12 @@ func resourceFromAppEvent(event *clientpb.AppEvent) *clientpb.Resource {
 }
 
 func (server *Server) events(writer http.ResponseWriter, request *http.Request) {
-	userID := strings.TrimSpace(request.URL.Query().Get("user"))
-	if userID == "" {
-		userID = "local-user"
-	}
 	repository, ok := server.repository.(appEventRepository)
 	if !ok {
 		writeProtoJSON(writer, http.StatusOK, clientpb.WebUIResourceList_builder{}.Build())
 		return
 	}
-	values, err := repository.ListAppEvents(request.Context(), userID, 100)
+	values, err := repository.ListAppEvents(request.Context(), server.userID, 100)
 	if err != nil {
 		server.writeError(writer, err)
 		return
@@ -161,7 +156,7 @@ func (server *Server) mutateEvents(
 		writeProtoJSON(writer, http.StatusOK, actionStatus(false))
 		return
 	}
-	if err := mutation(request.Context(), repository, strings.TrimSpace(input.GetUserId())); err != nil {
+	if err := mutation(request.Context(), repository, server.userID); err != nil {
 		server.writeError(writer, err)
 		return
 	}
