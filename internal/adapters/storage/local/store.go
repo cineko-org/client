@@ -434,7 +434,26 @@ func (store *Store) PutCatalogSnapshot(_ context.Context, snapshot *catalogpb.Ca
 	for _, showtime := range snapshot.GetShowtimes() {
 		upsertShowtime(index, showtime)
 	}
-	for _, poster := range snapshot.GetPosters() {
+	if err := store.putPostersLocked(snapshot.GetPosters()); err != nil {
+		return err
+	}
+	attachPosterURLs(index, store.posters)
+	if proto.Equal(index, store.catalog) {
+		return nil
+	}
+	index.SetGeneration(index.GetGeneration() + 1)
+	if err := writeProtoAtomic(filepath.Join(store.root, "catalog.json"), index); err != nil {
+		return err
+	}
+	store.catalog = index
+	store.signalChanged("")
+	return nil
+}
+
+// putPostersLocked stores the posters whose content is new. The caller holds
+// store.mu.
+func (store *Store) putPostersLocked(posters []*catalogpb.MoviePoster) error {
+	for _, poster := range posters {
 		if poster == nil || poster.GetMovieId() == "" || len(poster.GetData()) == 0 {
 			continue
 		}
@@ -447,16 +466,6 @@ func (store *Store) PutCatalogSnapshot(_ context.Context, snapshot *catalogpb.Ca
 		}
 		store.posters[poster.GetMovieId()] = proto.CloneOf(poster)
 	}
-	attachPosterURLs(index, store.posters)
-	if proto.Equal(index, store.catalog) {
-		return nil
-	}
-	index.SetGeneration(index.GetGeneration() + 1)
-	if err := writeProtoAtomic(filepath.Join(store.root, "catalog.json"), index); err != nil {
-		return err
-	}
-	store.catalog = index
-	store.signalChanged("")
 	return nil
 }
 
