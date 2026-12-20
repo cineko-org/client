@@ -12,7 +12,7 @@ test ! -e desktop_execution.go
 ! grep -Eq 'releasecontract publish|case "publish"' cmd/releasecontract/main.go
 ! grep -Fq 'replace github.com/cineko-org/contracts/v3' go.mod
 ! grep -Fq 'replace github.com/cineko-org/probe/v2' go.mod
-grep -Fq 'github.com/cineko-org/contracts/v3 v3.7.0' go.mod
-grep -Fq 'github.com/cineko-org/probe/v2 v2.8.3' go.mod
+grep -Fq 'github.com/cineko-org/contracts/v3 v3.8.0' go.mod
+grep -Fq 'github.com/cineko-org/probe/v2 v2.9.0' go.mod
 
 printf 'Client-only behavior boundary checks passed\n'
