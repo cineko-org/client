@@ -10,15 +10,13 @@ import { monitorPresentation, runtimeCanStart } from '../features/monitors/runti
 import { usePresets } from '../features/presets/usePresets';
 import { useReservations } from '../features/reservations/useReservations';
 import { useHookSettings } from '../features/settings/useHookSettings';
-import { MonitorEditorPage } from './pages/MonitorEditorPage';
 import { MonitorsPage } from './pages/MonitorsPage';
 import { OpeningsPage } from './pages/OpeningsPage';
 import { OperationsPage } from './pages/OperationsPage';
-import { PresetEditorPage } from './pages/PresetEditorPage';
 import { PresetsPage } from './pages/PresetsPage';
 import { SettingsPage } from './pages/SettingsPage';
 import type { Route } from './router';
-import { useEditorRouteInitialization } from './useEditorRouteInitialization';
+import { MonitorEditorRoute, PresetEditorRoute } from './editorRoutes';
 
 interface AppRoutesProps {
   route: Route;
@@ -197,34 +195,4 @@ export function AppRoutes({
         />
       );
   }
-}
-
-interface MonitorEditorRouteProps {
-	monitorId: string | null;
-	movies: Parameters<typeof MonitorEditorPage>[0]['movies'];
-	presets: Parameters<typeof MonitorEditorPage>[0]['presets'];
-	controller: ReturnType<typeof useMonitors>;
-	onBack: () => void;
-}
-
-function MonitorEditorRoute({ monitorId, controller, ...props }: MonitorEditorRouteProps) {
-	const { edit, newMonitor } = controller;
-	useEditorRouteInitialization(monitorId, edit, newMonitor);
-	if (monitorId && controller.form.id !== monitorId) return null;
-	return <MonitorEditorPage {...props} controller={controller} />;
-}
-
-interface PresetEditorRouteProps {
-	presetId: string | null;
-	catalog: Parameters<typeof PresetEditorPage>[0]['catalog'];
-	controller: ReturnType<typeof usePresets>;
-	onBack: () => void;
-	onRefreshCatalog: () => void;
-}
-
-function PresetEditorRoute({ presetId, controller, ...props }: PresetEditorRouteProps) {
-	const { edit, newPreset } = controller;
-	useEditorRouteInitialization(presetId, edit, newPreset);
-	if (presetId && controller.form.id !== presetId) return null;
-	return <PresetEditorPage {...props} controller={controller} />;
 }

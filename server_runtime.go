@@ -67,8 +67,7 @@ func runClientRuntime(deps clientRuntime) error {
 	handler, err := localserver.NewHandler(localserver.Options{
 		Sessions: runtimes, Scanner: deps.scanner, Changes: shared.changes,
 		AllowedHosts: config.AllowedHosts, BrowserView: config.BrowserView,
-		DevUser: config.DevUser, Operators: config.Operators,
-		ReservedUserIDs: []string{localstore.LegacyUserID},
+		DevUser: config.DevUser, ReservedUserIDs: []string{localstore.LegacyUserID},
 		Info: func() localserver.Info {
 			return localserver.Info{Version: clientVersion, BookingEgress: bookingEgress.State()}
 		},
@@ -92,7 +91,7 @@ func runClientRuntime(deps clientRuntime) error {
 	})
 	logging.Info(ctx, "Client server listening", "event", "client.server.listening",
 		"address", listener.Addr().String(), "browser_view", config.BrowserView,
-		"operators", len(config.Operators), "development_user", config.DevUser != "")
+		"development_user", config.DevUser != "")
 	err = localserver.Serve(ctx, listener, handler)
 	if errors.Is(context.Cause(ctx), errServerStopped) {
 		err = errors.Join(err, errServerStopped)

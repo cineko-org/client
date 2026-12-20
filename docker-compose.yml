@@ -1,4 +1,5 @@
-# Cineko as a local server. Open http://localhost:8787 after `docker compose up -d`.
+# Cineko as a local server behind a sign-in proxy, which sends
+# X-Forwarded-User for each request. Without it every request is refused.
 #
 # The schedule scanner reaches CGV only through Soxy and stays off until Soxy
 # is configured. The login, seat, and payment browser connects directly by
@@ -30,12 +31,12 @@ services:
       CINEKO_SOXY_CLIENT: ${CINEKO_SOXY_CLIENT:-cineko-booking}
       # Extra names this server answers to, besides localhost. Comma-separated.
       CINEKO_SERVER_ALLOWED_HOSTS: ${CINEKO_SERVER_ALLOWED_HOSTS:-}
-      # Without a sign-in proxy every request is made for this person. Leave
-      # it empty behind a proxy, which then names the person.
-      CINEKO_SERVER_DEV_USER: ${CINEKO_SERVER_DEV_USER:-local-dev}
-      # Sign-in subjects, comma-separated, who may see the logs and change
-      # the scanner settings.
-      CINEKO_OPERATORS: ${CINEKO_OPERATORS:-}
+      # Leave empty. The sign-in proxy names the person, and its
+      # X-Forwarded-Groups header makes those with the "operate" permission
+      # operators. A development user stands in for the proxy on a loopback
+      # listener only (`CINEKO_SERVER_DEV_USER=local-dev make dev`); this
+      # container listens on every interface, so it refuses to start with one.
+      CINEKO_SERVER_DEV_USER: ${CINEKO_SERVER_DEV_USER:-}
       # The sign-in subject who takes over the presets, monitors, and CGV
       # sign-in of the earlier single-person server. Unset leaves them hidden.
       CINEKO_LEGACY_USER: ${CINEKO_LEGACY_USER:-}

@@ -101,11 +101,10 @@ func (sessions *fakeSessions) session(userID string) *fakeSession {
 func newTestHandler(t *testing.T, adjust func(*Options)) http.Handler {
 	t.Helper()
 	options := Options{
-		Sessions:  &fakeSessions{},
-		Scanner:   &fakeBridge{},
-		Changes:   NewChanges(),
-		Info:      func() Info { return Info{Version: "2.8.10", BookingEgress: "soxy"} },
-		Operators: []string{"operator-1"},
+		Sessions: &fakeSessions{},
+		Scanner:  &fakeBridge{},
+		Changes:  NewChanges(),
+		Info:     func() Info { return Info{Version: "2.8.10", BookingEgress: "soxy"} },
 	}
 	if adjust != nil {
 		adjust(&options)
@@ -117,13 +116,24 @@ func newTestHandler(t *testing.T, adjust func(*Options)) http.Handler {
 	return handler
 }
 
-// serve sends one request. It is made for operator-1, the sign-in proxy's
-// person, unless headers name another X-Forwarded-User; an empty one sends
-// none.
+// The account ids the sign-in proxy forwards in these tests.
+const (
+	operatorID = "0b6a3c1e-5d2f-4a8b-9c7d-1e2f3a4b5c6d"
+	userA      = "1f0e6c2a-7b3d-4e5f-8a9b-0c1d2e3f4a5b"
+	userB      = "2a9b8c7d-6e5f-4a3b-9c2d-1e0f9a8b7c6d"
+	userC      = "3c4d5e6f-7a8b-4c9d-8e0f-1a2b3c4d5e6f"
+)
+
+// serve sends one request. It is made for operatorID, the sign-in proxy's
+// person with the operate permission, unless headers name another
+// X-Forwarded-User or X-Forwarded-Groups; an empty one sends none.
 func serve(t *testing.T, handler http.Handler, method, target, body string, headers map[string]string) *httptest.ResponseRecorder {
 	t.Helper()
 	request := httptest.NewRequestWithContext(t.Context(), method, target, strings.NewReader(body))
-	request.Header.Set(forwardedUserHeader, "operator-1")
+	request.Header.Set(forwardedUserHeader, operatorID)
+	if _, other := headers[forwardedUserHeader]; !other {
+		request.Header.Set(forwardedGroupsHeader, operatePermission)
+	}
 	for name, value := range headers {
 		if name == "Host" {
 			request.Host = value
@@ -150,15 +160,13 @@ func TestConfigFromEnvironment(t *testing.T) {
 	}
 	config, err := ConfigFromEnvironment(lookup(nil))
 	if err != nil || config.Listen != "127.0.0.1:8787" || len(config.AllowedHosts) != 0 || config.BrowserView ||
-		config.DevUser != "" || len(config.Operators) != 0 || config.ScreenSize != "1920x1200" {
+		config.DevUser != "" || config.ScreenSize != "1920x1200" {
 		t.Fatalf("default config = %+v, %v, want loopback only", config, err)
 	}
 	config, err = ConfigFromEnvironment(lookup(map[string]string{
 		"CINEKO_SERVER_LISTEN":        "0.0.0.0:8080",
 		"CINEKO_SERVER_ALLOWED_HOSTS": " Cineko.Home.Test:8787 , ,[fd00::7]",
 		"CINEKO_VIRTUAL_DISPLAYS":     "on",
-		"CINEKO_SERVER_DEV_USER":      " dev ",
-		"CINEKO_OPERATORS":            " sub-a, ,sub-b ",
 	}))
 	if err != nil {
 		t.Fatalf("ConfigFromEnvironment() error = %v", err)
@@ -166,7 +174,7 @@ func TestConfigFromEnvironment(t *testing.T) {
 	if config.Listen != "0.0.0.0:8080" || strings.Join(config.AllowedHosts, ",") != "cineko.home.test,fd00::7" {
 		t.Fatalf("config = %+v", config)
 	}
-	if !config.BrowserView || config.DevUser != "dev" || strings.Join(config.Operators, ",") != "sub-a,sub-b" {
+	if !config.BrowserView || config.DevUser != "" {
 		t.Fatalf("config = %+v", config)
 	}
 	for name, values := range map[string]map[string]string{
@@ -179,6 +187,47 @@ func TestConfigFromEnvironment(t *testing.T) {
 		if _, err := ConfigFromEnvironment(lookup(values)); err == nil {
 			t.Errorf("%s: invalid configuration was accepted", name)
 		}
+	}
+}
+
+func TestDevelopmentUserNeedsALoopbackServerWithoutPublicAddress(t *testing.T) {
+	t.Parallel()
+	lookup := func(values map[string]string) func(string) (string, bool) {
+		return func(name string) (string, bool) {
+			value, found := values[name]
+			return value, found
+		}
+	}
+	for _, listen := range []string{"", "127.0.0.1:8787", "127.0.0.2:9000", "localhost:8787", "LOCALHOST:8787", "[::1]:8787"} {
+		values := map[string]string{"CINEKO_SERVER_DEV_USER": " dev "}
+		if listen != "" {
+			values["CINEKO_SERVER_LISTEN"] = listen
+		}
+		config, err := ConfigFromEnvironment(lookup(values))
+		if err != nil || config.DevUser != "dev" {
+			t.Errorf("development user on %q = %+v, %v; want accepted", listen, config, err)
+		}
+	}
+	for name, values := range map[string]map[string]string{
+		"every interface":     {"CINEKO_SERVER_LISTEN": "0.0.0.0:8080"},
+		"empty host":          {"CINEKO_SERVER_LISTEN": ":8787"},
+		"every IPv6 address":  {"CINEKO_SERVER_LISTEN": "[::]:8787"},
+		"LAN address":         {"CINEKO_SERVER_LISTEN": "192.168.0.10:8787"},
+		"host name":           {"CINEKO_SERVER_LISTEN": "cineko.home.test:8787"},
+		"public address":      {"CINEKO_SERVER_PUBLIC_URL": "https://cineko.example.test"},
+		"loopback and public": {"CINEKO_SERVER_LISTEN": "127.0.0.1:8787", "CINEKO_SERVER_PUBLIC_URL": "http://127.0.0.1:8787"},
+	} {
+		values["CINEKO_SERVER_DEV_USER"] = "dev"
+		_, err := ConfigFromEnvironment(lookup(values))
+		if err == nil || !strings.Contains(err.Error(), "CINEKO_SERVER_DEV_USER is for local development only") {
+			t.Errorf("%s: development user error = %v, want a refusal that names CINEKO_SERVER_DEV_USER", name, err)
+		}
+	}
+	// The same listener without a development user serves the sign-in proxy.
+	if _, err := ConfigFromEnvironment(lookup(map[string]string{
+		"CINEKO_SERVER_LISTEN": "0.0.0.0:8080", "CINEKO_SERVER_PUBLIC_URL": "https://cineko.example.test",
+	})); err != nil {
+		t.Fatalf("server behind the proxy refused: %v", err)
 	}
 }
 
@@ -378,7 +427,7 @@ func TestChangeStreamDeliversEmittedEvents(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	request.Header.Set(forwardedUserHeader, "user-a")
+	request.Header.Set(forwardedUserHeader, userA)
 	response, err := server.Client().Do(request)
 	if err != nil {
 		t.Fatal(err)
@@ -399,8 +448,8 @@ func TestChangeStreamDeliversEmittedEvents(t *testing.T) {
 	if line := readLine(); line != ": connected" {
 		t.Fatalf("first line = %q", line)
 	}
-	changes.Emit("user-a", "bad\nname")
-	changes.Emit("user-a", "data:changed")
+	changes.Emit(userA, "bad\nname")
+	changes.Emit(userA, "data:changed")
 	if blank, event, data := readLine(), readLine(), readLine(); blank != "" || event != "event: data:changed" || data != "data: {}" {
 		t.Fatalf("stream = %q, %q, %q", blank, event, data)
 	}
@@ -449,7 +498,7 @@ func TestBrowserViewProxiesPagesAndWebSocket(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		request.Header.Set(forwardedUserHeader, "user-a")
+		request.Header.Set(forwardedUserHeader, userA)
 		response, err := client.Do(request)
 		if err != nil {
 			t.Fatal(err)
@@ -483,7 +532,7 @@ func TestBrowserViewProxiesPagesAndWebSocket(t *testing.T) {
 	t.Cleanup(func() { _ = connection.Close() })
 	_ = connection.SetDeadline(time.Now().Add(5 * time.Second))
 	_, _ = io.WriteString(connection, "GET /browser/websockify?fit HTTP/1.1\r\nHost: "+host+
-		"\r\nOrigin: http://"+host+"\r\nX-Forwarded-User: user-a\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n")
+		"\r\nOrigin: http://"+host+"\r\nX-Forwarded-User: "+userA+"\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n")
 	reader := bufio.NewReader(connection)
 	status, err := reader.ReadString('\n')
 	if err != nil || !strings.HasPrefix(status, "HTTP/1.1 101") {
@@ -584,7 +633,7 @@ func TestServeStopsWithOpenChangeStream(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	request.Header.Set(forwardedUserHeader, "user-a")
+	request.Header.Set(forwardedUserHeader, userA)
 	response, err := http.DefaultClient.Do(request)
 	if err != nil {
 		t.Fatal(err)

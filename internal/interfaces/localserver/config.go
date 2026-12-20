@@ -19,7 +19,6 @@ const (
 	publicURLVariable       = "CINEKO_SERVER_PUBLIC_URL"
 	screenSizeVariable      = "CINEKO_SCREEN_GEOMETRY"
 	devUserVariable         = "CINEKO_SERVER_DEV_USER"
-	operatorsVariable       = "CINEKO_OPERATORS"
 	defaultListenAddress    = "127.0.0.1:8787"
 	defaultScreenSize       = "1920x1200"
 )
@@ -46,11 +45,9 @@ type Config struct {
 	// larger than the 1440x1100 booking window.
 	ScreenSize string
 	// DevUser is the person requests without the sign-in proxy's headers
-	// are made for. Empty refuses them. For local development only.
+	// are made for, as an operator. Empty refuses them. For local
+	// development only: it needs a loopback Listen and no PublicURL.
 	DevUser string
-	// Operators are the people who may see the logs and change the
-	// settings that concern everyone.
-	Operators []string
 }
 
 // AppLink is the UI address for notification messages, or "" when unknown.
@@ -117,19 +114,40 @@ func ConfigFromEnvironment(lookup func(string) (string, bool)) (Config, error) {
 	return config, nil
 }
 
-// readIdentityConfig reads who requests without the proxy are made for and
-// who the operators are.
+// readIdentityConfig reads who requests without the proxy are made for.
+// That person signs in anyone who reaches the listener, so the server
+// refuses to start with one where other devices can reach it.
 func readIdentityConfig(lookup func(string) (string, bool), config *Config) error {
 	config.DevUser = lookupTrimmed(lookup, devUserVariable)
+	if config.DevUser == "" {
+		return nil
+	}
 	if len(config.DevUser) > maximumUserIDLength || strings.IndexFunc(config.DevUser, unicode.IsControl) >= 0 {
 		return fmt.Errorf("%s must be a short user id", devUserVariable)
 	}
-	for _, operator := range strings.Split(lookupTrimmed(lookup, operatorsVariable), ",") {
-		if operator = strings.TrimSpace(operator); operator != "" {
-			config.Operators = append(config.Operators, operator)
-		}
+	if config.PublicURL != nil {
+		return fmt.Errorf("%s is for local development only and cannot be set together with %s: "+
+			"unset %s behind the sign-in proxy", devUserVariable, publicURLVariable, devUserVariable)
+	}
+	if !loopbackAddress(config.Listen) {
+		return fmt.Errorf("%s is for local development only and needs %s on a loopback address such as 127.0.0.1:8787, not %q: "+
+			"unset %s behind the sign-in proxy", devUserVariable, listenVariable, config.Listen, devUserVariable)
 	}
 	return nil
+}
+
+// loopbackAddress reports whether the host:port address listens on this
+// machine only. An empty host listens on every interface.
+func loopbackAddress(address string) bool {
+	host, _, err := net.SplitHostPort(address)
+	if err != nil {
+		return false
+	}
+	if strings.EqualFold(host, "localhost") {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
 }
 
 func parsePublicURL(value string) (*url.URL, error) {

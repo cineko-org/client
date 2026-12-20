@@ -1,9 +1,10 @@
 import type { Meta, StoryObj } from '@storybook/react-vite';
-import { AppShellView } from '../features/shell/ui/AppShellView';
+import { AppShellView, ShellAccount } from '../features/shell/ui/AppShellView';
 import { HomePage } from './HomePage';
 import { authenticatedAccount, checkingAccount, unauthenticatedAccount } from '../stories/fixtures';
 import { create } from '@bufbuild/protobuf';
 import { WebUIAccountStateSchema } from '../api/proto';
+import { Group } from '@mantine/core';
 
 const noop = () => undefined;
 
@@ -25,6 +26,7 @@ const meta = {
     onOpenSettings: noop,
     onDismissFeedback: noop,
     onRetryConnection: noop,
+    onSignOut: noop,
     children: <HomePage monitors={4} runningMonitors={2} presets={5} reservations={1} onMonitors={noop} onNewMonitor={noop} />,
   },
 } satisfies Meta<typeof AppShellView>;
@@ -57,4 +59,14 @@ export const MobileHome: Story = {
 export const MobileNonOperator: Story = {
   args: { userName: '이관리', operator: false },
   globals: { viewport: { value: 'phone', isRotated: false } },
+};
+/** The development user stands in for the sign-in proxy: nobody can sign out. */
+export const DevelopmentUser: Story = { args: { userName: 'local-dev', onSignOut: undefined } };
+/** The account menu with sign-out, which also ends the rawsector session. */
+export const AccountMenu: Story = {
+  render: () => (
+    <Group justify="flex-end" align="flex-start" p="md" h={260}>
+      <ShellAccount userName="김운영" operator onSignOut={noop} defaultOpened />
+    </Group>
+  ),
 };

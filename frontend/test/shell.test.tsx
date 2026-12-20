@@ -1,7 +1,7 @@
 import { MantineProvider } from '@mantine/core';
-import { cleanup, render, screen } from '@testing-library/react';
+import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { AppShellView } from '../src/features/shell/ui/AppShellView';
+import { AppShellView, ShellAccount } from '../src/features/shell/ui/AppShellView';
 import { cinekoTheme } from '../src/app/theme';
 import { unauthenticatedAccount } from '../src/stories/fixtures';
 
@@ -87,5 +87,30 @@ describe('application shell', () => {
 		expect(screen.queryByRole('button', { name: '관제' })).toBeNull();
 		expect(screen.getAllByRole('button', { name: '오픈 통계' })).toHaveLength(2);
 		expect(screen.queryByRole('status', { name: /^로그인:/ })).toBeNull();
+	});
+
+	it('signs the person out from the account menu, with a hint about rawsector', async () => {
+		const signOut = vi.fn<() => void>();
+		render(
+			<MantineProvider theme={cinekoTheme}>
+				<ShellAccount userName="김운영" operator={false} onSignOut={signOut} />
+			</MantineProvider>,
+		);
+		fireEvent.click(screen.getByRole('button', { name: '계정: 김운영' }));
+		const item = await screen.findByRole('menuitem', { name: '로그아웃' });
+		expect(screen.getByText(/rawsector 계정에서도 로그아웃됩니다/)).not.toBeNull();
+		fireEvent.click(item);
+		await waitFor(() => expect(signOut).toHaveBeenCalledTimes(1));
+	});
+
+	it('offers no sign-out without the sign-in proxy', () => {
+		render(
+			<MantineProvider theme={cinekoTheme}>
+				<ShellAccount userName="local-dev" operator />
+			</MantineProvider>,
+		);
+		expect(screen.getByRole('status', { name: '로그인: local-dev' })).not.toBeNull();
+		expect(screen.queryByRole('button', { name: /^계정:/ })).toBeNull();
+		expect(screen.queryByText('로그아웃')).toBeNull();
 	});
 });

@@ -49,6 +49,55 @@
     fitViewport();
   }
 
+  // The view's socket outlives the sign-in it was opened with, but a new
+  // one needs a current sign-in. noVNC opens a lost connection again only
+  // after a clean close, and behind an expired sign-in no new one gets
+  // through. Once the server answers again, loading this page again signs in
+  // through the sign-in proxy if needed and connects anew. The booking
+  // browser runs on the server and does not notice: a payment in it goes on
+  // where it was.
+  const reloadKey = 'cineko.browserView.reloadAt';
+  const reloadPause = 60_000;
+  const probeInterval = 5_000;
+  const reconnect = async () => {
+    for (;;) {
+      try {
+        // Any answer, a 401 included, means the server and the proxy are back.
+        await fetch('/api/server/user', { cache: 'no-store', credentials: 'same-origin', redirect: 'manual' });
+        break;
+      } catch {
+        await new Promise((resolve) => setTimeout(resolve, probeInterval));
+      }
+    }
+    // A view that connects and drops again at once reloads at most once
+    // per pause.
+    const last = Number(sessionStorage.getItem(reloadKey) ?? 0);
+    const wait = Math.max(0, last + reloadPause - Date.now());
+    setTimeout(() => {
+      sessionStorage.setItem(reloadKey, String(Date.now()));
+      location.reload();
+    }, wait);
+  };
+  const watchConnection = (page) => {
+    const root = page.documentElement;
+    let connected = false;
+    new MutationObserver(() => {
+      const state = root.classList;
+      if (state.contains('noVNC_connected')) {
+        connected = true;
+        return;
+      }
+      // noVNC marks a disconnect the person asked for with
+      // noVNC_disconnecting, and sets noVNC_connecting and
+      // noVNC_reconnecting while it is still trying (noVNC 1.3 app/ui.js
+      // updateVisualState).
+      if (state.contains('noVNC_disconnecting')) connected = false;
+      if (!connected || state.contains('noVNC_connecting') || state.contains('noVNC_reconnecting')) return;
+      connected = false;
+      void reconnect();
+    }).observe(root, { attributes: true, attributeFilter: ['class'] });
+  };
+
   // noVNC turns a one-finger drag into a mouse drag, which selects text in
   // the remote page instead of scrolling it. Touches on the remote screen
   // are taken here first: a drag becomes wheel steps and a tap a click.
@@ -56,6 +105,7 @@
   view.addEventListener('load', () => {
     const remote = view.contentWindow;
     const page = view.contentDocument;
+    watchConnection(page);
     let finger = null;
 
     const mouse = (target, type, x, y) => target.dispatchEvent(new remote.MouseEvent(type, {

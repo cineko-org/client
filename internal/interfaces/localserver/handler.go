@@ -84,11 +84,9 @@ type Options struct {
 	// ScannerSettingsSaved runs after the Soxy settings change. Optional.
 	ScannerSettingsSaved func(context.Context)
 	// DevUser is the person a request without the sign-in proxy's headers
-	// is made for. Empty refuses such requests. For local development only.
+	// is made for, as an operator. Empty refuses such requests. For local
+	// development only.
 	DevUser string
-	// Operators are the people who may see the logs and change what
-	// concerns everyone.
-	Operators []string
 	// ReservedUserIDs can never sign in, such as the owner of the data of
 	// a single-user Cineko.
 	ReservedUserIDs []string
@@ -112,7 +110,8 @@ func NewHandler(options Options) (http.Handler, error) {
 			UserID      string `json:"userId"`
 			DisplayName string `json:"displayName"`
 			Operator    bool   `json:"operator"`
-		}{identity.ID, identity.Name, identity.Operator})
+			Development bool   `json:"development"`
+		}{identity.ID, identity.Name, identity.Operator, identity.Development})
 	})
 	api.HandleFunc("GET /api/server/settings/scanner", readSettings(func(*http.Request) (string, error) {
 		return options.Scanner.GetScannerSettings()
@@ -163,7 +162,7 @@ func NewHandler(options Options) (http.Handler, error) {
 		}
 		session.Application().ServeHTTP(writer, request)
 	}))
-	resolver := newIdentityResolver(options.DevUser, options.Operators, options.ReservedUserIDs)
+	resolver := newIdentityResolver(options.DevUser, options.ReservedUserIDs)
 	return newAccessGuard(options.AllowedHosts).wrap(resolver.requireIdentity(mux)), nil
 }
 
@@ -244,7 +243,7 @@ func browserView(sessions Sessions) http.Handler {
 			Rewrite: func(proxied *httputil.ProxyRequest) {
 				proxied.SetURL(target)
 				// The bridge must not learn who is looking.
-				for _, header := range []string{forwardedUserHeader, forwardedEmailHeader, forwardedUsernameHeader} {
+				for _, header := range []string{forwardedUserHeader, forwardedEmailHeader, forwardedUsernameHeader, forwardedGroupsHeader} {
 					proxied.Out.Header.Del(header)
 				}
 			},

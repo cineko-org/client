@@ -6,7 +6,7 @@ import {
 	ReservationBookedSchema, ReservationCancelledSchema, ReservationPreparedSchema, ReservationSchema, SeatPreferenceSchema, TheaterSchema, WebhookTargetSchema,
 	type Theater,
 } from '../src/api/proto';
-import { emptyAppState, unknownUser, userDisplayName } from '../src/features/application/model';
+import { canSignOut, emptyAppState, unknownUser, userDisplayName } from '../src/features/application/model';
 import {
 	daysAheadLabel, formFromMonitor, initialMonitorForm, monitorFormError,
 	monitorBookingLabel, monitorScheduleLabel, monitorTimeLabel, monitorSaveRequest, monitorStatusLabel,
@@ -48,10 +48,16 @@ describe('application view model', () => {
 	});
 
 	it('names the signed-in person, falling back to the subject', () => {
-		expect(unknownUser).toEqual({ userId: '', displayName: '', operator: false });
-		expect(userDisplayName({ userId: 'sub-1', displayName: ' 김운영 ', operator: false })).toBe('김운영');
-		expect(userDisplayName({ userId: 'sub-1', displayName: '  ', operator: true })).toBe('sub-1');
+		expect(unknownUser).toEqual({ userId: '', displayName: '', operator: false, development: false });
+		expect(userDisplayName({ userId: 'sub-1', displayName: ' 김운영 ', operator: false, development: false })).toBe('김운영');
+		expect(userDisplayName({ userId: 'sub-1', displayName: '  ', operator: true, development: false })).toBe('sub-1');
 		expect(userDisplayName(unknownUser)).toBe('');
+	});
+
+	it('offers sign-out only to a person the sign-in proxy signed in', () => {
+		expect(canSignOut({ userId: 'sub-1', displayName: '', operator: false, development: false })).toBe(true);
+		expect(canSignOut({ userId: 'local-dev', displayName: '', operator: true, development: true })).toBe(false);
+		expect(canSignOut(unknownUser)).toBe(false);
 	});
 });
 

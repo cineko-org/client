@@ -4,12 +4,12 @@ import { refreshAfterMutation } from '../../shared/refreshAfterMutation';
 import { create } from '@bufbuild/protobuf';
 import { api, createRequestID, errorMessage, isRevisionConflict, logClientEvent } from '../../api/client';
 import {
-	MutationIdentitySchema, PresetResourceSchema, ResourceKindSchema, ResourceSchema, WebUIActionStatusSchema,
-	WebUIResourceDeletionSchema, WebUIResourceMutationSchema, type WebUIState,
+	MutationIdentitySchema, PresetResourceSchema, PresetSchema, ResourceKindSchema, ResourceSchema, SeatPreferenceSchema,
+	WebUIActionStatusSchema, WebUIResourceDeletionSchema, WebUIResourceMutationSchema, type WebUIState,
 } from '../../api/proto';
 import { presetResources, resourceRevision, statePresets } from '../../api/resources';
 import type { Notify } from '../../components/core/feedback';
-import { formFromPreset, initialPresetForm, presetSaveRequest, type PresetForm } from './model';
+import { formFromPreset, initialPresetForm, presetSaveRequest, type PresetDraft, type PresetForm } from './model';
 import { usePresetCatalog } from './usePresetCatalog';
 
 export function usePresets(
@@ -25,6 +25,7 @@ export function usePresets(
   const {
     reset: resetCatalog,
     loadPreset,
+    setRegion: setCatalogRegion,
     activeTheaterId,
     auditoriumId,
     pickedSeats,
@@ -126,6 +127,21 @@ export function usePresets(
     return true;
 	}, [isRunning, loadPreset, state]);
 
+  // Puts back what the editor held before the page loaded again. The
+  // theater, auditorium, and seats load as they do for a saved preset.
+  const restore = useCallback((draft: PresetDraft) => {
+    if (isRunning()) return;
+    setForm(draft.form);
+    if (draft.theaterId) {
+      loadPreset(create(PresetSchema, {
+        id: draft.form.id, theaterId: draft.theaterId, auditoriumId: draft.auditoriumId,
+        seatPreference: create(SeatPreferenceSchema, { explicitSeats: draft.pickedSeats }),
+      }));
+    } else {
+      setCatalogRegion(draft.region);
+    }
+  }, [isRunning, loadPreset, setCatalogRegion]);
+
   const remove = useCallback(async () => {
 		if (!deleteId) return;
 		const release = start('delete');
@@ -158,9 +174,9 @@ export function usePresets(
   return {
     ...catalog,
 		presets: statePresets(state), form, setForm: (value: PresetForm) => { if (!isRunning()) setForm(value); }, saving: active !== null, save,
-    reset: () => { if (!isRunning()) reset(); }, newPreset: () => { if (!isRunning()) reset(); }, edit,
+    reset: () => { if (!isRunning()) reset(); }, newPreset: () => { if (!isRunning()) reset(); }, edit, restore,
     deleteId, setDeleteId: (id: string | null) => { if (!isRunning()) setDeleteId(id); }, remove, activeTheaterId, auditoriumId, pickedSeats, seatMap,
-    setRegion: (value: string) => { if (!isRunning()) catalog.setRegion(value); },
+    setRegion: (value: string) => { if (!isRunning()) setCatalogRegion(value); },
     setTheater: (value: string) => { if (!isRunning()) return catalog.setTheater(value); },
     setAuditorium: (value: string) => { if (!isRunning()) return catalog.setAuditorium(value); },
     toggleSeat: (value: string) => { if (!isRunning()) catalog.toggleSeat(value); },

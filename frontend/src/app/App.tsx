@@ -10,7 +10,8 @@ import { useNotifications } from '../features/notifications/useNotifications';
 import { usePresets } from '../features/presets/usePresets';
 import { useReservations } from '../features/reservations/useReservations';
 import { useServerRuntime } from '../features/application/useServerRuntime';
-import { userDisplayName } from '../features/application/model';
+import { canSignOut, userDisplayName } from '../features/application/model';
+import { signOut } from '../api/server';
 import { useHookSettings } from '../features/settings/useHookSettings';
 import { AppShellView } from '../features/shell/ui/AppShellView';
 import { AppRoutes } from './AppRoutes';
@@ -58,6 +59,7 @@ function CinekoApplication() {
         soxyStatus={application.runtime.scanner ?? 'checking'}
         userName={userDisplayName(application.user)}
         operator={operator}
+        onSignOut={canSignOut(application.user) ? () => signOut() : undefined}
         unreadNotices={unreadNoticeCount(notifications.notices)}
         feedback={notifications.feedback}
         onNavigate={navigateSection}

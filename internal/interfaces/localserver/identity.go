@@ -3,6 +3,7 @@ package localserver
 import (
 	"context"
 	"net/http"
+	"regexp"
 	"strings"
 	"unicode"
 )
@@ -15,20 +16,37 @@ const (
 	forwardedUserHeader     = "X-Forwarded-User"
 	forwardedEmailHeader    = "X-Forwarded-Email"
 	forwardedUsernameHeader = "X-Forwarded-Preferred-Username"
-	maximumUserIDLength     = 256
-	maximumNameLength       = 128
+	// forwardedGroupsHeader carries the permissions the sign-in app granted
+	// the person, comma-separated: the proxy reads them from the ID token's
+	// app_permissions claim.
+	forwardedGroupsHeader = "X-Forwarded-Groups"
+	maximumUserIDLength   = 256
+	maximumNameLength     = 128
 )
+
+// operatePermission is the sign-in app permission that makes a person an
+// operator.
+const operatePermission = "operate"
+
+// accountIDPattern matches the id the proxy forwards: a rawsector account
+// id, which is a UUID in its canonical lower-case form.
+var accountIDPattern = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
 
 // Identity is the person a request is made for.
 type Identity struct {
-	// ID is stable for the person: the OIDC subject the proxy forwards.
+	// ID is stable for the person: the OIDC subject the proxy forwards, or
+	// the development user.
 	ID string
 	// Name is what the UI shows: the preferred user name, else the email,
 	// else the ID.
 	Name string
 	// Operator tells whether the person may see the logs and change the
-	// scanner settings, which concern everyone.
+	// scanner settings, which concern everyone: the sign-in app granted them
+	// operatePermission, or they are the development user.
 	Operator bool
+	// Development tells whether the development user stands in for the
+	// sign-in proxy. There is no proxy to sign out of then.
+	Development bool
 }
 
 type identityKey struct{}
@@ -46,20 +64,12 @@ func IdentityFrom(ctx context.Context) (Identity, bool) {
 
 // identityResolver tells who a request is made for.
 type identityResolver struct {
-	devUser   string
-	operators map[string]struct{}
-	reserved  map[string]struct{}
+	devUser  string
+	reserved map[string]struct{}
 }
 
-func newIdentityResolver(devUser string, operators, reserved []string) identityResolver {
-	resolver := identityResolver{
-		devUser: strings.TrimSpace(devUser), operators: make(map[string]struct{}), reserved: make(map[string]struct{}),
-	}
-	for _, operator := range operators {
-		if operator = strings.TrimSpace(operator); operator != "" {
-			resolver.operators[operator] = struct{}{}
-		}
-	}
+func newIdentityResolver(devUser string, reserved []string) identityResolver {
+	resolver := identityResolver{devUser: strings.TrimSpace(devUser), reserved: make(map[string]struct{})}
 	for _, id := range reserved {
 		resolver.reserved[id] = struct{}{}
 	}
@@ -69,32 +79,54 @@ func newIdentityResolver(devUser string, operators, reserved []string) identityR
 // resolve reads the person from the proxy headers. Without them it falls
 // back to the development user, who is an operator, when one is set.
 func (resolver identityResolver) resolve(request *http.Request) (Identity, int) {
-	id := strings.TrimSpace(request.Header.Get(forwardedUserHeader))
-	development := false
-	if id == "" {
+	ids := request.Header.Values(forwardedUserHeader)
+	if len(ids) == 0 || (len(ids) == 1 && ids[0] == "") {
 		if resolver.devUser == "" {
 			return Identity{}, http.StatusUnauthorized
 		}
-		id, development = resolver.devUser, true
+		return resolver.developmentIdentity()
 	}
+	// Anything but one account id did not come from the proxy as it is set
+	// up, so nobody is signed in.
+	if len(ids) != 1 || !accountIDPattern.MatchString(ids[0]) {
+		return Identity{}, http.StatusUnauthorized
+	}
+	id := ids[0]
+	if _, reserved := resolver.reserved[id]; reserved {
+		return Identity{}, http.StatusForbidden
+	}
+	name := displayName(request.Header.Get(forwardedUsernameHeader))
+	if name == "" {
+		name = displayName(request.Header.Get(forwardedEmailHeader))
+	}
+	if name == "" {
+		name = id
+	}
+	return Identity{ID: id, Name: name, Operator: granted(request.Header, operatePermission)}, 0
+}
+
+func (resolver identityResolver) developmentIdentity() (Identity, int) {
+	id := resolver.devUser
 	if len(id) > maximumUserIDLength || strings.IndexFunc(id, unicode.IsControl) >= 0 {
 		return Identity{}, http.StatusUnauthorized
 	}
 	if _, reserved := resolver.reserved[id]; reserved {
 		return Identity{}, http.StatusForbidden
 	}
-	name := ""
-	if !development {
-		name = displayName(request.Header.Get(forwardedUsernameHeader))
-		if name == "" {
-			name = displayName(request.Header.Get(forwardedEmailHeader))
+	return Identity{ID: id, Name: displayName(id), Operator: true, Development: true}, 0
+}
+
+// granted reports whether the proxy forwarded permission among the
+// person's permissions.
+func granted(header http.Header, permission string) bool {
+	for _, value := range header.Values(forwardedGroupsHeader) {
+		for _, name := range strings.Split(value, ",") {
+			if strings.TrimSpace(name) == permission {
+				return true
+			}
 		}
 	}
-	if name == "" {
-		name = displayName(id)
-	}
-	_, operator := resolver.operators[id]
-	return Identity{ID: id, Name: name, Operator: operator || development}, 0
+	return false
 }
 
 func displayName(value string) string {

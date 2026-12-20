@@ -59,6 +59,20 @@ export const initialPresetForm: PresetForm = {
 	id: '', revision: 0, name: '',
 };
 
+/** What the preset editor holds, kept across a reload of the page. */
+export interface PresetDraft {
+	form: PresetForm;
+	region: string;
+	theaterId: string;
+	auditoriumId: string;
+	pickedSeats: string[];
+}
+
+/** The shape a kept preset draft must have. */
+export const presetDraftTemplate: PresetDraft = {
+	form: initialPresetForm, region: '', theaterId: '', auditoriumId: '', pickedSeats: [],
+};
+
 export function formFromPreset(preset: Preset): PresetForm {
 	return {
 		id: preset.id,
