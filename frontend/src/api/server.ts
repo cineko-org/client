@@ -110,9 +110,9 @@ export async function readServerInfo(): Promise<ServerInfo> {
 	return { version: value.version, bookingEgress: value.bookingEgress as BookingEgress, browserView: value.browserView };
 }
 
-/** Listens to one named event on the server change stream, which reconnects by itself. */
-export function watchServerEvent(name: string, callback: () => void): () => void {
+/** Listens to named events on one server change stream, which reconnects by itself. */
+export function watchServerEvents(handlers: Readonly<Record<string, () => void>>): () => void {
 	const source = new EventSource('/api/server/changes');
-	source.addEventListener(name, () => callback());
+	for (const [name, callback] of Object.entries(handlers)) source.addEventListener(name, () => callback());
 	return () => source.close();
 }

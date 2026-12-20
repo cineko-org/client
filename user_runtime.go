@@ -32,8 +32,12 @@ const (
 	userRuntimeIdle = 10 * time.Minute
 	// userRuntimeReap is how often idle runtimes are looked for.
 	userRuntimeReap = time.Minute
-	// dataChangedEvent tells the UI to read its state again.
+	// dataChangedEvent tells a person's pages to read their state again.
 	dataChangedEvent = "data:changed"
+	// catalogChangedEvent tells every page that the shared catalog changed.
+	// The scanner changes it every few seconds, so pages read it at their
+	// own pace instead of on each change.
+	catalogChangedEvent = "catalog:changed"
 )
 
 // sharedRuntime is what every person's runtime uses alike: the one store,
@@ -291,7 +295,11 @@ func (runtimes *userRuntimes) dispatchChanges() {
 		runtimes.changedOwners = make(map[string]struct{})
 		runtimes.changedMu.Unlock()
 		for owner := range owners {
-			runtimes.shared.changes.Emit(owner, dataChangedEvent)
+			event := dataChangedEvent
+			if owner == "" {
+				event = catalogChangedEvent
+			}
+			runtimes.shared.changes.Emit(owner, event)
 			for _, runtime := range runtimes.live() {
 				if owner == "" || runtime.userID == owner {
 					runtime.server.NotifyExecutionEvent()

@@ -67,3 +67,38 @@ func TestIdenticalEmptyCapturesDoNotRewriteCatalog(t *testing.T) {
 		t.Fatal("real catalog change was discarded")
 	}
 }
+
+func TestIdenticalCatalogSnapshotsDoNotRewriteCatalog(t *testing.T) {
+	store, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	changes := 0
+	store.OnChange(func(string) { changes++ })
+	providerID, providerName, theaterID := "cgv", "CGV", "yongsan"
+	snapshot := func(name string) *catalogpb.CatalogSnapshot {
+		return catalogpb.CatalogSnapshot_builder{
+			Provider: catalogpb.Provider_builder{Id: &providerID, Name: &providerName}.Build(),
+			Theaters: []*catalogpb.Theater{catalogpb.Theater_builder{Id: &theaterID, Name: &name}.Build()},
+		}.Build()
+	}
+	if err := store.PutCatalogSnapshot(t.Context(), snapshot("용산")); err != nil {
+		t.Fatal(err)
+	}
+	baseline, baselineChanges := store.catalog.GetGeneration(), changes
+	for range 10 {
+		if err := store.PutCatalogSnapshot(t.Context(), snapshot("용산")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if store.catalog.GetGeneration() != baseline || changes != baselineChanges {
+		t.Fatalf("unchanged catalog rewritten: generation %d→%d, changes %d→%d",
+			baseline, store.catalog.GetGeneration(), baselineChanges, changes)
+	}
+	if err := store.PutCatalogSnapshot(t.Context(), snapshot("용산아이파크몰")); err != nil {
+		t.Fatal(err)
+	}
+	if store.catalog.GetGeneration() != baseline+1 || changes != baselineChanges+1 {
+		t.Fatal("real catalog change was discarded")
+	}
+}

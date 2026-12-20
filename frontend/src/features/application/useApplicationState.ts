@@ -9,6 +9,9 @@ import type { SignedInUser } from '../../api/desktop';
 import { emptyAppState, initialApplicationConnection, unknownUser, type ApplicationConnection } from './model';
 import { failedRuntime, initialRuntime, readApplicationRuntime } from './runtime';
 
+/** How often a page reads the shared catalog again while it keeps changing. */
+const catalogRefreshMs = 30_000;
+
 export function useApplicationState(notify: Notify, loadNotices: (userId: string) => Promise<void>) {
 	const [state, setState] = useState<WebUIState>(emptyAppState);
   const [runtime, setRuntime] = useState(initialRuntime);
@@ -134,14 +137,35 @@ export function useApplicationState(notify: Notify, loadNotices: (userId: string
     window.__cinekoAppBooted = true;
     let active = true;
     queueMicrotask(() => { if (active) void initialize(); });
-    const unsubscribeData = watchDataChanged(() => void initialize());
+    // The scanner changes the shared catalog every few seconds, and the state
+    // that carries it is large, so it is read at most once per interval and
+    // not at all while the page is hidden.
+    let catalogTimer: number | undefined;
+    let catalogPending = false;
+    let catalogReadAt = Date.now();
+    const readCatalog = () => {
+      catalogTimer = undefined;
+      if (document.visibilityState === 'hidden') { catalogPending = true; return; }
+      catalogPending = false;
+      catalogReadAt = Date.now();
+      loadState().catch(() => undefined);
+    };
+    const catalogChanged = () => {
+      if (catalogTimer !== undefined) return;
+      catalogTimer = window.setTimeout(readCatalog, Math.max(0, catalogReadAt + catalogRefreshMs - Date.now()));
+    };
+    const visibilityChanged = () => { if (catalogPending && document.visibilityState === 'visible') catalogChanged(); };
+    document.addEventListener('visibilitychange', visibilityChanged);
+    const unsubscribeData = watchDataChanged(() => void initialize(), catalogChanged);
     return () => {
       active = false;
       window.clearTimeout(pollTimer.current);
+      window.clearTimeout(catalogTimer);
+      document.removeEventListener('visibilitychange', visibilityChanged);
       invalidateRequests();
       unsubscribeData?.();
     };
-  }, [initialize, invalidateRequests]);
+  }, [initialize, invalidateRequests, loadState]);
 
   const openAuthentication = useCallback(async () => {
     try {

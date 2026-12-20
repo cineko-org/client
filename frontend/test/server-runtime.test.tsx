@@ -103,6 +103,24 @@ describe('stored-data change subscription', () => {
 		expect(sources[0].closed).toBe(true);
 	});
 
+	it('hears catalog changes on the same stream when asked', () => {
+		const sources: FakeEventSource[] = [];
+		class FakeEventSource {
+			listeners = new Map<string, () => void>();
+			constructor(readonly url: string) { sources.push(this); }
+			addEventListener(name: string, listener: () => void) { this.listeners.set(name, listener); }
+			close() { /* closed */ }
+		}
+		vi.stubGlobal('EventSource', FakeEventSource);
+		const data = vi.fn<() => void>();
+		const catalog = vi.fn<() => void>();
+		watchDataChanged(data, catalog);
+		expect(sources).toHaveLength(1);
+		sources[0].listeners.get('catalog:changed')?.();
+		expect(catalog).toHaveBeenCalledTimes(1);
+		expect(data).not.toHaveBeenCalled();
+	});
+
 	it('stays off where the browser has no EventSource', () => {
 		vi.stubGlobal('EventSource', undefined);
 		expect(watchDataChanged(vi.fn<() => void>())).toBeUndefined();
