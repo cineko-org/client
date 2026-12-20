@@ -15,6 +15,19 @@ export const browserViewPath = '/browser/';
 
 const bookingEgressValues: ReadonlySet<string> = new Set(['soxy', 'direct', 'blocked']);
 
+/**
+ * Signs out of the sign-in proxy, then of the rawsector site, which keeps no
+ * login of its own for the proxy to reuse. Without the second hop the proxy
+ * would sign the same account straight back in. The person lands on the
+ * rawsector site signed out and can sign in again as anyone.
+ */
+export const signOutPath = '/oauth2/sign_out?rd=https%3A%2F%2Fwww.rawsector.com%2Fapi%2Fauth%2Flogout';
+
+/** Leaves Cineko for the sign-out pages in the top window. */
+export function signOut(target: Pick<Location, 'assign'> = (window.top ?? window).location): void {
+	target.assign(signOutPath);
+}
+
 /** What signing in again needs from the page; window provides it. */
 export interface SignInHost {
 	fetch: typeof fetch;
@@ -82,7 +95,8 @@ function decodeUser(payload: string): SignedInUser {
 	}
 	const displayName = 'displayName' in value && typeof value.displayName === 'string' ? value.displayName : '';
 	const operator = 'operator' in value && value.operator === true;
-	return { userId: value.userId, displayName, operator };
+	const development = 'development' in value && value.development === true;
+	return { userId: value.userId, displayName, operator, development };
 }
 
 // One shared object: hooks keep the bridge in dependency lists.
@@ -110,9 +124,40 @@ export async function readServerInfo(): Promise<ServerInfo> {
 	return { version: value.version, bookingEgress: value.bookingEgress as BookingEgress, browserView: value.browserView };
 }
 
-/** Listens to named events on one server change stream, which reconnects by itself. */
+/** How long a change stream that gave up waits before it opens again. */
+export const changeStreamReopenDelay = 5_000;
+// EventSource.CLOSED; tests replace EventSource.
+const eventSourceClosed = 2;
+
+/**
+ * Listens to named events on one server change stream. EventSource
+ * reconnects a dropped stream by itself but gives up for good on an answer
+ * that is no stream, such as the 401 of an expired sign-in or a proxy's 502.
+ * Such a stream opens again after a pause, and every handler runs once it is
+ * back, for the events it missed.
+ */
 export function watchServerEvents(handlers: Readonly<Record<string, () => void>>): () => void {
-	const source = new EventSource('/api/server/changes');
-	for (const [name, callback] of Object.entries(handlers)) source.addEventListener(name, () => callback());
-	return () => source.close();
+	let source: EventSource;
+	let timer: ReturnType<typeof setTimeout> | undefined;
+	let stopped = false;
+	const open = (reopened: boolean) => {
+		source = new EventSource('/api/server/changes');
+		for (const [name, callback] of Object.entries(handlers)) source.addEventListener(name, () => callback());
+		if (reopened) {
+			source.addEventListener('open', () => {
+				for (const callback of Object.values(handlers)) callback();
+			}, { once: true });
+		}
+		source.addEventListener('error', () => {
+			if (stopped || source.readyState !== eventSourceClosed) return;
+			clearTimeout(timer);
+			timer = setTimeout(() => { if (!stopped) open(true); }, changeStreamReopenDelay);
+		});
+	};
+	open(false);
+	return () => {
+		stopped = true;
+		clearTimeout(timer);
+		source.close();
+	};
 }

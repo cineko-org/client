@@ -1,5 +1,5 @@
 import { useState, type ReactNode } from 'react';
-import { ActionIcon, Alert, AppShell, Box, Center, Divider, Group, Indicator, Loader, NavLink, Notification, SimpleGrid, Stack, Text, Tooltip, UnstyledButton } from '@mantine/core';
+import { ActionIcon, Alert, AppShell, Box, Center, Divider, Group, Indicator, Loader, Menu, NavLink, Notification, SimpleGrid, Stack, Text, Tooltip, UnstyledButton } from '@mantine/core';
 import {
   IconBell,
   IconBookmark,
@@ -8,6 +8,7 @@ import {
   IconHome,
   IconLayoutSidebarLeftCollapse,
   IconLayoutSidebarRightCollapse,
+  IconLogout,
 	IconActivityHeartbeat,
   IconRadar,
   IconSettings,
@@ -33,6 +34,8 @@ export interface AppShellViewProps {
   userName: string;
   /** Operators also see the operations section. */
   operator: boolean;
+  /** Signs the person out of Cineko and rawsector; absent where nobody can sign out. */
+  onSignOut?: () => void;
   unreadNotices: number;
   feedback: ShellFeedback | null;
   children: ReactNode;
@@ -143,9 +146,56 @@ function MobileNavigation({ activeSection, operator, onNavigate }: Omit<ShellNav
   );
 }
 
+interface ShellAccountProps {
+  userName: string;
+  operator: boolean;
+  onSignOut?: () => void;
+  /** Opens the menu at first; for stories. */
+  defaultOpened?: boolean;
+}
+
+/** The signed-in person, with sign-out where the sign-in proxy offers it. */
+export function ShellAccount({ userName, operator, onSignOut, defaultOpened }: ShellAccountProps) {
+  if (!userName) return null;
+  const label = operator ? `${userName} · 운영자` : userName;
+  const name = (
+    <>
+      <IconUserCircle size={19} stroke={1.8} />
+      <Text size="sm" fw={600} truncate visibleFrom="xs">{userName}</Text>
+    </>
+  );
+  if (!onSignOut) {
+    return (
+      <Tooltip label={label} events={{ hover: true, focus: true, touch: true }}>
+        <Group gap={6} wrap="nowrap" maw={{ base: 120, sm: 200 }} aria-label={`로그인: ${userName}`} role="status">
+          {name}
+        </Group>
+      </Tooltip>
+    );
+  }
+  return (
+    <Menu position="bottom-end" width={280} withinPortal defaultOpened={defaultOpened}>
+      <Menu.Target>
+        <UnstyledButton aria-label={`계정: ${userName}`} maw={{ base: 120, sm: 200 }}>
+          <Group gap={6} wrap="nowrap">{name}</Group>
+        </UnstyledButton>
+      </Menu.Target>
+      <Menu.Dropdown>
+        <Menu.Label>{operator ? '운영자' : '로그인한 계정'}</Menu.Label>
+        <Text size="sm" fw={600} px="sm" pb="xs" style={{ overflowWrap: 'anywhere' }}>{userName}</Text>
+        <Menu.Divider />
+        <Menu.Item leftSection={<IconLogout size={16} />} onClick={onSignOut}>로그아웃</Menu.Item>
+        <Text size="xs" c="dimmed" px="sm" pb="xs">
+          rawsector 계정에서도 로그아웃됩니다. 다른 계정으로 쓰려면 로그아웃한 뒤 다시 로그인하세요.
+        </Text>
+      </Menu.Dropdown>
+    </Menu>
+  );
+}
+
 export function AppShellView(props: AppShellViewProps) {
   const {
-    activeSection, loading, connection, account, soxyStatus, userName, operator, unreadNotices, feedback,
+    activeSection, loading, connection, account, soxyStatus, userName, operator, onSignOut, unreadNotices, feedback,
     children, onNavigate,
     onOpenNotifications, onOpenSettings, onDismissFeedback, onRetryConnection, onOpenBrowserView,
   } = props;
@@ -174,14 +224,7 @@ export function AppShellView(props: AppShellViewProps) {
 			  <StatusIndicator label="SOXY" state={soxyStatus} />
 			  <StatusIndicator label="CGV" state={accountIndicatorState(account)} />
             </Group>
-            {userName ? (
-              <Tooltip label={operator ? `${userName} · 운영자` : userName} events={{ hover: true, focus: true, touch: true }}>
-                <Group gap={6} wrap="nowrap" maw={{ base: 120, sm: 200 }} aria-label={`로그인: ${userName}`} role="status">
-                  <IconUserCircle size={19} stroke={1.8} />
-                  <Text size="sm" fw={600} truncate visibleFrom="xs">{userName}</Text>
-                </Group>
-              </Tooltip>
-            ) : null}
+            <ShellAccount userName={userName} operator={operator} onSignOut={onSignOut} />
             <Group gap={4} wrap="nowrap">
               {onOpenBrowserView ? (
                 <IconAction label="원격 브라우저" icon={<IconDeviceDesktop size={19} />} onClick={onOpenBrowserView} />

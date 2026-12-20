@@ -8,6 +8,11 @@ export interface SignedInUser {
 	displayName: string;
 	/** Whether the person may see logs and change scanner settings. */
 	operator: boolean;
+	/**
+	 * Whether the server's development user stands in for the sign-in proxy.
+	 * There is no proxy then, so nobody can sign out.
+	 */
+	development: boolean;
 }
 
 /** Settings calls the server answers over HTTP. */

@@ -2,7 +2,7 @@ import { MantineProvider } from '@mantine/core';
 import { act, cleanup, fireEvent, render, renderHook, screen, waitFor } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { settingsBridge, watchDataChanged } from '../src/api/client';
-import { readServerInfo, serverBridge } from '../src/api/server';
+import { changeStreamReopenDelay, readServerInfo, serverBridge, signOut, signOutPath } from '../src/api/server';
 import { SettingsPage } from '../src/app/pages/SettingsPage';
 import { cinekoTheme } from '../src/app/theme';
 import { useServerRuntime } from '../src/features/application/useServerRuntime';
@@ -50,7 +50,7 @@ describe('server settings bridge', () => {
 			'PUT /api/server/settings/scanner': { body: scannerSettings },
 		});
 		const bridge = serverBridge();
-		await expect(bridge.GetUser()).resolves.toEqual({ userId: 'user-1', displayName: '김운영', operator: true });
+		await expect(bridge.GetUser()).resolves.toEqual({ userId: 'user-1', displayName: '김운영', operator: true, development: false });
 		const input = JSON.stringify({ url: 'http://soxy.local:8080', token: 'secret' });
 		await expect(bridge.SaveScannerSettings(input)).resolves.toBe(scannerSettings);
 		const [, init] = fetchMock.mock.calls[1];
@@ -71,8 +71,22 @@ describe('server settings bridge', () => {
 	});
 
 	it('treats a user without a name or role as a non-operator', async () => {
-		respond({ 'GET /api/server/user': { body: '{"userId":"user-2","displayName":7,"operator":"yes"}' } });
-		await expect(serverBridge().GetUser()).resolves.toEqual({ userId: 'user-2', displayName: '', operator: false });
+		respond({ 'GET /api/server/user': { body: '{"userId":"user-2","displayName":7,"operator":"yes","development":"yes"}' } });
+		await expect(serverBridge().GetUser()).resolves.toEqual({ userId: 'user-2', displayName: '', operator: false, development: false });
+	});
+
+	it('reads whether the development user stands in for the sign-in proxy', async () => {
+		respond({ 'GET /api/server/user': { body: '{"userId":"local-dev","displayName":"local-dev","operator":true,"development":true}' } });
+		await expect(serverBridge().GetUser()).resolves.toEqual({ userId: 'local-dev', displayName: 'local-dev', operator: true, development: true });
+	});
+
+	it('signs out through the proxy and then the rawsector site', () => {
+		const assign = vi.fn<(url: string) => void>();
+		signOut({ assign });
+		expect(assign).toHaveBeenCalledWith(signOutPath);
+		const target = new URL(signOutPath, 'https://cineko.rawsector.com');
+		expect(target.origin + target.pathname).toBe('https://cineko.rawsector.com/oauth2/sign_out');
+		expect(target.searchParams.get('rd')).toBe('https://www.rawsector.com/api/auth/logout');
 	});
 
 	it('accepts only a complete server state', async () => {
@@ -119,6 +133,56 @@ describe('stored-data change subscription', () => {
 		sources[0].listeners.get('catalog:changed')?.();
 		expect(catalog).toHaveBeenCalledTimes(1);
 		expect(data).not.toHaveBeenCalled();
+	});
+
+	it('opens a stream that gave up again and catches up on what it missed', () => {
+		vi.useFakeTimers();
+		try {
+			const sources: FakeEventSource[] = [];
+			class FakeEventSource {
+				listeners = new Map<string, () => void>();
+				readyState = 1;
+				closed = false;
+				constructor(readonly url: string) { sources.push(this); }
+				addEventListener(name: string, listener: () => void) { this.listeners.set(name, listener); }
+				close() { this.closed = true; this.readyState = 2; }
+			}
+			vi.stubGlobal('EventSource', FakeEventSource);
+			const callback = vi.fn<() => void>();
+			const catalog = vi.fn<() => void>();
+			const unsubscribe = watchDataChanged(callback, catalog);
+			expect(sources[0].listeners.has('open')).toBe(false);
+			// EventSource retries a dropped connection by itself.
+			sources[0].readyState = 0;
+			sources[0].listeners.get('error')?.();
+			vi.advanceTimersByTime(changeStreamReopenDelay);
+			expect(sources).toHaveLength(1);
+			// An expired sign-in answers 401, and EventSource gives up.
+			sources[0].readyState = 2;
+			sources[0].listeners.get('error')?.();
+			vi.advanceTimersByTime(changeStreamReopenDelay - 1);
+			expect(sources).toHaveLength(1);
+			vi.advanceTimersByTime(1);
+			expect(sources).toHaveLength(2);
+			expect(callback).not.toHaveBeenCalled();
+			sources[1].listeners.get('open')?.();
+			expect(callback).toHaveBeenCalledTimes(1);
+			expect(catalog).toHaveBeenCalledTimes(1);
+			sources[1].listeners.get('data:changed')?.();
+			expect(callback).toHaveBeenCalledTimes(2);
+			// A stream closed by unsubscribing stays closed.
+			sources[1].readyState = 2;
+			sources[1].listeners.get('error')?.();
+			unsubscribe?.();
+			vi.advanceTimersByTime(changeStreamReopenDelay);
+			expect(sources).toHaveLength(2);
+			expect(sources[1].closed).toBe(true);
+			sources[1].listeners.get('error')?.();
+			vi.advanceTimersByTime(changeStreamReopenDelay);
+			expect(sources).toHaveLength(2);
+		} finally {
+			vi.useRealTimers();
+		}
 	});
 
 	it('stays off where the browser has no EventSource', () => {

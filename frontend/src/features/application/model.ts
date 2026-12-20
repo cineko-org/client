@@ -10,9 +10,14 @@ export const emptyAppState: WebUIState = create(WebUIStateSchema, {
 });
 
 /** Nobody is known yet, so nothing operator-only is shown. */
-export const unknownUser: SignedInUser = { userId: '', displayName: '', operator: false };
+export const unknownUser: SignedInUser = { userId: '', displayName: '', operator: false, development: false };
 
 /** The name the shell shows for the signed-in person. */
 export function userDisplayName(user: SignedInUser): string {
 	return user.displayName.trim() || user.userId;
+}
+
+/** Whether the sign-in proxy can sign this person out: it signed them in. */
+export function canSignOut(user: SignedInUser): boolean {
+	return user.userId !== '' && !user.development;
 }

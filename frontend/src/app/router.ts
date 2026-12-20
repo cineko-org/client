@@ -54,3 +54,68 @@ export function allowedRoute(route: Route, operator: boolean): Route {
   const section = routeSection(route);
   return section === null || sectionAllowed(section, operator) ? route : homeRoute;
 }
+
+/** The id fields each route carries. */
+const routeFields: ReadonlyMap<string, readonly string[]> = new Map([
+  ['home', []],
+  ['monitors', []],
+  ['monitor-detail', ['monitorId']],
+  ['monitor-new', []],
+  ['monitor-edit', ['monitorId']],
+  ['presets', []],
+  ['preset-new', []],
+  ['preset-edit', ['presetId']],
+  ['operations', []],
+  ['openings', []],
+  ['settings', []],
+]);
+
+/** Reads a route written by JSON.stringify, or null when text is not one. */
+export function parseRoute(text: string | null): Route | null {
+  if (text === null) return null;
+  let value: unknown;
+  try {
+    value = JSON.parse(text);
+  } catch {
+    return null;
+  }
+  if (!value || typeof value !== 'object' || !('name' in value) || typeof value.name !== 'string') return null;
+  const fields = routeFields.get(value.name);
+  if (!fields) return null;
+  const route: Record<string, string> = { name: value.name };
+  for (const field of fields) {
+    const id: unknown = (value as Record<string, unknown>)[field];
+    if (typeof id !== 'string' || id === '') return null;
+    route[field] = id;
+  }
+  return route as unknown as Route;
+}
+
+/** Where the page keeps its route; the tab's session storage. */
+export interface RouteStorage {
+  getItem(key: string): string | null;
+  setItem(key: string, value: string): void;
+}
+
+const routeStorageKey = 'cineko.route';
+
+/**
+ * The route the page showed before it was loaded again, such as by the
+ * reload that signs in again after the session expired; home otherwise.
+ */
+export function storedRoute(storage: RouteStorage | null): Route {
+  try {
+    return parseRoute(storage?.getItem(routeStorageKey) ?? null) ?? homeRoute;
+  } catch {
+    return homeRoute;
+  }
+}
+
+/** Keeps route for the next load of the page in this tab. */
+export function storeRoute(storage: RouteStorage | null, route: Route): void {
+  try {
+    storage?.setItem(routeStorageKey, JSON.stringify(route));
+  } catch {
+    // The route is only lost when the page loads again.
+  }
+}

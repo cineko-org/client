@@ -271,7 +271,8 @@ export function errorMessage(error: unknown): string {
 		return message;
 	}
 	if (error instanceof APIError) {
-		if (error.status === 401 || error.status === 403) return '연결 인증이 만료되었습니다. 앱을 다시 시작하세요.';
+		if (error.status === 401) return '로그인이 만료되어 다시 로그인합니다.';
+		if (error.status === 403) return '이 작업을 할 권한이 없습니다.';
 		if (error.status === 409) return '다른 변경사항이 먼저 저장되었습니다. 새로고침 후 다시 시도하세요.';
 		if (error.status === 429) return '요청이 많습니다. 잠시 후 다시 시도하세요.';
 	}
