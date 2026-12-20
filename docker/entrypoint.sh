@@ -40,7 +40,7 @@ bridge_pid=$!
 server_pid=$!
 
 stopping=0
-# shellcheck disable=SC2329 # The trap below calls it.
+# shellcheck disable=SC2317,SC2329 # The trap below calls it.
 stop_server() {
   stopping=1
   kill -TERM "$server_pid" 2>/dev/null || true
