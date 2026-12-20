@@ -29,12 +29,6 @@ func (server *Server) addEvent(event *clientpb.AppEvent) {
 	_ = server.persistEvent(context.WithoutCancel(root), event)
 }
 
-// RecordSystemEvent exposes the durable notification boundary to the desktop
-// shell for startup and configuration failures.
-func (server *Server) RecordSystemEvent(event *clientpb.AppEvent) {
-	server.addEvent(event)
-}
-
 // RecordLocalSystemEvent deliberately skips external publishers. It is used
 // when a publisher itself fails, preventing recursive delivery attempts.
 func (server *Server) RecordLocalSystemEvent(event *clientpb.AppEvent) {

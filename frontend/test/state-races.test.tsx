@@ -5,15 +5,15 @@ import { useOperationsLogs } from '../src/features/operations/useOperationsLogs'
 import { useNotifications } from '../src/features/notifications/useNotifications';
 import { useReservations } from '../src/features/reservations/useReservations';
 import { useHookSettings } from '../src/features/settings/useHookSettings';
-import { useNetworkSettings } from '../src/features/settings/useNetworkSettings';
 import { useMonitorEditor } from '../src/features/monitors/useMonitorEditor';
 import { catalogReducer, emptyCatalogState, catalogPresentation } from '../src/features/presets/catalogState';
-import { ResourceSchema, ReservationSchema, WebUIStateSchema, NetworkSettingsSchema, SettingsSchema, SnapshotSchema } from '../src/api/proto';
-import { encodeDesktopProto, type DesktopBridge } from '../src/api/desktop';
+import { ResourceSchema, ReservationSchema, WebUIStateSchema, SettingsSchema, SnapshotSchema } from '../src/api/proto';
+import { settingsBridge } from '../src/api/client';
+import { encodeDesktopProto } from '../src/api/desktop';
 import { emptyAppState } from '../src/features/application/model';
 import { emptyNetworkCaptureSnapshot, emptyOperationsLogSnapshot } from '../src/features/operations/model';
 
-afterEach(() => { cleanup(); vi.unstubAllGlobals(); delete window.go; });
+afterEach(() => { cleanup(); vi.unstubAllGlobals(); vi.restoreAllMocks(); });
 const response = (value: unknown, status = 200) => new Response(JSON.stringify(value), { status, headers: { 'Content-Type': 'application/json' } });
 function deferred<T>() {
   let resolve!: (value: T) => void;
@@ -119,31 +119,26 @@ describe('controller state races', () => {
   });
 
   it('locks settings reads and writes before the next render', async () => {
-    const networkValue = encodeDesktopProto(NetworkSettingsSchema, create(NetworkSettingsSchema, { mode: { case: 'direct', value: {} } }));
     const hookValue = encodeDesktopProto(SettingsSchema, create(SettingsSchema));
-    const networkSaved = deferred<string>(), hookSaved = deferred<string>();
-    const bridge = {
-      GetNetworkSettings: vi.fn<DesktopBridge['GetNetworkSettings']>().mockResolvedValue(networkValue),
-      GetHookSettings: vi.fn<DesktopBridge['GetHookSettings']>().mockResolvedValue(hookValue),
-      SaveNetworkSettings: vi.fn<DesktopBridge['SaveNetworkSettings']>().mockReturnValue(networkSaved.promise),
-      SaveHookSettings: vi.fn<DesktopBridge['SaveHookSettings']>().mockReturnValue(hookSaved.promise),
-    };
-    window.go = { main: { DesktopApp: bridge as unknown as DesktopBridge } };
+    const hookSaved = deferred<string>();
+    const bridge = settingsBridge();
+    const getHooks = vi.spyOn(bridge, 'GetHookSettings').mockResolvedValue(hookValue);
+    const saveHooks = vi.spyOn(bridge, 'SaveHookSettings').mockReturnValue(hookSaved.promise);
     const notify = vi.fn<(message: string) => void>();
-    const { result } = renderHook(() => ({ network: useNetworkSettings(true, notify), hooks: useHookSettings(true, notify) }));
-    await waitFor(() => { expect(result.current.network.loadState).toBe('ready'); expect(result.current.hooks.loadState).toBe('ready'); });
+    const { result } = renderHook(() => useHookSettings(true, notify));
+    await waitFor(() => expect(result.current.loadState).toBe('ready'));
     let saves: Promise<unknown>[];
     act(() => {
-      saves = [result.current.network.save(), result.current.network.save(), result.current.hooks.save(), result.current.hooks.save()];
-      void result.current.network.load(); void result.current.hooks.load();
+      saves = [result.current.save(), result.current.save()];
+      void result.current.load();
     });
-    expect(result.current.network.saving).toBe(true);
-    expect(result.current.hooks.saving).toBe(true);
-    expect(bridge.GetNetworkSettings).toHaveBeenCalledOnce(); expect(bridge.GetHookSettings).toHaveBeenCalledOnce();
-    expect(bridge.SaveNetworkSettings).toHaveBeenCalledOnce(); expect(bridge.SaveHookSettings).toHaveBeenCalledOnce();
-    await act(async () => { networkSaved.resolve(networkValue); hookSaved.resolve(hookValue); await Promise.all(saves); });
-    expect(result.current.network.saving).toBe(false); expect(result.current.hooks.saving).toBe(false);
+    expect(result.current.saving).toBe(true);
+    expect(getHooks).toHaveBeenCalledOnce();
+    expect(saveHooks).toHaveBeenCalledOnce();
+    await act(async () => { hookSaved.resolve(hookValue); await Promise.all(saves); });
+    expect(result.current.saving).toBe(false);
   });
+
 
   it('completes a confirmed monitor save even when the subsequent refresh fails', async () => {
     const fetchMock = vi.fn<typeof fetch>().mockResolvedValue(response({}));

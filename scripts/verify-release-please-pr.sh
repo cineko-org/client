@@ -8,7 +8,7 @@ fi
 
 base_sha=$1
 head_sha=$2
-allowed='^(\.release-please-manifest\.json|CHANGELOG\.md|VERSION|frontend/package(-lock)?\.json|wails\.json)$'
+allowed='^(\.release-please-manifest\.json|CHANGELOG\.md|VERSION|frontend/package(-lock)?\.json)$'
 
 changed_files=()
 while IFS= read -r path; do
@@ -44,7 +44,6 @@ check_version manifest "$(git show "$head_sha:.release-please-manifest.json" | j
 check_version package "$(git show "$head_sha:frontend/package.json" | jq -er '.version | strings')"
 check_version lock "$(git show "$head_sha:frontend/package-lock.json" | jq -er '.version | strings')"
 check_version lock_root "$(git show "$head_sha:frontend/package-lock.json" | jq -er '.packages[""].version | strings')"
-check_version wails "$(git show "$head_sha:wails.json" | jq -er '.info.productVersion | strings')"
 
 if ! git show "$head_sha:CHANGELOG.md" | grep -F "## [$version]" >/dev/null; then
   echo "CHANGELOG.md does not contain release $version" >&2

@@ -19,46 +19,30 @@ import (
 	"github.com/cineko-org/client/internal/interfaces/webui"
 	"github.com/cineko-org/client/internal/logging"
 	"github.com/cineko-org/client/internal/platform"
-	clientpb "github.com/cineko-org/contracts/v3/gen/go/cineko/client"
 	"github.com/cineko-org/probe/v2/networkcapture"
 )
 
-const updateRequiredExitCode = 75
+// clientVersion is set at build time with -ldflags "-X main.clientVersion=...".
+var clientVersion = "dev"
 
-var errUpdateRequired = errors.New("client update required")
-
-var desktopVersion = "dev"
-
-// clientRuntime carries the wired dependencies into the build-specific
-// front end: the Wails window, or the HTTP listener of the server build.
+// clientRuntime carries the wired dependencies into the HTTP server runtime.
 type clientRuntime struct {
-	app               *DesktopApp
-	server            *webui.Server
-	store             *localstore.Store
-	probe             *embeddedProbe
-	browsers          *browserfactory.Factory
-	dataDir           string
-	startupReadyNonce string
+	app      *DesktopApp
+	server   *webui.Server
+	store    *localstore.Store
+	probe    *embeddedProbe
+	browsers *browserfactory.Factory
+	dataDir  string
 }
 
 func main() {
-	if err := runDesktop(); err != nil {
+	if err := runClient(); err != nil {
 		_, _ = fmt.Fprintf(os.Stderr, "cineko: %v\n", err)
-		os.Exit(desktopExitCode(err))
+		os.Exit(1)
 	}
 }
 
-func desktopExitCode(err error) int {
-	if errors.Is(err, errUpdateRequired) {
-		return updateRequiredExitCode
-	}
-	return 1
-}
-
-func runDesktop() (runErr error) {
-	if bindingMode {
-		return runBindingGeneration()
-	}
+func runClient() (runErr error) {
 	dataDir, err := desktopDataDir()
 	if err != nil {
 		return err
@@ -74,7 +58,7 @@ func runDesktop() (runErr error) {
 		return err
 	}
 	defer finishDesktopRun(&runErr, closeLog)
-	logging.Info(context.Background(), "Client startup", "event", "client.startup", "data_dir", dataDir, "version", desktopVersion, "debug", debugMode)
+	logging.Info(context.Background(), "Client startup", "event", "client.startup", "data_dir", dataDir, "version", clientVersion, "debug", debugMode)
 	networkCapture, err := networkcapture.NewStore(filepath.Join(dataDir, "artifacts", "network"), logging.Logger(), networkcapture.WithDebug(debugMode))
 	if err != nil {
 		return err
@@ -83,14 +67,11 @@ func runDesktop() (runErr error) {
 	defer stopNetworkSummary()
 	restoreNetworkCapture := logging.SetNetworkCapture(networkCapture)
 	defer restoreNetworkCapture()
-	store, launchContext, startupReadyNonce, err := openDesktopStore(context.Background(), dataDir, os.Stdin)
+	store, err := localstore.Open(dataDir)
 	if err != nil {
 		return err
 	}
 	defer func() { runErr = errors.Join(runErr, store.Close()) }()
-	if err := prepareDesktopState(context.Background(), store, launchContext, dataDir); err != nil {
-		return err
-	}
 	browsers, err := browserfactory.NewFromEnvironment(dataDir, networkCapture)
 	if err != nil {
 		return err
@@ -155,18 +136,13 @@ func runDesktop() (runErr error) {
 			fmt.Sprintf("%s 알림을 보내지 못했습니다. 외부 알림 설정을 확인하세요.", failure.Target.GetName()),
 		))
 	})
-	app := newDesktopApp(server, store, browsers, hooks)
+	app := newDesktopApp(server, store, hooks)
 	app.scanner = embeddedProbe.scanner
 	app.setUserID(store.UserID())
 	app.monitor = &desktopMonitorWorker{store: store, server: server, scheduleChanged: scheduleChanged, summary: monitoringSummary, hold: bookingHost.Hold}
-	err = runClientRuntime(clientRuntime{
-		app: app, server: server, store: store, probe: embeddedProbe, browsers: browsers,
-		dataDir: dataDir, startupReadyNonce: startupReadyNonce,
+	return runClientRuntime(clientRuntime{
+		app: app, server: server, store: store, probe: embeddedProbe, browsers: browsers, dataDir: dataDir,
 	})
-	if app.updateNeeded.Load() {
-		return errors.Join(err, errUpdateRequired)
-	}
-	return err
 }
 
 func providerMonitoringBlockReason(capture *networkcapture.Store) string {
@@ -197,21 +173,6 @@ func desktopDebugMode() bool {
 	default:
 		return false
 	}
-}
-
-func prepareDesktopState(
-	ctx context.Context,
-	store *localstore.Store,
-	launchContext *clientpb.LaunchContext,
-	dataDir string,
-) error {
-	if launchContext == nil || launchContext.GetInstallationId() == "" {
-		return errors.New("desktop launch context is required")
-	}
-	_ = ctx
-	_ = store
-	_ = dataDir
-	return nil
 }
 
 func browserTaskForUser(userID string, background bool, purpose webui.AutomationPurpose) browserfactory.Task {

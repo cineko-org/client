@@ -1,5 +1,5 @@
 // Package localserver serves the Cineko UI and its settings bridge over an
-// HTTP listener. The server build uses it in place of the Wails window.
+// HTTP listener.
 package localserver
 
 import (
@@ -22,7 +22,7 @@ const (
 
 var screenSizePattern = regexp.MustCompile(`^[1-9][0-9]{2,4}x[1-9][0-9]{2,4}$`)
 
-// Config is the listener and access configuration of the server build.
+// Config is the listener and access configuration of the server.
 type Config struct {
 	// Listen is the TCP address the UI listens on.
 	Listen string

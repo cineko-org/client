@@ -12,9 +12,8 @@ import { ScheduleView } from '../features/monitors/ui/ScheduleView';
 import { initialMonitorForm } from '../features/monitors/model';
 import { AccountSettingsView } from '../features/settings/ui/AccountSettingsView';
 import { HookSettingsView } from '../features/settings/ui/HookSettingsView';
-import { ProxySettingsView } from '../features/settings/ui/ProxySettingsView';
 import { IconBell } from '@tabler/icons-react';
-import { authenticatedAccount, noop, proxyNetwork, reservations, seatMap } from './fixtures';
+import { authenticatedAccount, noop, reservations, seatMap } from './fixtures';
 import { imaxSeatMapFixture } from './liveSeatMaps';
 
 const meta = { title: 'Client/Components' } satisfies Meta;
@@ -58,12 +57,12 @@ export const EveningSchedule: Story = {
   render: () => <Canvas><Box maw={900}><ScheduleView form={{ ...initialMonitorForm, weekdays: ['4'], earliestTime: '19:00' }} onChange={noop} /></Box></Canvas>,
 };
 
-export const AccountAndProxy: Story = {
-  render: () => <Canvas><Stack maw={760} gap="xl"><AccountSettingsView account={authenticatedAccount} onAuthenticate={noop} /><Divider /><ProxySettingsView available settings={proxyNetwork} form={{ mode: 'proxy', proxyUrls: 'socks5://127.0.0.1:1080', proxyUsername: '', proxyPassword: '' }} loadState="ready" saving={false} onChange={noop} onReload={noop} onSave={noop} /></Stack></Canvas>,
+export const AccountSettings: Story = {
+  render: () => <Canvas><Box maw={760}><AccountSettingsView account={authenticatedAccount} onAuthenticate={noop} /></Box></Canvas>,
 };
 
 export const ExternalNotifications: Story = {
-  render: () => <Canvas><Box maw={760}><HookSettingsView available loadState="ready" saving={false}
+  render: () => <Canvas><Box maw={760}><HookSettingsView loadState="ready" saving={false}
     forms={[{
       id: 'slack', name: '팀 예매 알림', kind: 'slack',
       url: 'https://hooks.slack.com/services/…', secret: '', eventKinds: [], enabled: true,

@@ -23,201 +23,43 @@ jobs:
           config-file: release-please-config.json
           manifest-file: .release-please-manifest.json
 
-  build:
+  image:
     if: needs.release.outputs.created == 'true'
-    needs:
-      - release
-      - browser
-    name: Build ${{ matrix.platform }}
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - platform: darwin-arm64
-            runner: macos-15
-            wails_platform: darwin/arm64
-          - platform: windows-amd64
-            runner: windows-2025
-            wails_platform: windows/amd64
-          - platform: linux-amd64
-            runner: ubuntu-24.04
-            wails_platform: linux/amd64
-    runs-on: ${{ matrix.runner }}
+    needs: release
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
     permissions:
-      contents: read
+      contents: write
+      packages: write
     env:
+      IMAGE: ghcr.io/cineko-org/client
       VERSION: ${{ needs.release.outputs.version }}
     steps:
       - uses: actions/checkout@v7
         with:
           ref: ${{ needs.release.outputs.tag }}
-      - uses: actions/setup-go@v7
+      - uses: docker/setup-buildx-action@v4
+      - uses: docker/login-action@v4
         with:
-          go-version-file: go.mod
-          cache: true
-      - uses: actions/setup-node@v7
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Build and push the server image
+        uses: docker/build-push-action@v7
         with:
-          node-version-file: .nvmrc
-          cache: npm
-          cache-dependency-path: frontend/package-lock.json
-      - name: Configure Ubuntu package mirror
-        if: matrix.platform == 'linux-amd64'
-        shell: bash
-        run: bash scripts/configure-ubuntu-mirror.sh
-      - name: Install Linux build dependencies
-        if: matrix.platform == 'linux-amd64'
-        shell: bash
-        run: |
-          sudo apt-get update
-          sudo apt-get install --yes --no-install-recommends \
-            build-essential file libgtk-3-dev libwebkit2gtk-4.1-dev
-      - name: Install frontend dependencies
-        shell: bash
-        run: |
-          npm install --global npm@12.0.2
-          npm ci --prefix frontend
-      - name: Install Wails
-        shell: bash
-        run: |
-          wails_version="$(go list -m -f '{{.Version}}' github.com/wailsapp/wails/v2)"
-          go install "github.com/wailsapp/wails/v2/cmd/wails@${wails_version}"
-      - name: Build Client
-        shell: bash
-        run: |
-          tags=()
-          if [[ "${{ matrix.platform }}" == "linux-amd64" ]]; then
-            tags=(-tags webkit2_41)
-          fi
-          "$(go env GOPATH)/bin/wails" build \
-            -clean -trimpath -m -nosyncgomod \
-            -platform "${{ matrix.wails_platform }}" \
-            "${tags[@]}" \
-            -ldflags "-s -w -X main.desktopVersion=$VERSION"
-      - name: Sign, notarize, and package macOS Client
-        if: matrix.platform == 'darwin-arm64'
-        shell: bash
-        env:
-          APPLE_DEVELOPER_ID_P12_BASE64: ${{ secrets.APPLE_DEVELOPER_ID_P12_BASE64 }}
-          APPLE_DEVELOPER_ID_P12_PASSWORD: ${{ secrets.APPLE_DEVELOPER_ID_P12_PASSWORD }}
-          APPLE_NOTARY_KEY_P8_BASE64: ${{ secrets.APPLE_NOTARY_KEY_P8_BASE64 }}
-          APPLE_NOTARY_KEY_ID: ${{ secrets.APPLE_NOTARY_KEY_ID }}
-          APPLE_NOTARY_ISSUER_ID: ${{ secrets.APPLE_NOTARY_ISSUER_ID }}
-          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
-          NOTARY_TIMEOUT: 10m
-        run: |
-          scripts/sign-notarize-macos-client.sh \
-            'build/bin/Cineko.app' \
-            "build/release/cineko-client-v${VERSION}-darwin-arm64.zip"
-      - name: Package Windows Client
-        if: matrix.platform == 'windows-amd64'
-        shell: pwsh
-        run: |
-          New-Item -ItemType Directory -Force -Path build/release | Out-Null
-          Compress-Archive -LiteralPath build/bin/Cineko.exe `
-            -DestinationPath "build/release/cineko-client-v${env:VERSION}-windows-amd64.zip"
-      - name: Package Linux Client
-        if: matrix.platform == 'linux-amd64'
-        shell: bash
-        run: |
-          mkdir -p build/release
-          tar -czf "build/release/cineko-client-v${VERSION}-linux-amd64.tar.gz" \
-            -C build/bin Cineko
-      - uses: actions/upload-artifact@v7
-        with:
-          name: client-${{ matrix.platform }}
-          path: build/release/cineko-client-v${{ needs.release.outputs.version }}-*
-          if-no-files-found: error
-          compression-level: 0
-
-  publish:
-    if: needs.release.outputs.created == 'true'
-    needs:
-      - release
-      - build
-      - browser
-    runs-on: ubuntu-24.04
-    permissions:
-      contents: write
-    env:
-      CINEKO_MINIMUM_LAUNCHER_VERSION: 1.5.0
-      CINEKO_BROWSER_REVISION: ${{ needs.browser.outputs.revision }}
-      CINEKO_PLAYWRIGHT_VERSION: ${{ needs.browser.outputs.playwright_version }}
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          ref: ${{ needs.release.outputs.tag }}
-      - uses: actions/setup-go@v7
-        with:
-          go-version-file: go.mod
-          cache: true
-      - uses: actions/download-artifact@v8
-        with:
-          pattern: client-*
-          path: release-assets
-          merge-multiple: true
-      - uses: actions/download-artifact@v8
-        with:
-          name: browser-release-set
-          path: release-assets/browser
-      - name: Require an unpublished draft release
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          test "$(gh release view '${{ needs.release.outputs.tag }}' \
-            --repo '${{ github.repository }}' \
-            --json isDraft \
-            --jq .isDraft)" = true
-      - name: Create checksums
-        working-directory: release-assets
-        run: sha256sum cineko-client-* > SHA256SUMS
-      - name: Download the immutable Playwright runtime
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          mkdir -p release-assets/playwright
-          gh release download "playwright-v${CINEKO_PLAYWRIGHT_VERSION}" \
-            --repo "$GITHUB_REPOSITORY" \
-            --pattern "cineko-playwright-${CINEKO_PLAYWRIGHT_VERSION}-*" \
-            --dir release-assets/playwright
-      - name: Generate GitHub Client and Playwright metadata
-        env:
-          GH_TOKEN: ${{ github.token }}
-          VERSION: ${{ needs.release.outputs.version }}
-        run: |
-          client_published_at="$(git show -s --format=%cI HEAD)"
-          export CINEKO_CLIENT_RELEASE_BASE="https://github.com/${GITHUB_REPOSITORY}/releases/download/v${VERSION}"
-          export CINEKO_RELEASE_METADATA_DIR=release-assets
-          export CINEKO_RELEASE_PAYLOAD_OUT=release-assets/client-release-set.json
-          scripts/register-client-release.sh "$VERSION" "$client_published_at" release-assets
-
-          playwright_published_at="$(gh release view "playwright-v${CINEKO_PLAYWRIGHT_VERSION}" \
-            --repo "$GITHUB_REPOSITORY" --json publishedAt --jq .publishedAt)"
-          export CINEKO_PLAYWRIGHT_RELEASE_BASE="https://github.com/${GITHUB_REPOSITORY}/releases/download/playwright-v${CINEKO_PLAYWRIGHT_VERSION}"
-          export CINEKO_RELEASE_METADATA_DIR=release-assets/playwright
-          export CINEKO_RELEASE_PAYLOAD_OUT=release-assets/playwright/playwright-release-set.json
-          scripts/register-playwright-release.sh \
-            "$CINEKO_PLAYWRIGHT_VERSION" "$playwright_published_at" release-assets/playwright
-      - name: Generate compatible Client runtime manifests
-        run: |
-          scripts/publish-runtime-channel.sh \
-            release-assets/client-release-set.json \
-            release-assets/browser/browser-release-set.json \
-            release-assets/playwright/playwright-release-set.json \
-            release-assets
-      - name: Attach portable Clients
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: >-
-          gh release upload
-          "${{ needs.release.outputs.tag }}"
-          release-assets/cineko-client-*
-          release-assets/SHA256SUMS
-          release-assets/client-release-set.json
-          release-assets/runtime-darwin-arm64.json
-          release-assets/runtime-linux-amd64.json
-          release-assets/runtime-windows-amd64.json
-          --repo "${{ github.repository }}"
-      - name: Publish the complete Client release
+          context: .
+          platforms: linux/amd64
+          push: true
+          build-args: VERSION=${{ env.VERSION }}
+          tags: |
+            ${{ env.IMAGE }}:${{ env.VERSION }}
+            ${{ env.IMAGE }}:latest
+          labels: |
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.version=${{ env.VERSION }}
+      # Release Please creates the release as a draft; it goes public once
+      # its image is in the registry.
+      - name: Publish the release
         env:
           GH_TOKEN: ${{ github.token }}
         run: >-
@@ -226,21 +68,3 @@ jobs:
           --repo "${{ github.repository }}"
           --draft=false
           --latest
-
-  playwright:
-    if: needs.release.outputs.created == 'true'
-    needs: release
-    uses: ./.github/workflows/playwright-release.yml
-    with:
-      source_ref: ${{ needs.release.outputs.tag }}
-    secrets: inherit
-
-  browser:
-    if: needs.release.outputs.created == 'true'
-    needs:
-      - release
-      - playwright
-    uses: ./.github/workflows/browser-release.yml
-    with:
-      source_ref: ${{ needs.release.outputs.tag }}
-    secrets: inherit

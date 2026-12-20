@@ -109,7 +109,7 @@ export function useApplicationState(notify: Notify, loadNotices: (userId: string
     const generation = lifecycle.current;
     setConnection((current) => ({ ...current, retrying: current.status !== 'loading' }));
     try {
-      const activeUserId = bridge ? await bridge.GetUserID() : 'local-user';
+      const activeUserId = await bridge.GetUserID();
       userIdRef.current = activeUserId;
       // Initialize the existing account check, but never keep a second UI
       // account state. All displays use the combined runtime snapshot.

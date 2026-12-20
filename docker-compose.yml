@@ -1,8 +1,8 @@
 # Cineko as a local server. Open http://localhost:8787 after `docker compose up -d`.
 #
 # The schedule scanner reaches CGV only through Soxy and stays off until Soxy
-# is configured. The login, seat, and payment browser connects directly, as in
-# the desktop app. Enter the Soxy address and token on the Settings page, or
+# is configured. The login, seat, and payment browser connects directly by
+# default. Enter the Soxy address and token on the Settings page, or
 # set CINEKO_SOXY_URL in .env and put the token in ./secrets/soxy_api_token.
 
 services:

@@ -1,6 +1,6 @@
 import type { SettingsBridge } from './desktop';
 
-/** How the booking browser reaches CGV in the server build. */
+/** How the booking browser reaches CGV. */
 export type BookingEgress = 'soxy' | 'direct' | 'blocked';
 
 export interface ServerInfo {
@@ -14,12 +14,6 @@ export interface ServerInfo {
 export const browserViewPath = '/browser/';
 
 const bookingEgressValues: ReadonlySet<string> = new Set(['soxy', 'direct', 'blocked']);
-
-/** The server build marks its page because it has no Wails bridge to detect. */
-export function isServerRuntime(): boolean {
-	return typeof document !== 'undefined'
-		&& document.querySelector<HTMLMetaElement>('meta[name="cineko-runtime"]')?.content === 'server';
-}
 
 /** What signing in again needs from the page; window provides it. */
 export interface SignInHost {
@@ -38,7 +32,6 @@ const signInReloadPause = 60_000;
  * in again, without a prompt while the account is still signed in.
  */
 export function installSignInRecovery(host: SignInHost, now: () => number = Date.now): void {
-	if (!isServerRuntime()) return;
 	const original = host.fetch.bind(host);
 	host.fetch = async (input, init) => {
 		const response = await original(input, init);
@@ -99,9 +92,9 @@ const bridge: SettingsBridge = {
 	SaveHookSettings: (input) => save('/api/server/settings/hooks', input),
 };
 
-/** Reaches the settings the desktop build binds through Wails over HTTP. */
-export function serverBridge(): SettingsBridge | null {
-	return isServerRuntime() ? bridge : null;
+/** Reaches the server's settings over HTTP. */
+export function serverBridge(): SettingsBridge {
+	return bridge;
 }
 
 export async function readServerInfo(): Promise<ServerInfo> {

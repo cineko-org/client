@@ -1,5 +1,3 @@
-//go:build server
-
 package main
 
 import (
@@ -21,10 +19,6 @@ var errServerStopped = errors.New("client runtime stopped itself")
 
 // displayRestoreTimeout bounds one change of the display size.
 const displayRestoreTimeout = 5 * time.Second
-
-func runBindingGeneration() error {
-	return errors.New("the server build has no Wails bindings to generate")
-}
 
 // runClientRuntime serves the UI over HTTP until the process is signalled or
 // a supervised component fails.
@@ -63,7 +57,7 @@ func runClientRuntime(deps clientRuntime) error {
 		Application: deps.server.ServerHandler(), Bridge: deps.app, Changes: changes,
 		AllowedHosts: config.AllowedHosts, BrowserView: config.BrowserView, BrowserViewers: viewers,
 		Info: func() localserver.Info {
-			return localserver.Info{Version: desktopVersion, BookingEgress: bookingEgress.State()}
+			return localserver.Info{Version: clientVersion, BookingEgress: bookingEgress.State()}
 		},
 		ScannerSettingsSaved: func(requestContext context.Context) {
 			state, err := bookingEgress.Apply(requestContext)
@@ -77,7 +71,6 @@ func runClientRuntime(deps clientRuntime) error {
 	if err != nil {
 		return err
 	}
-	deps.app.managedEgress = true
 	deps.app.startup(ctx, changes.Emit, quit)
 	go superviseEmbeddedProbe(ctx, deps.probe, func(error) {
 		deps.server.RecordLocalSystemEvent(desktopErrorEvent(deps.store.UserID(), "probe.runtime_failed",

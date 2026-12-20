@@ -7,7 +7,6 @@ import {
 import type { SettingsLoadState } from '../model';
 
 interface HookSettingsViewProps {
-  available: boolean;
   forms: HookTargetForm[];
   loadState: SettingsLoadState;
   saving: boolean;
@@ -38,9 +37,9 @@ const destinationGuides = {
 } as const;
 
 export function HookSettingsView({
-  available, forms, loadState, saving, onAdd, onReload, onChange, onRemove, onSave,
+  forms, loadState, saving, onAdd, onReload, onChange, onRemove, onSave,
 }: HookSettingsViewProps) {
-  const editable = available && loadState === 'ready' && !saving;
+  const editable = loadState === 'ready' && !saving;
   return (
     <Stack gap="md">
       <Group justify="space-between">

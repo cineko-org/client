@@ -7,8 +7,8 @@ import (
 	"strings"
 )
 
-// ClientEvent is the structured warning/error contract shared by the Wails
-// bridge and the local Web UI endpoint.
+// ClientEvent is the structured warning/error contract of the local Web UI
+// endpoint.
 type ClientEvent struct {
 	Level     string         `json:"level"`
 	Event     string         `json:"event"`

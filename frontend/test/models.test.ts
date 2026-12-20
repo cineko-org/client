@@ -2,9 +2,9 @@ import { create } from '@bufbuild/protobuf';
 import { describe, expect, it } from 'vitest';
 import {
 	LocalTimeSchema, MonitorPaymentUnknownSchema, MonitorPendingSchema, MonitorSchema, MonitorStateSchema, MonitorTriggeredSchema,
-	MovieSchema, PresetSchema, ProxyNetworkSchema, NetworkSettingsSchema,
+	MovieSchema, PresetSchema,
 	ReservationBookedSchema, ReservationCancelledSchema, ReservationPreparedSchema, ReservationSchema, SeatPreferenceSchema, TheaterSchema, WebhookTargetSchema,
-	DirectNetworkSchema, type Theater,
+	type Theater,
 } from '../src/api/proto';
 import { emptyAppState } from '../src/features/application/model';
 import {
@@ -22,7 +22,6 @@ import {
 		catalogRegions, catalogTheaters, formFromPreset, initialPresetForm,
 	presetSaveRequest, presetSummary, seatPresentation,
 } from '../src/features/presets/model';
-import { networkForm, networkSettingsInput, networkUsageDescription } from '../src/features/settings/model';
 import { hookForms, hookSettingsInput, selectAllHookEvents, toggleHookEvent } from '../src/features/settings/hookModel';
 import { reservationPhase, reservationReference, reservationStatusColor, reservationStatusLabel } from '../src/features/reservations/model';
 import { monitorStatus } from '../src/api/resources';
@@ -213,21 +212,7 @@ describe('notification model', () => {
 	});
 });
 
-describe('network settings model', () => {
-	it('maps settings and trims desktop input', () => {
-		expect(networkForm()).toEqual({ mode: 'direct', proxyUrls: '', proxyUsername: '', proxyPassword: '' });
-		const stored = create(NetworkSettingsSchema, { mode: { case: 'proxy', value: create(ProxyNetworkSchema, { urls: ['socks5://one:1'], username: 'user', password: 'stored' }) } });
-		expect(networkForm(stored)).toEqual({ mode: 'proxy', proxyUrls: 'socks5://one:1', proxyUsername: 'user', proxyPassword: '' });
-		const input = networkSettingsInput({ mode: 'proxy', proxyUrls: ' socks5://one:1\nhttps://two:2 ', proxyUsername: ' user ', proxyPassword: ' pass ' });
-		expect(input.mode.case).toBe('proxy');
-		if (input.mode.case !== 'proxy') throw new Error('expected proxy network mode');
-		expect(input.mode.value).toMatchObject({ urls: ['socks5://one:1', 'https://two:2'], username: 'user', password: ' pass ' });
-		expect(networkSettingsInput(networkForm()).mode.case).toBe('direct');
-		expect(networkUsageDescription()).toBe('사용 안 함');
-		expect(networkUsageDescription(create(NetworkSettingsSchema, { mode: { case: 'direct', value: create(DirectNetworkSchema) } }))).toBe('사용 안 함');
-		expect(networkUsageDescription(create(NetworkSettingsSchema, { mode: { case: 'proxy', value: create(ProxyNetworkSchema) } }))).toBe('0개 표준 프록시');
-		expect(networkUsageDescription(stored)).toBe('1개 표준 프록시');
-	});
+describe('hook settings model', () => {
 	it('maps hook secrets and filters without exposing stored values', () => {
 		const forms = hookForms([create(WebhookTargetSchema, {
 			id: 'one', name: 'Discord', url: 'https://discord.com/api/webhooks/1/token', secret: '', hasSecret: true, eventKinds: ['monitor.completed'], enabled: true,

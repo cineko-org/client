@@ -12,7 +12,7 @@ beforeEach(() => {
   })));
   vi.stubGlobal('ResizeObserver', class { observe() {} unobserve() {} disconnect() {} });
 });
-afterEach(() => { cleanup(); vi.useRealTimers(); vi.unstubAllGlobals(); delete window.go; delete window.runtime; });
+afterEach(() => { cleanup(); vi.useRealTimers(); vi.unstubAllGlobals(); });
 
 const response = (value: unknown) => new Response(JSON.stringify(value), { headers: { 'Content-Type': 'application/json' } });
 const checking = { state: 'checking', reason: 'CGV 로그인 상태를 확인하고 있습니다.', account: { checking: {} }, tasks: { tasks: [] } };
@@ -20,6 +20,8 @@ const ready = { state: 'ready', reason: '', account: { authenticated: {} }, task
 
 function localResponse(input: RequestInfo | URL): Response {
   const path = String(input);
+  if (path === '/api/server/user') return response({ userId: 'local-user' });
+  if (path === '/api/server/info') return response({ version: 'dev', bookingEgress: 'direct', browserView: true });
   if (path.startsWith('/api/state')) return response({ userId: 'local-user', resources: [] });
   if (path === '/api/account') return response({ checking: {} });
   if (path.startsWith('/api/events')) return response({ resources: [] });

@@ -9,7 +9,6 @@ import { useMonitors } from '../features/monitors/useMonitors';
 import { monitorPresentation, runtimeCanStart } from '../features/monitors/runtime';
 import { usePresets } from '../features/presets/usePresets';
 import { useReservations } from '../features/reservations/useReservations';
-import { useNetworkSettings } from '../features/settings/useNetworkSettings';
 import { useHookSettings } from '../features/settings/useHookSettings';
 import { MonitorEditorPage } from './pages/MonitorEditorPage';
 import { MonitorsPage } from './pages/MonitorsPage';
@@ -27,7 +26,6 @@ interface AppRoutesProps {
   monitors: ReturnType<typeof useMonitors>;
   presets: ReturnType<typeof usePresets>;
   reservations: ReturnType<typeof useReservations>;
-  network: ReturnType<typeof useNetworkSettings>;
   hooks: ReturnType<typeof useHookSettings>;
   serverRuntime: ReturnType<typeof useServerRuntime>;
   onNavigate: (route: Route) => void;
@@ -36,7 +34,7 @@ interface AppRoutesProps {
 }
 
 export function AppRoutes({
-  route, application, monitors, presets, reservations, network, hooks, serverRuntime,
+  route, application, monitors, presets, reservations, hooks, serverRuntime,
   onNavigate, onMonitors, onPresets,
 }: AppRoutesProps) {
   const monitoringRuntime = application.runtime;
@@ -160,26 +158,17 @@ export function AppRoutes({
     case 'settings':
       return (
         <SettingsPage
-          available={network.bridgeAvailable}
-          settings={network.settings}
           account={monitoringRuntime.account}
-          form={network.form}
-          loadState={network.loadState}
-          saving={network.saving}
-          onChange={network.setForm}
-          onReload={() => void network.load()}
-          onSave={() => void network.save()}
           onAuthenticate={() => {
             // The login window opens on the server, so show its screen with the same click.
             serverRuntime.openBrowserView?.();
             void application.openAuthentication();
           }}
-          serverRuntime={serverRuntime.active ? {
+          serverRuntime={{
             bookingEgress: serverRuntime.bookingEgress,
             onOpenBrowserView: serverRuntime.openBrowserView,
             onSoxySaved: () => void serverRuntime.reload(),
-          } : undefined}
-          hookAvailable={hooks.available}
+          }}
           hookForms={hooks.forms}
           hookLoadState={hooks.loadState}
           hookSaving={hooks.saving}

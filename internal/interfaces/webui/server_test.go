@@ -577,14 +577,13 @@ func TestSecurityHeadersBindMantineStylesToDocumentNonce(t *testing.T) {
 	}
 }
 
-func TestServerHandlerServesTheUIWithTheServerRuntimeMarker(t *testing.T) {
+func TestServerHandlerServesTheUI(t *testing.T) {
 	t.Parallel()
 
-	const marker = `<meta name="cineko-runtime" content="server">`
 	handler := (&Server{}).ServerHandler()
 	page := httptest.NewRecorder()
 	handler.ServeHTTP(page, httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/", nil))
-	if page.Code != http.StatusOK || !strings.Contains(page.Body.String(), marker+"\n</head>") {
+	if page.Code != http.StatusOK || !strings.Contains(page.Body.String(), `<div id="root"></div>`) {
 		t.Fatalf("server page = %d, body = %s", page.Code, page.Body.String())
 	}
 	nonce := applicationStyleNonce(t, page.Body.String())
@@ -596,12 +595,6 @@ func TestServerHandlerServesTheUIWithTheServerRuntimeMarker(t *testing.T) {
 	handler.ServeHTTP(script, httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/app.js", nil))
 	if script.Code != http.StatusOK || script.Body.Len() == 0 || script.Header().Get("X-Content-Type-Options") != "nosniff" {
 		t.Fatalf("server asset = %d, %d bytes", script.Code, script.Body.Len())
-	}
-
-	desktop := httptest.NewRecorder()
-	SecurityHeaders(http.NotFoundHandler()).ServeHTTP(desktop, httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/", nil))
-	if strings.Contains(desktop.Body.String(), "cineko-runtime") {
-		t.Fatal("desktop page carries the server runtime marker")
 	}
 }
 
@@ -648,7 +641,7 @@ func TestEmbeddedUIContainsMantineApplication(t *testing.T) {
 		}
 	}
 	script, _ := assets.ReadFile("assets/app.js")
-	for _, contract := range []string{"SaveNetworkSettings", "예매 찾기", "Pretendard Variable"} {
+	for _, contract := range []string{"/api/server/settings/hooks", "예매 찾기", "Pretendard Variable"} {
 		if !strings.Contains(string(script), contract) {
 			t.Fatalf("embedded app bundle is missing %s contract", contract)
 		}

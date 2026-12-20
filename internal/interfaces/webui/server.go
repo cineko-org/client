@@ -523,19 +523,13 @@ func (server *Server) HasActiveTasks() bool {
 	return false
 }
 
-// DesktopHandler serves only dynamic API requests inside the Wails asset
-// server. It does not open a TCP listener.
-func (server *Server) DesktopHandler() http.Handler {
-	return logging.HTTPMiddleware(SecurityHeaders(server.apiRoutes()))
-}
-
-// ServerHandler serves the API and the embedded UI over plain HTTP for the
-// server build. It opens no listener and applies no access rule of its own;
-// the caller guards the listener it attaches this handler to.
+// ServerHandler serves the API and the embedded UI over plain HTTP. It opens
+// no listener and applies no access rule of its own; the caller guards the
+// listener it attaches this handler to.
 func (server *Server) ServerHandler() http.Handler {
 	mux := server.apiRoutes()
 	mux.Handle("GET /", http.FileServer(http.FS(Assets())))
-	return logging.HTTPMiddleware(securityHeaders(serverRuntimeMarker, mux))
+	return logging.HTTPMiddleware(SecurityHeaders(mux))
 }
 
 func Assets() fs.FS {
@@ -565,10 +559,6 @@ func (server *Server) secure(next http.Handler) http.Handler {
 }
 
 func SecurityHeaders(next http.Handler) http.Handler {
-	return securityHeaders("", next)
-}
-
-func securityHeaders(runtimeMarker string, next http.Handler) http.Handler {
 	return http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
 		writer.Header().Set("X-Content-Type-Options", "nosniff")
 		writer.Header().Set("X-Frame-Options", "DENY")
@@ -583,7 +573,7 @@ func securityHeaders(runtimeMarker string, next http.Handler) http.Handler {
 				return
 			}
 			writer.Header().Set("Content-Security-Policy", contentSecurityPolicy(styleNonce))
-			serveApplicationPage(writer, styleNonce, runtimeMarker)
+			serveApplicationPage(writer, styleNonce)
 			return
 		}
 		writer.Header().Set("Content-Security-Policy", contentSecurityPolicy(""))
@@ -592,10 +582,6 @@ func securityHeaders(runtimeMarker string, next http.Handler) http.Handler {
 }
 
 const styleNoncePlaceholder = "__CINEKO_STYLE_NONCE__"
-
-// serverRuntimeMarker tells the UI to reach settings over HTTP, because the
-// server build has no Wails bridge in the page.
-const serverRuntimeMarker = `<meta name="cineko-runtime" content="server">`
 
 // newStyleNonce creates the per-document nonce used by Mantine style tags.
 func newStyleNonce() (string, error) {
@@ -617,8 +603,8 @@ func contentSecurityPolicy(styleNonce string) string {
 }
 
 // serveApplicationPage binds the document CSP nonce to Mantine's generated
-// styles and adds the runtime marker, when there is one, to the document head.
-func serveApplicationPage(writer http.ResponseWriter, styleNonce, runtimeMarker string) {
+// styles.
+func serveApplicationPage(writer http.ResponseWriter, styleNonce string) {
 	page, err := assets.ReadFile("assets/index.html")
 	if err != nil {
 		http.Error(writer, "cannot load application", http.StatusInternalServerError)
@@ -630,9 +616,6 @@ func serveApplicationPage(writer http.ResponseWriter, styleNonce, runtimeMarker 
 		return
 	}
 	page = bytes.ReplaceAll(page, placeholder, []byte(styleNonce))
-	if runtimeMarker != "" {
-		page = bytes.Replace(page, []byte("</head>"), []byte("  "+runtimeMarker+"\n</head>"), 1)
-	}
 	writer.Header().Set("Content-Type", "text/html; charset=utf-8")
 	writer.Header().Set("Cache-Control", "no-store")
 	writer.WriteHeader(http.StatusOK)
