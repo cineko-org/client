@@ -28,13 +28,15 @@ interface AppRoutesProps {
   reservations: ReturnType<typeof useReservations>;
   hooks: ReturnType<typeof useHookSettings>;
   serverRuntime: ReturnType<typeof useServerRuntime>;
+  /** Whether the signed-in person sees operator-only pages and sections. */
+  operator: boolean;
   onNavigate: (route: Route) => void;
   onMonitors: () => void;
   onPresets: () => void;
 }
 
 export function AppRoutes({
-  route, application, monitors, presets, reservations, hooks, serverRuntime,
+  route, application, monitors, presets, reservations, hooks, serverRuntime, operator,
   onNavigate, onMonitors, onPresets,
 }: AppRoutesProps) {
   const monitoringRuntime = application.runtime;
@@ -54,9 +56,10 @@ export function AppRoutes({
 
   switch (route.name) {
 	case 'operations':
-		return <OperationsPage />;
+		// The router shows home to others; this keeps the logs out even if it did not.
+		return operator ? <OperationsPage /> : null;
     case 'openings':
-      return <OpeningsPage catalog={catalog} presets={presets.presets} />;
+      return <OpeningsPage catalog={catalog} presets={presets.presets} operator={operator} />;
     case 'monitors':
       return (
         <MonitorsPage
@@ -169,6 +172,7 @@ export function AppRoutes({
             onOpenBrowserView: serverRuntime.openBrowserView,
             onSoxySaved: () => void serverRuntime.reload(),
           }}
+          operator={operator}
           hookForms={hooks.forms}
           hookLoadState={hooks.loadState}
           hookSaving={hooks.saving}

@@ -13,12 +13,10 @@ import (
 	"github.com/cineko-org/client/internal/adapters/browserfactory"
 	"github.com/cineko-org/client/internal/adapters/cgv"
 	"github.com/cineko-org/client/internal/adapters/egress"
-	"github.com/cineko-org/client/internal/adapters/eventhook"
 	localstore "github.com/cineko-org/client/internal/adapters/storage/local"
 	"github.com/cineko-org/client/internal/booking"
 	"github.com/cineko-org/client/internal/interfaces/webui"
 	"github.com/cineko-org/client/internal/logging"
-	"github.com/cineko-org/client/internal/platform"
 	"github.com/cineko-org/probe/v2/networkcapture"
 )
 
@@ -27,12 +25,14 @@ var clientVersion = "dev"
 
 // clientRuntime carries the wired dependencies into the HTTP server runtime.
 type clientRuntime struct {
-	app      *DesktopApp
-	server   *webui.Server
+	shared   sharedRuntime
+	scanner  *DesktopApp
 	store    *localstore.Store
 	probe    *embeddedProbe
 	browsers *browserfactory.Factory
 	dataDir  string
+	// scheduleChanged carries the scanner's news to the monitor workers.
+	scheduleChanged <-chan struct{}
 }
 
 func main() {
@@ -77,11 +77,7 @@ func runClient() (runErr error) {
 		return err
 	}
 	defer browsers.Close()
-	warmPool, err := newWarmBookingPool(context.Background(), browsers, store.UserID())
-	if err != nil {
-		return err
-	}
-	defer func() { runErr = errors.Join(runErr, warmPool.Close()) }()
+	migrateLegacyData(context.Background(), store, browsers, os.Getenv(legacyUserVariable))
 	scheduleChanged := make(chan struct{}, 1)
 	monitoringSummary := newMonitoringSummary(time.Now())
 	stopMonitoringSummary := monitoringSummary.start(5 * time.Minute)
@@ -92,57 +88,46 @@ func runClient() (runErr error) {
 		return err
 	}
 	defer func() { runErr = errors.Join(runErr, embeddedProbe.Close()) }()
-	bookingHost := newBookingAutomationHost(warmPool, embeddedProbe)
-	defer bookingHost.Close()
-	hooks := eventhook.New(nil)
-	defer hooks.Close()
-
-	server, err := webui.New(webui.Dependencies{
-		ScannerStatus: embeddedProbe.ScanStatus,
-		Repository:    store,
-		Factory:       newAutomationFactory(browsers, bookingHost, embeddedProbe, store.UserID()),
-		IDs:           platform.IDGenerator{}, Clock: platform.Clock{}, Waiter: platform.Waiter{}, Events: hooks,
-		UserID: store.UserID(), PosterCacheDir: filepath.Join(dataDir, "posters"),
-		OpeningReport:     openings.Report,
-		SetSurveyTheaters: surveyTheaterSetter(openings, store),
-		LogPath:           filepath.Join(dataDir, "client.log"),
-		NetworkCaptureDir: networkCapture.Root(),
-		NetworkStatistics: networkCapture.SessionStatistics,
-		ClearLogs: func(context.Context) error {
-			if err := networkCapture.Clear(); err != nil {
-				return err
-			}
-			return logJournal.Clear()
-		},
-		BookingDemandChanged: func(active bool) {
-			bookingHost.SetDemand(active)
-		},
-		BookingCapacityAvailable: bookingHost.CanAccept,
-		MonitoringChanged:        embeddedProbe.CancelMonitorScan,
-		MonitoringBlockReason: func() string {
-			return providerMonitoringBlockReason(networkCapture)
-		},
-	})
-	if err != nil {
-		return err
-	}
-	warmPool.SetReadyNotifier(server.NotifyBookingCapacityChanged)
-	warmPool.SetStartupFailureNotifier(func(err error) {
-		server.NotifyBookingPreparationFailed(err, errors.Is(err, cgv.ErrAuthenticationRequired) || errors.Is(err, cgv.ErrAuthenticationUnverified))
-	})
-	hooks.SetFailureHandler(func(failure eventhook.Failure) {
-		server.RecordLocalSystemEvent(desktopErrorEvent(
-			store.UserID(), "hook.delivery_failed",
-			fmt.Sprintf("%s 알림을 보내지 못했습니다. 외부 알림 설정을 확인하세요.", failure.Target.GetName()),
-		))
-	})
-	app := newDesktopApp(server, store, hooks)
-	app.scanner = embeddedProbe.scanner
-	app.setUserID(store.UserID())
-	app.monitor = &desktopMonitorWorker{store: store, server: server, scheduleChanged: scheduleChanged, summary: monitoringSummary, hold: bookingHost.Hold}
+	scannerApp := newDesktopApp(nil, nil)
+	scannerApp.scanner = embeddedProbe.scanner
 	return runClientRuntime(clientRuntime{
-		app: app, server: server, store: store, probe: embeddedProbe, browsers: browsers, dataDir: dataDir,
+		shared: sharedRuntime{
+			store: store, browsers: browsers, probe: embeddedProbe, summary: monitoringSummary,
+			tabs: newBookingTabBudget(bookingTabLimit()), tabsPerUser: bookingTabsPerUser(),
+			dataDir: dataDir, networkCapture: networkCapture, logJournal: logJournal, openings: openings,
+		},
+		scanner: scannerApp, store: store, probe: embeddedProbe, browsers: browsers, dataDir: dataDir,
+		scheduleChanged: scheduleChanged,
 	})
+}
+
+// legacyUserVariable names the person who inherits the data of a
+// single-user Cineko.
+const legacyUserVariable = "CINEKO_LEGACY_USER"
+
+// migrateLegacyData gives the records, settings, and CGV browser profile of
+// a single-user Cineko to subject. Without a subject they stay where they
+// are, and nobody sees them. Every step does nothing the second time.
+func migrateLegacyData(ctx context.Context, store *localstore.Store, browsers *browserfactory.Factory, subject string) {
+	subject = strings.TrimSpace(subject)
+	if subject == "" {
+		return
+	}
+	result, err := store.MigrateLegacyOwner(ctx, subject)
+	if err != nil {
+		logging.ErrorUnexpected(ctx, "client.legacy_data.migration.failed", "startup", "migrate_legacy_data",
+			"single-user records belong to the named person", "records stay with the legacy owner", err)
+		return
+	}
+	profileMoved, err := browsers.MigrateSessionProfile(localstore.LegacyUserID, subject)
+	if err != nil {
+		logging.ErrorUnexpected(ctx, "client.legacy_data.migration.failed", "startup", "migrate_legacy_profile",
+			"the CGV login of the single-user profile belongs to the named person", "profile stays with the legacy owner", err)
+	}
+	if result.Records > 0 || result.Settings || profileMoved {
+		logging.Info(ctx, "Single-user data moved to its person", "event", "client.legacy_data.migrated",
+			"user_hash", userHash(subject), "records", result.Records, "settings", result.Settings, "browser_profile", profileMoved)
+	}
 }
 
 func providerMonitoringBlockReason(capture *networkcapture.Store) string {
@@ -175,11 +160,12 @@ func desktopDebugMode() bool {
 	}
 }
 
-func browserTaskForUser(userID string, background bool, purpose webui.AutomationPurpose) browserfactory.Task {
-	task := browserfactory.Task{Purpose: egress.PurposeSession, SessionKey: userID, Headless: background}
+func browserTaskForUser(userID string, background bool, purpose webui.AutomationPurpose, screen browserfactory.Display) browserfactory.Task {
+	task := browserfactory.Task{Purpose: egress.PurposeSession, SessionKey: userID, Headless: background, Display: screen}
 	if purpose == webui.AutomationScan {
 		task.Purpose = egress.PurposeScan
 		task.SessionKey = ""
+		task.Display = nil
 	}
 	return task
 }
@@ -188,13 +174,14 @@ func newWarmBookingPool(
 	ctx context.Context,
 	factory *browserfactory.Factory,
 	userID string,
+	screen browserfactory.Display,
 ) (*booking.Pool, error) {
 	if factory == nil || userID == "" {
 		return nil, errors.New("warm booking pool dependencies are incomplete")
 	}
 	return factory.NewWarmBookingPool(
 		ctx,
-		browserfactory.Task{Purpose: egress.PurposeSession, SessionKey: userID},
+		browserfactory.Task{Purpose: egress.PurposeSession, SessionKey: userID, Display: screen},
 		func(ctx context.Context, adapter *cgv.Adapter) error {
 			authenticated, err := adapter.IsAuthenticated(ctx)
 			if err != nil {
@@ -216,10 +203,11 @@ func newAutomationFactory(
 	bookingHost *bookingAutomationHost,
 	probe *embeddedProbe,
 	userID string,
+	screen browserfactory.Display,
 ) webui.AutomationFactory {
 	return func(ctx context.Context, background bool, purpose webui.AutomationPurpose, sessionKey string) (webui.Automation, error) {
 		open := func() (webui.Automation, error) {
-			return factory.Open(ctx, browserTaskForUser(userID, background, purpose))
+			return factory.Open(ctx, browserTaskForUser(userID, background, purpose, screen))
 		}
 		if purpose == webui.AutomationCancellation {
 			return probe.OpenBooking(open)

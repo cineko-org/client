@@ -632,10 +632,9 @@ func sameOrigin(request *http.Request) bool {
 }
 
 func (server *Server) state(writer http.ResponseWriter, request *http.Request) {
-	userID := strings.TrimSpace(request.URL.Query().Get("user"))
-	if userID == "" {
-		userID = "local-user"
-	}
+	// The state is the signed-in person's; a ?user= the page still sends
+	// does not choose somebody else.
+	userID := server.userID
 	ctx := request.Context()
 	catalog, err := server.repository.GetCatalog(ctx)
 	if err != nil {

@@ -11,6 +11,7 @@ import {
 	IconActivityHeartbeat,
   IconRadar,
   IconSettings,
+  IconUserCircle,
 } from '@tabler/icons-react';
 import { IconAction, SecondaryButton } from '../../../components/core/Actions';
 import { StatusIndicator, type IndicatorState } from '../../../components/core/StatusIndicator';
@@ -28,6 +29,10 @@ export interface AppShellViewProps {
   connection: ApplicationConnection;
 	account: WebUIAccountState;
   soxyStatus: IndicatorState;
+  /** The signed-in person's name; empty until the server has answered. */
+  userName: string;
+  /** Operators also see the operations section. */
+  operator: boolean;
   unreadNotices: number;
   feedback: ShellFeedback | null;
   children: ReactNode;
@@ -49,20 +54,26 @@ const navigation = [
   { section: 'monitors', label: '예매 찾기', icon: IconRadar },
   { section: 'presets', label: '좌석 프리셋', icon: IconBookmark },
   { section: 'openings', label: '오픈 통계', icon: IconChartBar },
-	{ section: 'operations', label: '관제', icon: IconActivityHeartbeat },
+	{ section: 'operations', label: '관제', icon: IconActivityHeartbeat, operatorOnly: true },
 ] as const;
+
+/** The destinations this person may open; operations is for operators only. */
+function visibleNavigation(operator: boolean) {
+  return navigation.filter((item) => operator || !('operatorOnly' in item));
+}
 
 interface ShellNavigationProps {
   activeSection: MainSection | null;
   collapsed: boolean;
+  operator: boolean;
   onNavigate: (section: MainSection) => void;
 }
 
 /** Renders the same navigation contract for expanded and icon-only sidebars. */
-function ShellNavigation({ activeSection, collapsed, onNavigate }: ShellNavigationProps) {
+function ShellNavigation({ activeSection, collapsed, operator, onNavigate }: ShellNavigationProps) {
   return (
     <Stack gap={4} align={collapsed ? 'center' : 'stretch'}>
-      {navigation.map(({ section, label, icon: Icon }) => {
+      {visibleNavigation(operator).map(({ section, label, icon: Icon }) => {
         const active = activeSection === section;
         if (collapsed) {
           return (
@@ -107,10 +118,11 @@ function ShellNavigation({ activeSection, collapsed, onNavigate }: ShellNavigati
 }
 
 /** Keeps the primary destinations reachable with one thumb on phones. */
-function MobileNavigation({ activeSection, onNavigate }: Omit<ShellNavigationProps, 'collapsed'>) {
+function MobileNavigation({ activeSection, operator, onNavigate }: Omit<ShellNavigationProps, 'collapsed'>) {
+  const items = visibleNavigation(operator);
   return (
-    <SimpleGrid cols={4} h="100%" spacing={0} aria-label="주요 화면">
-      {navigation.map(({ section, label, icon: Icon }) => {
+    <SimpleGrid cols={items.length} h="100%" spacing={0} aria-label="주요 화면">
+      {items.map(({ section, label, icon: Icon }) => {
         const active = activeSection === section;
         return (
           <UnstyledButton
@@ -133,7 +145,7 @@ function MobileNavigation({ activeSection, onNavigate }: Omit<ShellNavigationPro
 
 export function AppShellView(props: AppShellViewProps) {
   const {
-    activeSection, loading, connection, account, soxyStatus, unreadNotices, feedback,
+    activeSection, loading, connection, account, soxyStatus, userName, operator, unreadNotices, feedback,
     children, onNavigate,
     onOpenNotifications, onOpenSettings, onDismissFeedback, onRetryConnection, onOpenBrowserView,
   } = props;
@@ -162,6 +174,14 @@ export function AppShellView(props: AppShellViewProps) {
 			  <StatusIndicator label="SOXY" state={soxyStatus} />
 			  <StatusIndicator label="CGV" state={accountIndicatorState(account)} />
             </Group>
+            {userName ? (
+              <Tooltip label={operator ? `${userName} · 운영자` : userName} events={{ hover: true, focus: true, touch: true }}>
+                <Group gap={6} wrap="nowrap" maw={{ base: 120, sm: 200 }} aria-label={`로그인: ${userName}`} role="status">
+                  <IconUserCircle size={19} stroke={1.8} />
+                  <Text size="sm" fw={600} truncate visibleFrom="xs">{userName}</Text>
+                </Group>
+              </Tooltip>
+            ) : null}
             <Group gap={4} wrap="nowrap">
               {onOpenBrowserView ? (
                 <IconAction label="원격 브라우저" icon={<IconDeviceDesktop size={19} />} onClick={onOpenBrowserView} />
@@ -182,7 +202,7 @@ export function AppShellView(props: AppShellViewProps) {
         </Group>
       </AppShell.Header>
       <AppShell.Navbar bg="dark.9" withBorder p={navigationCollapsed ? 12 : 'md'}>
-        <ShellNavigation activeSection={activeSection} collapsed={navigationCollapsed} onNavigate={onNavigate} />
+        <ShellNavigation activeSection={activeSection} collapsed={navigationCollapsed} operator={operator} onNavigate={onNavigate} />
         <Box mt="auto">
           <Divider mb="sm" />
           <Group justify={navigationCollapsed ? 'center' : 'flex-end'}>
@@ -230,7 +250,7 @@ export function AppShellView(props: AppShellViewProps) {
         </Box>
       </AppShell.Main>
       <AppShell.Footer bg="dark.9" withBorder hiddenFrom="sm">
-        <MobileNavigation activeSection={activeSection} onNavigate={onNavigate} />
+        <MobileNavigation activeSection={activeSection} operator={operator} onNavigate={onNavigate} />
       </AppShell.Footer>
       {feedback ? (
         <Notification

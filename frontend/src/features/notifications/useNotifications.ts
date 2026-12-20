@@ -14,7 +14,7 @@ export function useNotifications() {
   const [notices, setNotices] = useState<Notice[]>([]);
   const [feedback, setFeedback] = useState<Feedback | null>(null);
   const timer = useRef<number | undefined>(undefined);
-	const userId = useRef('local-user');
+	const userId = useRef('');
 	const loadRequest = useRef(0);
   const writes = useRef(Promise.resolve());
 
@@ -59,7 +59,7 @@ export function useNotifications() {
 	const load = useCallback(async (activeUserId: string) => {
 		const request = ++loadRequest.current;
 		userId.current = activeUserId;
-		const response = await api(`/api/events?user=${encodeURIComponent(activeUserId)}`, WebUIResourceListSchema);
+		const response = await api('/api/events', WebUIResourceListSchema);
 		if (request !== loadRequest.current) return;
 		setNotices(response.resources.flatMap((resource) => resource.resource.case === 'appEvent' ? [eventNotice(resource.resource.value)] : []));
 	}, []);

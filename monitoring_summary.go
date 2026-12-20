@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sort"
 	"sync"
 	"time"
 
@@ -37,10 +38,12 @@ type theaterScanSummary struct {
 }
 
 type monitoringSummary struct {
-	mu              sync.Mutex
-	windowStart     time.Time
-	theaters        map[string]*theaterScanSummary
-	activeMonitors  []string
+	mu          sync.Mutex
+	windowStart time.Time
+	theaters    map[string]*theaterScanSummary
+	// activeMonitors holds, per person, the monitors their worker last saw
+	// active. Each person's worker reports only their own.
+	activeMonitors  map[string][]string
 	lastInventoryAt string
 	discovered      map[string]int
 }
@@ -148,13 +151,34 @@ func (current *theaterScanSummary) recordDateResults(captures []*observationpb.C
 }
 
 func (summary *monitoringSummary) inventory(active []string, now time.Time) {
+	summary.inventoryFor("", active, now)
+}
+
+// inventoryFor records the monitors owner's worker found active.
+func (summary *monitoringSummary) inventoryFor(owner string, active []string, now time.Time) {
 	if summary == nil {
 		return
 	}
 	summary.mu.Lock()
 	defer summary.mu.Unlock()
-	summary.activeMonitors = append([]string{}, active...)
+	if summary.activeMonitors == nil {
+		summary.activeMonitors = make(map[string][]string)
+	}
+	if len(active) == 0 {
+		delete(summary.activeMonitors, owner)
+	} else {
+		summary.activeMonitors[owner] = append([]string{}, active...)
+	}
 	summary.lastInventoryAt = now.Format(time.RFC3339Nano)
+}
+
+func (summary *monitoringSummary) allActiveMonitorsLocked() []string {
+	active := make([]string, 0)
+	for _, monitors := range summary.activeMonitors {
+		active = append(active, monitors...)
+	}
+	sort.Strings(active)
+	return active
 }
 
 func (summary *monitoringSummary) discovery(monitorID string) {
@@ -170,7 +194,7 @@ func (summary *monitoringSummary) take(now time.Time, final bool) *monitoringSum
 	summary.mu.Lock()
 	defer summary.mu.Unlock()
 	window := &monitoringSummaryWindow{Start: summary.windowStart, End: now, Final: final,
-		ActiveMonitors: append([]string{}, summary.activeMonitors...), LastInventoryAt: summary.lastInventoryAt,
+		ActiveMonitors: summary.allActiveMonitorsLocked(), LastInventoryAt: summary.lastInventoryAt,
 		Theaters: make(map[string]theaterScanSummary), Discovered: summary.discovered}
 	changed := len(window.ActiveMonitors) > 0 || len(window.Discovered) > 0
 	for id, current := range summary.theaters {

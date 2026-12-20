@@ -55,6 +55,9 @@ type BrowserConfig struct {
 	Proxy               *BrowserProxy
 	Capacity            int
 	NetworkCapture      *networkcapture.Store
+	// Display is the X display a headed browser opens on, as ":101". Empty
+	// keeps the DISPLAY of the process.
+	Display string
 }
 
 // BrowserProxy is the proxy identity assigned to one browser process. Secrets
@@ -789,6 +792,9 @@ func persistentContextOptions(
 	if locale != "" {
 		options.Locale = playwright.String(locale)
 	}
+	if config.Display != "" && !config.Headless {
+		options.Env = environmentWithDisplay(os.Environ(), config.Display)
+	}
 	if config.Proxy != nil {
 		options.Proxy = &playwright.Proxy{
 			Server:   config.Proxy.Server,
@@ -1460,4 +1466,19 @@ func jsString(value string) string {
 func jsStringList(values []string) string {
 	encoded, _ := json.Marshal(values)
 	return string(encoded)
+}
+
+// environmentWithDisplay is environ with DISPLAY set to display. Playwright
+// gives the browser only the variables it is handed, so the rest of the
+// environment has to come along.
+func environmentWithDisplay(environ []string, display string) map[string]string {
+	result := make(map[string]string, len(environ)+1)
+	for _, entry := range environ {
+		name, value, found := strings.Cut(entry, "=")
+		if found && name != "" {
+			result[name] = value
+		}
+	}
+	result["DISPLAY"] = display
+	return result
 }

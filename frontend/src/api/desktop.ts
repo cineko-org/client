@@ -1,13 +1,22 @@
 import { fromJson, toJson, type JsonValue, type Message } from '@bufbuild/protobuf';
 import type { GenMessage } from '@bufbuild/protobuf/codegenv2';
 
+/** The person the sign-in proxy let in, as the server reports them. */
+export interface SignedInUser {
+	userId: string;
+	/** The name to show; empty when the proxy sent none. */
+	displayName: string;
+	/** Whether the person may see logs and change scanner settings. */
+	operator: boolean;
+}
+
 /** Settings calls the server answers over HTTP. */
 export interface SettingsBridge {
 	GetScannerSettings(): Promise<string>;
 	SaveScannerSettings(input: string): Promise<string>;
 	GetHookSettings(): Promise<string>;
 	SaveHookSettings(input: string): Promise<string>;
-	GetUserID(): Promise<string>;
+	GetUser(): Promise<SignedInUser>;
 }
 
 export function decodeDesktopProto<T extends Message>(schema: GenMessage<T>, payload: string): T {

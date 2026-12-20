@@ -29,24 +29,35 @@ export interface SettingsPageProps {
   onHookRemove: (index: number) => void;
   onHookSave: () => void;
   serverRuntime: ServerRuntimeSettings;
+  /** Only operators see and change the scanner's Soxy settings. */
+  operator: boolean;
 }
 
-export function SettingsPage({
-  account, onAuthenticate, hookForms, hookLoadState, hookSaving,
-  onHookAdd, onHookReload, onHookChange, onHookRemove, onHookSave, serverRuntime,
-}: SettingsPageProps) {
+/** Loads the Soxy settings only when it is shown, so others never ask for them. */
+function ScannerSettingsSection({ serverRuntime }: { serverRuntime: ServerRuntimeSettings }) {
 	const scanner = useScannerSettings();
   const saveScanner = async () => {
     await scanner.save();
     serverRuntime.onSoxySaved();
   };
   return (
+    <>
+      <ScannerSettingsView controller={{ ...scanner, save: saveScanner }} bookingEgress={serverRuntime.bookingEgress} />
+      <Divider />
+    </>
+  );
+}
+
+export function SettingsPage({
+  account, onAuthenticate, hookForms, hookLoadState, hookSaving,
+  onHookAdd, onHookReload, onHookChange, onHookRemove, onHookSave, serverRuntime, operator,
+}: SettingsPageProps) {
+  return (
     <Stack gap="xl">
       <PageHeader title="설정" description="CGV 로그인, 네트워크, 외부 알림을 관리합니다." />
       <AccountSettingsView account={account} onAuthenticate={onAuthenticate} onOpenBrowserView={serverRuntime.onOpenBrowserView} />
       <Divider />
-      <ScannerSettingsView controller={{ ...scanner, save: saveScanner }} bookingEgress={serverRuntime.bookingEgress} />
-      <Divider />
+      {operator ? <ScannerSettingsSection serverRuntime={serverRuntime} /> : null}
       <HookSettingsView forms={hookForms} loadState={hookLoadState} saving={hookSaving}
         onAdd={onHookAdd} onReload={onHookReload} onChange={onHookChange} onRemove={onHookRemove} onSave={onHookSave} />
     </Stack>

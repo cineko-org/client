@@ -5,14 +5,16 @@ import {
 	type WebUIState,
 } from '../../api/proto';
 import type { Notify } from '../../components/core/feedback';
-import { emptyAppState, initialApplicationConnection, type ApplicationConnection } from './model';
+import type { SignedInUser } from '../../api/desktop';
+import { emptyAppState, initialApplicationConnection, unknownUser, type ApplicationConnection } from './model';
 import { failedRuntime, initialRuntime, readApplicationRuntime } from './runtime';
 
 export function useApplicationState(notify: Notify, loadNotices: (userId: string) => Promise<void>) {
 	const [state, setState] = useState<WebUIState>(emptyAppState);
   const [runtime, setRuntime] = useState(initialRuntime);
   const [connection, setConnection] = useState<ApplicationConnection>(initialApplicationConnection);
-  const userIdRef = useRef('local-user');
+  const [user, setUser] = useState<SignedInUser>(unknownUser);
+  const userIdRef = useRef('');
   const reportedTasks = useRef(new Set<string>());
   const pollTimer = useRef<number | undefined>(undefined);
   const stateRequest = useRef(0);
@@ -44,10 +46,11 @@ export function useApplicationState(notify: Notify, loadNotices: (userId: string
     setConnection({ status: 'ready', message: '', lastSuccessfulAt: synchronizedAt, retrying: false });
   }, []);
 
-	const loadState = useCallback(async (activeUserId = userIdRef.current) => {
+	// The server answers with the signed-in person's state; it takes no user from the page.
+	const loadState = useCallback(async () => {
     const request = ++stateRequest.current;
     try {
-		const next = await api(`/api/state?user=${encodeURIComponent(activeUserId)}`, WebUIStateSchema);
+		const next = await api('/api/state', WebUIStateSchema);
       if (request !== stateRequest.current) return next;
 		setState(next);
       markConnectionReady();
@@ -87,7 +90,7 @@ export function useApplicationState(notify: Notify, loadNotices: (userId: string
             if (task.state.case === 'failed') notify(task.message || `${task.id} 작업이 실패했습니다.`, { tone: 'error', important: true });
           }
           // eslint-disable-next-line no-await-in-loop -- Publish task-related data before the next runtime refresh.
-          if (changed || recovering) await Promise.all([loadState(activeUserId), loadNotices(activeUserId)]);
+          if (changed || recovering) await Promise.all([loadState(), loadNotices(activeUserId)]);
         } catch (error) {
           if (request === statusRequest.current) {
             setRuntime(failedRuntime());
@@ -109,11 +112,13 @@ export function useApplicationState(notify: Notify, loadNotices: (userId: string
     const generation = lifecycle.current;
     setConnection((current) => ({ ...current, retrying: current.status !== 'loading' }));
     try {
-      const activeUserId = await bridge.GetUserID();
+      const signedIn = await bridge.GetUser();
+      const activeUserId = signedIn.userId;
       userIdRef.current = activeUserId;
+      setUser(signedIn);
       // Initialize the existing account check, but never keep a second UI
       // account state. All displays use the combined runtime snapshot.
-      await Promise.all([loadState(activeUserId), loadNotices(activeUserId), api('/api/account', WebUIAccountStateSchema)]);
+      await Promise.all([loadState(), loadNotices(activeUserId), api('/api/account', WebUIAccountStateSchema)]);
       if (generation === lifecycle.current) void pollStatus(activeUserId);
     } catch (error) {
       if (generation !== lifecycle.current) return;
@@ -147,7 +152,7 @@ export function useApplicationState(notify: Notify, loadNotices: (userId: string
   }, [notify, pollStatus]);
 
   return {
-    state, runtime, userId: state.userId, loading: connection.status === 'loading', connection,
+    state, runtime, user, userId: state.userId, loading: connection.status === 'loading', connection,
     retryConnection: initialize,
     reload: loadState, openAuthentication, pollStatus,
   };

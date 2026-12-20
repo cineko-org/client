@@ -164,11 +164,23 @@ func (factory *Factory) openWarmAdapter(
 	if proxy != nil {
 		configuration.Proxy = &cgv.BrowserProxy{Server: proxy.Server, Username: proxy.Username, Password: proxy.Password}
 	}
+	releaseDisplay := func() {}
+	if task.Display != nil {
+		display, release, err := task.Display.Acquire(ctx)
+		if err != nil {
+			_ = os.RemoveAll(configuration.ProfileDir)
+			return nil, fmt.Errorf("prepare the booking browser screen: %w", err)
+		}
+		configuration.Display = display
+		releaseDisplay = release
+	}
 	adapter, err := cgv.NewAdapter(ctx, configuration)
 	if err != nil {
+		releaseDisplay()
 		_ = os.RemoveAll(configuration.ProfileDir)
 		return nil, err
 	}
+	adapter.AddCloseHook(releaseDisplay)
 	if err := initializer(ctx, adapter); err != nil {
 		return nil, cleanupWarmInitializerFailure(adapter, configuration.ProfileDir, err)
 	}

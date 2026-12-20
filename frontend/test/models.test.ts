@@ -6,7 +6,7 @@ import {
 	ReservationBookedSchema, ReservationCancelledSchema, ReservationPreparedSchema, ReservationSchema, SeatPreferenceSchema, TheaterSchema, WebhookTargetSchema,
 	type Theater,
 } from '../src/api/proto';
-import { emptyAppState } from '../src/features/application/model';
+import { emptyAppState, unknownUser, userDisplayName } from '../src/features/application/model';
 import {
 	daysAheadLabel, formFromMonitor, initialMonitorForm, monitorFormError,
 	monitorBookingLabel, monitorScheduleLabel, monitorTimeLabel, monitorSaveRequest, monitorStatusLabel,
@@ -43,8 +43,15 @@ const reservationWithStatus = (status: 'booked' | 'cancelled') => create(Reserva
 
 describe('application view model', () => {
 	it('provides an empty protobuf state', () => {
-		expect(emptyAppState).toMatchObject({ userId: 'local-user', resources: [] });
+		expect(emptyAppState).toMatchObject({ userId: '', resources: [] });
 		expect(emptyAppState.catalog?.movies).toEqual([]);
+	});
+
+	it('names the signed-in person, falling back to the subject', () => {
+		expect(unknownUser).toEqual({ userId: '', displayName: '', operator: false });
+		expect(userDisplayName({ userId: 'sub-1', displayName: ' 김운영 ', operator: false })).toBe('김운영');
+		expect(userDisplayName({ userId: 'sub-1', displayName: '  ', operator: true })).toBe('sub-1');
+		expect(userDisplayName(unknownUser)).toBe('');
 	});
 });
 

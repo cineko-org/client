@@ -26,26 +26,37 @@ import (
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
-const localUserID = "local"
+// LegacyUserID owns the records a single-user Cineko wrote before it served
+// several people. No signed-in person has this id; MigrateLegacyOwner gives
+// the records to one.
+const LegacyUserID = "local"
+
+const localUserID = LegacyUserID
 const scheduleBootstrapRetryInterval = 5 * time.Minute
 
-// Store is the single-user durable Client database. Every record remains a
-// generated protobuf message on disk so the application does not gain a second
-// DTO or network-owned persistence contract.
+// Store is the durable Client database. Every record remains a generated
+// protobuf message on disk so the application does not gain a second DTO or
+// network-owned persistence contract. Personal records carry their owner in
+// the user_id of their body; the catalog, seat maps, and posters are shared.
+// Store itself does not check owners: a signed-in person reaches it through
+// ForUser, which does.
 type Store struct {
 	mu sync.RWMutex
 
 	root                string
 	settings            *clientpb.Resource
+	userSettings        map[string]*clientpb.Resource
 	resources           map[string]map[string]*clientpb.Resource
 	catalog             *catalogpb.CatalogIndex
 	seatMaps            map[string]*seatmappb.Snapshot
 	posters             map[string]*catalogpb.MoviePoster
-	changed             chan struct{}
 	seatChanged         chan struct{}
 	seatRequests        chan string
 	scheduleRequests    chan string
 	scheduleRequestedAt map[string]time.Time
+
+	listenersMu sync.RWMutex
+	listeners   []func(owner string)
 }
 
 func Open(dataDir string) (*Store, error) {
@@ -58,7 +69,7 @@ func Open(dataDir string) (*Store, error) {
 		catalog:          catalogpb.CatalogIndex_builder{}.Build(),
 		seatMaps:         make(map[string]*seatmappb.Snapshot),
 		posters:          make(map[string]*catalogpb.MoviePoster),
-		changed:          make(chan struct{}, 1),
+		userSettings:     make(map[string]*clientpb.Resource),
 		seatChanged:      make(chan struct{}, 1),
 		seatRequests:     make(chan string, 16),
 		scheduleRequests: make(chan string, 16),
@@ -76,11 +87,21 @@ func Open(dataDir string) (*Store, error) {
 	return store, nil
 }
 
-func (store *Store) Close() error                     { return nil }
-func (store *Store) UserID() string                   { return localUserID }
-func (store *Store) ResourceChanged() <-chan struct{} { return store.changed }
-func (store *Store) SeatMapRequests() <-chan string   { return store.seatRequests }
-func (store *Store) ScheduleRequests() <-chan string  { return store.scheduleRequests }
+func (store *Store) Close() error                    { return nil }
+func (store *Store) SeatMapRequests() <-chan string  { return store.seatRequests }
+func (store *Store) ScheduleRequests() <-chan string { return store.scheduleRequests }
+
+// OnChange registers listener to run after every stored change. owner is
+// the person whose record changed, or "" for shared data such as the
+// catalog. The listener runs on the writer's goroutine and must not block.
+func (store *Store) OnChange(listener func(owner string)) {
+	if listener == nil {
+		return
+	}
+	store.listenersMu.Lock()
+	store.listeners = append(store.listeners, listener)
+	store.listenersMu.Unlock()
+}
 
 func (store *Store) load() error {
 	if err := store.loadSettings(); err != nil {
@@ -265,37 +286,99 @@ func recordPath(root, kind, id string) string {
 	return filepath.Join(root, kind, hex.EncodeToString(digest[:])+".json")
 }
 
-func (store *Store) signalChanged() {
-	select {
-	case store.changed <- struct{}{}:
-	default:
+// signalChanged tells the listeners that owner's records, or shared data
+// when owner is "", changed. Callers may hold store.mu.
+func (store *Store) signalChanged(owner string) {
+	store.listenersMu.RLock()
+	listeners := store.listeners
+	store.listenersMu.RUnlock()
+	for _, listener := range listeners {
+		listener(owner)
 	}
 }
 
-func (store *Store) GetSettings(_ context.Context, output *clientpb.Settings) (int64, error) {
-	store.mu.RLock()
-	defer store.mu.RUnlock()
-	if store.settings == nil {
+// GetSettings reads the settings of the legacy single user.
+func (store *Store) GetSettings(ctx context.Context, output *clientpb.Settings) (int64, error) {
+	return store.GetUserSettings(ctx, LegacyUserID, output)
+}
+
+// PutSettings replaces the settings of the legacy single user.
+func (store *Store) PutSettings(ctx context.Context, input *clientpb.Settings, expectedRevision int64) error {
+	return store.PutUserSettings(ctx, LegacyUserID, input, expectedRevision)
+}
+
+// userSettingsPath is where userID's settings live. The legacy user keeps
+// the file a single-user Cineko wrote; everyone else has a file named after
+// a digest of their id, which may hold any character.
+func (store *Store) userSettingsPath(userID string) string {
+	if userID == LegacyUserID {
+		return filepath.Join(store.root, "settings.json")
+	}
+	digest := sha256.Sum256([]byte("user-settings\x00" + userID))
+	return filepath.Join(store.root, "users", hex.EncodeToString(digest[:]), "settings.json")
+}
+
+// userSettingsLocked returns userID's stored settings, nil when there are
+// none. store.mu must be held for writing.
+func (store *Store) userSettingsLocked(userID string) (*clientpb.Resource, error) {
+	if userID == LegacyUserID {
+		return store.settings, nil
+	}
+	if value, loaded := store.userSettings[userID]; loaded {
+		return value, nil
+	}
+	value := &clientpb.Resource{}
+	if err := readProto(store.userSettingsPath(userID), &value); err != nil {
+		return nil, fmt.Errorf("load user settings: %w", err)
+	}
+	if value.GetSettings() == nil {
+		value = nil
+	}
+	store.userSettings[userID] = value
+	return value, nil
+}
+
+// GetUserSettings reads userID's settings into output and returns their
+// revision, or application.ErrNotFound when the person has saved none.
+func (store *Store) GetUserSettings(_ context.Context, userID string, output *clientpb.Settings) (int64, error) {
+	userID = strings.TrimSpace(userID)
+	if userID == "" {
+		return 0, application.ErrNotFound
+	}
+	store.mu.Lock()
+	defer store.mu.Unlock()
+	current, err := store.userSettingsLocked(userID)
+	if err != nil {
+		return 0, err
+	}
+	if current == nil {
 		return 0, application.ErrNotFound
 	}
 	if output != nil {
 		proto.Reset(output)
-		proto.Merge(output, store.settings.GetSettings())
+		proto.Merge(output, current.GetSettings())
 	}
-	return store.settings.GetIdentity().GetRevision(), nil
+	return current.GetIdentity().GetRevision(), nil
 }
 
-func (store *Store) PutSettings(_ context.Context, input *clientpb.Settings, expectedRevision int64) error {
-	if input == nil || expectedRevision < 0 {
+// PutUserSettings replaces userID's settings when expectedRevision is the
+// stored one, 0 for none.
+func (store *Store) PutUserSettings(_ context.Context, userID string, input *clientpb.Settings, expectedRevision int64) error {
+	userID = strings.TrimSpace(userID)
+	if input == nil || expectedRevision < 0 || userID == "" {
 		return errors.New("local settings mutation is invalid")
 	}
 	store.mu.Lock()
 	defer store.mu.Unlock()
+	current, err := store.userSettingsLocked(userID)
+	if err != nil {
+		return err
+	}
 	currentRevision := int64(0)
 	var createdAt *timestamppb.Timestamp
-	if store.settings != nil {
-		currentRevision = store.settings.GetIdentity().GetRevision()
-		createdAt = store.settings.GetIdentity().GetCreatedAt()
+	if current != nil {
+		currentRevision = current.GetIdentity().GetRevision()
+		createdAt = current.GetIdentity().GetCreatedAt()
 	}
 	if currentRevision != expectedRevision {
 		return application.ErrConflict
@@ -309,12 +392,20 @@ func (store *Store) PutSettings(_ context.Context, input *clientpb.Settings, exp
 		Identity: commonpb.ResourceIdentity_builder{Id: &id, Revision: &revision, CreatedAt: createdAt, UpdatedAt: now}.Build(),
 		Settings: proto.CloneOf(input),
 	}.Build()
-	if err := writeProtoAtomic(filepath.Join(store.root, "settings.json"), value); err != nil {
+	if err := writeProtoAtomic(store.userSettingsPath(userID), value); err != nil {
 		return err
 	}
-	store.settings = value
-	store.signalChanged()
+	store.setUserSettingsLocked(userID, value)
+	store.signalChanged(userID)
 	return nil
+}
+
+func (store *Store) setUserSettingsLocked(userID string, value *clientpb.Resource) {
+	if userID == LegacyUserID {
+		store.settings = value
+		return
+	}
+	store.userSettings[userID] = value
 }
 
 func (store *Store) GetCatalog(context.Context) (*catalogpb.CatalogIndex, error) {
@@ -362,7 +453,7 @@ func (store *Store) PutCatalogSnapshot(_ context.Context, snapshot *catalogpb.Ca
 		return err
 	}
 	store.catalog = index
-	store.signalChanged()
+	store.signalChanged("")
 	return nil
 }
 
@@ -389,7 +480,7 @@ func (store *Store) PutScheduleCaptures(
 		return err
 	}
 	store.catalog = index
-	store.signalChanged()
+	store.signalChanged("")
 	return nil
 }
 
@@ -528,7 +619,7 @@ func (store *Store) PutSeatMap(_ context.Context, snapshot *seatmappb.Snapshot) 
 	case store.seatChanged <- struct{}{}:
 	default:
 	}
-	store.signalChanged()
+	store.signalChanged("")
 	return nil
 }
 
@@ -600,46 +691,46 @@ func (store *Store) SubmitLiveSeatObservation(
 }
 
 func (store *Store) PutPreset(ctx context.Context, value *clientpb.Resource) error {
-	return store.put(ctx, "presets", value)
+	return store.put(ctx, "presets", value, "")
 }
 func (store *Store) GetPreset(ctx context.Context, id string) (*clientpb.Resource, error) {
-	return store.get(ctx, "presets", id)
+	return store.get(ctx, "presets", id, "")
 }
 func (store *Store) ListPresetsByUser(ctx context.Context, userID string) ([]*clientpb.Resource, error) {
 	return store.list(ctx, "presets", userID)
 }
 func (store *Store) DeletePreset(ctx context.Context, id string) error {
-	return store.delete(ctx, "presets", id)
+	return store.delete(ctx, "presets", id, "")
 }
 func (store *Store) PutMonitor(ctx context.Context, value *clientpb.Resource) error {
-	return store.put(ctx, "monitors", value)
+	return store.put(ctx, "monitors", value, "")
 }
 func (store *Store) GetMonitor(ctx context.Context, id string) (*clientpb.Resource, error) {
-	return store.get(ctx, "monitors", id)
+	return store.get(ctx, "monitors", id, "")
 }
 func (store *Store) ListMonitorsByUser(ctx context.Context, userID string) ([]*clientpb.Resource, error) {
 	return store.list(ctx, "monitors", userID)
 }
 func (store *Store) DeleteMonitor(ctx context.Context, id string) error {
-	return store.delete(ctx, "monitors", id)
+	return store.delete(ctx, "monitors", id, "")
 }
 func (store *Store) PutReservation(ctx context.Context, value *clientpb.Resource) error {
-	return store.put(ctx, "reservations", value)
+	return store.put(ctx, "reservations", value, "")
 }
 func (store *Store) GetReservation(ctx context.Context, id string) (*clientpb.Resource, error) {
-	return store.get(ctx, "reservations", id)
+	return store.get(ctx, "reservations", id, "")
 }
 func (store *Store) ListReservationsByUser(ctx context.Context, userID string) ([]*clientpb.Resource, error) {
 	return store.list(ctx, "reservations", userID)
 }
 func (store *Store) DeleteReservation(ctx context.Context, id string) error {
-	return store.delete(ctx, "reservations", id)
+	return store.delete(ctx, "reservations", id, "")
 }
 func (store *Store) PutExternalOperation(ctx context.Context, value *clientpb.Resource) error {
-	return store.put(ctx, "external-operations", value)
+	return store.put(ctx, "external-operations", value, "")
 }
 func (store *Store) PutAppEvent(ctx context.Context, value *clientpb.Resource) error {
-	return store.put(ctx, "app-events", value)
+	return store.put(ctx, "app-events", value, "")
 }
 func (store *Store) ListAppEvents(ctx context.Context, userID string, limit int) ([]*clientpb.Resource, error) {
 	values, err := store.list(ctx, "app-events", userID)
@@ -657,7 +748,7 @@ func (store *Store) MarkAppEventsRead(ctx context.Context, userID string, at tim
 	for _, value := range values {
 		if event := value.GetAppEvent(); event != nil && event.GetReadAt() == nil {
 			event.SetReadAt(timestamppb.New(at))
-			if err := store.PutAppEvent(ctx, value); err != nil {
+			if err := store.put(ctx, "app-events", value, userID); err != nil {
 				return err
 			}
 		}
@@ -671,24 +762,36 @@ func (store *Store) DeleteAppEvents(ctx context.Context, userID string) error {
 		return err
 	}
 	for _, value := range values {
-		if err := store.delete(ctx, "app-events", value.GetIdentity().GetId()); err != nil {
+		if err := store.delete(ctx, "app-events", value.GetIdentity().GetId(), userID); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
+// DeleteAppEventsBefore drops everyone's events created before cutoff.
 func (store *Store) DeleteAppEventsBefore(ctx context.Context, cutoff time.Time) error {
-	values, err := store.ListAppEvents(ctx, localUserID, 0)
-	if err != nil {
-		return err
-	}
-	for _, value := range values {
+	return store.deleteAppEventsBefore(ctx, cutoff, "")
+}
+
+// deleteAppEventsBefore drops the events created before cutoff, only
+// owner's when owner is set.
+func (store *Store) deleteAppEventsBefore(ctx context.Context, cutoff time.Time, owner string) error {
+	store.mu.RLock()
+	expired := make([]string, 0)
+	for id, value := range store.resources["app-events"] {
+		if owner != "" && resourceOwner(value) != owner {
+			continue
+		}
 		createdAt := value.GetIdentity().GetCreatedAt()
 		if createdAt != nil && createdAt.AsTime().Before(cutoff) {
-			if err := store.delete(ctx, "app-events", value.GetIdentity().GetId()); err != nil {
-				return err
-			}
+			expired = append(expired, id)
+		}
+	}
+	store.mu.RUnlock()
+	for _, id := range expired {
+		if err := store.delete(ctx, "app-events", id, owner); err != nil {
+			return err
 		}
 	}
 	return nil
@@ -698,21 +801,57 @@ func (*Store) RecoverInterruptedWork(context.Context, time.Time) ([]*clientpb.Re
 	return nil, nil
 }
 
-func (store *Store) put(_ context.Context, kind string, destination *clientpb.Resource) error {
+// ListAllMonitors lists every person's monitors, for the shared schedule
+// scanner, which reads the theaters all of them watch.
+func (store *Store) ListAllMonitors(ctx context.Context) ([]*clientpb.Resource, error) {
+	return store.listAll(ctx, "monitors")
+}
+
+// ListAllPresets lists every person's seat presets.
+func (store *Store) ListAllPresets(ctx context.Context) ([]*clientpb.Resource, error) {
+	return store.listAll(ctx, "presets")
+}
+
+// ActiveMonitorOwners lists, sorted, the people with a monitor that is
+// waiting for or watching a showtime.
+func (store *Store) ActiveMonitorOwners(context.Context) []string {
+	store.mu.RLock()
+	defer store.mu.RUnlock()
+	owners := make(map[string]struct{})
+	for _, value := range store.resources["monitors"] {
+		state := value.GetMonitor().GetState()
+		owner := resourceOwner(value)
+		if owner == "" || owner == LegacyUserID || state.GetPending() == nil && state.GetRunning() == nil {
+			continue
+		}
+		owners[owner] = struct{}{}
+	}
+	result := make([]string, 0, len(owners))
+	for owner := range owners {
+		result = append(result, owner)
+	}
+	sort.Strings(result)
+	return result
+}
+
+// put stores destination. When owner is set, destination must belong to
+// owner, and so must the record it replaces; otherwise the record is not
+// there for owner and put answers application.ErrNotFound.
+func (store *Store) put(_ context.Context, kind string, destination *clientpb.Resource, owner string) error {
 	if err := validateResource(kind, destination); err != nil {
 		return err
 	}
-	if owner := resourceOwner(destination); owner != "" && owner != localUserID {
+	if owner != "" && resourceOwner(destination) != owner {
 		return application.ErrNotFound
 	}
 	id := destination.GetIdentity().GetId()
 	store.mu.Lock()
 	defer store.mu.Unlock()
 	current := store.resources[kind][id]
-	expected := destination.GetIdentity().GetRevision()
-	if current == nil && expected != 0 || current != nil && current.GetIdentity().GetRevision() != expected {
-		return application.ErrConflict
+	if err := replaceable(current, destination.GetIdentity().GetRevision(), owner); err != nil {
+		return err
 	}
+	expected := destination.GetIdentity().GetRevision()
 	now := timestamppb.Now()
 	createdAt := now
 	if current != nil && current.GetIdentity().GetCreatedAt() != nil {
@@ -723,57 +862,108 @@ func (store *Store) put(_ context.Context, kind string, destination *clientpb.Re
 	value.GetIdentity().SetRevision(revision)
 	value.GetIdentity().SetCreatedAt(createdAt)
 	value.GetIdentity().SetUpdatedAt(now)
-	path := recordPath(filepath.Join(store.root, "resources"), kind, id)
-	if err := writeProtoAtomic(path, value); err != nil {
+	if err := store.writeResourceLocked(kind, value); err != nil {
 		return err
 	}
-	store.resources[kind][id] = value
 	proto.Reset(destination)
 	proto.Merge(destination, value)
-	store.signalChanged()
+	store.signalChanged(resourceOwner(value))
+	if current != nil && resourceOwner(current) != resourceOwner(value) {
+		store.signalChanged(resourceOwner(current))
+	}
 	return nil
 }
 
-func (store *Store) get(_ context.Context, kind, id string) (*clientpb.Resource, error) {
+// replaceable tells whether a record at revision expected may replace
+// current, which owner must own when owner is set.
+func replaceable(current *clientpb.Resource, expected int64, owner string) error {
+	if owner != "" && current != nil && resourceOwner(current) != owner {
+		return application.ErrNotFound
+	}
+	if current == nil && expected != 0 || current != nil && current.GetIdentity().GetRevision() != expected {
+		return application.ErrConflict
+	}
+	return nil
+}
+
+func (store *Store) writeResourceLocked(kind string, value *clientpb.Resource) error {
+	path := recordPath(filepath.Join(store.root, "resources"), kind, value.GetIdentity().GetId())
+	if err := writeProtoAtomic(path, value); err != nil {
+		return err
+	}
+	store.resources[kind][value.GetIdentity().GetId()] = value
+	return nil
+}
+
+// get returns the record, when owner is set only if it belongs to owner.
+func (store *Store) get(_ context.Context, kind, id, owner string) (*clientpb.Resource, error) {
 	store.mu.RLock()
 	defer store.mu.RUnlock()
 	value := store.resources[kind][id]
-	if value == nil {
+	if value == nil || owner != "" && resourceOwner(value) != owner {
 		return nil, application.ErrNotFound
 	}
 	return proto.CloneOf(value), nil
 }
 
+// list returns userID's records, newest first. Records of nobody, or of
+// the legacy user before migration, belong to no signed-in person.
 func (store *Store) list(_ context.Context, kind, userID string) ([]*clientpb.Resource, error) {
-	if userID != localUserID {
+	userID = strings.TrimSpace(userID)
+	if userID == "" {
 		return nil, application.ErrNotFound
 	}
 	store.mu.RLock()
 	defer store.mu.RUnlock()
 	values := make([]*clientpb.Resource, 0, len(store.resources[kind]))
 	for _, value := range store.resources[kind] {
-		if owner := resourceOwner(value); owner == "" || owner == userID {
+		if resourceOwner(value) == userID {
 			values = append(values, proto.CloneOf(value))
 		}
 	}
-	sort.Slice(values, func(i, j int) bool {
-		return resourceCreatedAt(values[i]).After(resourceCreatedAt(values[j]))
-	})
+	sortNewestFirst(values)
 	return values, nil
 }
 
-func (store *Store) delete(_ context.Context, kind, id string) error {
+func (store *Store) listAll(_ context.Context, kind string) ([]*clientpb.Resource, error) {
+	store.mu.RLock()
+	defer store.mu.RUnlock()
+	values := make([]*clientpb.Resource, 0, len(store.resources[kind]))
+	for _, value := range store.resources[kind] {
+		values = append(values, proto.CloneOf(value))
+	}
+	sortNewestFirst(values)
+	return values, nil
+}
+
+func sortNewestFirst(values []*clientpb.Resource) {
+	sort.Slice(values, func(i, j int) bool {
+		left, right := resourceCreatedAt(values[i]), resourceCreatedAt(values[j])
+		if !left.Equal(right) {
+			return left.After(right)
+		}
+		return values[i].GetIdentity().GetId() < values[j].GetIdentity().GetId()
+	})
+}
+
+// delete removes the record. When owner is set, a record of somebody else
+// is left alone and reported as not found.
+func (store *Store) delete(_ context.Context, kind, id, owner string) error {
 	store.mu.Lock()
 	defer store.mu.Unlock()
-	if store.resources[kind][id] == nil {
+	current := store.resources[kind][id]
+	if current == nil {
 		return nil
+	}
+	if owner != "" && resourceOwner(current) != owner {
+		return application.ErrNotFound
 	}
 	path := recordPath(filepath.Join(store.root, "resources"), kind, id)
 	if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
 	delete(store.resources[kind], id)
-	store.signalChanged()
+	store.signalChanged(resourceOwner(current))
 	return nil
 }
 

@@ -63,6 +63,14 @@ export const Openings: Story = {
     </Canvas>
   ),
 };
+/** A person who is not an operator sees the statistics without the survey picker. */
+export const OpeningsNonOperator: Story = {
+  render: () => (
+    <Canvas>
+      <OpeningStatsView report={report} loading={false} error="" theaters={theaters} presetAuditoriumIds={new Set(['imax'])} onReload={noop} />
+    </Canvas>
+  ),
+};
 export const MobileOpenings: Story = {
   ...Openings,
   globals: { viewport: { value: 'phone', isRotated: false } },

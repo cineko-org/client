@@ -8,6 +8,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/cineko-org/client/internal/adapters/cgv"
@@ -28,18 +29,72 @@ const bookingBrowserGrace = time.Minute
 // a monitor that matches a hundred showtimes cannot have a tab for each. Up
 // to the limit each showtime keeps its own tab until it starts; beyond it the
 // tabs take turns, one short round per showtime.
+//
+// CINEKO_BOOKING_TABS bounds the tabs of everyone together and
+// CINEKO_BOOKING_TABS_PER_USER the tabs of one person, so that one person's
+// monitors cannot take every tab.
 const (
-	bookingTabLimitEnv     = "CINEKO_BOOKING_TABS"
-	defaultBookingTabLimit = 8
-	maximumBookingTabLimit = 32
+	bookingTabLimitEnv        = "CINEKO_BOOKING_TABS"
+	bookingTabsPerUserEnv     = "CINEKO_BOOKING_TABS_PER_USER"
+	defaultBookingTabLimit    = 8
+	defaultBookingTabsPerUser = 2
+	maximumBookingTabLimit    = 32
+	bookingHoldTabsOfOthers   = "tabs_in_use_by_others"
 )
 
 func bookingTabLimit() int {
-	value, err := strconv.Atoi(strings.TrimSpace(os.Getenv(bookingTabLimitEnv)))
+	return boundedTabSetting(bookingTabLimitEnv, defaultBookingTabLimit)
+}
+
+// bookingTabsPerUser is the most tabs one person's monitors hold at once,
+// never more than the tabs of everyone together.
+func bookingTabsPerUser() int {
+	return min(boundedTabSetting(bookingTabsPerUserEnv, defaultBookingTabsPerUser), bookingTabLimit())
+}
+
+func boundedTabSetting(name string, fallback int) int {
+	value, err := strconv.Atoi(strings.TrimSpace(os.Getenv(name)))
 	if err != nil || value < 1 {
-		return defaultBookingTabLimit
+		return fallback
 	}
 	return min(value, maximumBookingTabLimit)
+}
+
+// bookingTabBudget counts the showtime tabs open across everyone's
+// monitors. A nil budget has no limit.
+type bookingTabBudget struct {
+	mu    sync.Mutex
+	limit int
+	used  int
+}
+
+func newBookingTabBudget(limit int) *bookingTabBudget {
+	return &bookingTabBudget{limit: limit}
+}
+
+// tryAcquire takes one tab when one is free.
+func (budget *bookingTabBudget) tryAcquire() bool {
+	if budget == nil {
+		return true
+	}
+	budget.mu.Lock()
+	defer budget.mu.Unlock()
+	if budget.limit > 0 && budget.used >= budget.limit {
+		return false
+	}
+	budget.used++
+	return true
+}
+
+func (budget *bookingTabBudget) release() {
+	if budget == nil {
+		return
+	}
+	budget.mu.Lock()
+	if budget.used > 0 {
+		budget.used--
+	}
+	budget.mu.Unlock()
 }
 
 const (
@@ -76,6 +131,10 @@ type desktopMonitorWorker struct {
 	// hold names why the booking browser cannot take a showtime; nil when
 	// the caller cannot tell.
 	hold func() string
+	// tabs is shared by everyone's workers; nil means no shared limit.
+	tabs *bookingTabBudget
+	// tabLimit bounds this worker's own tabs; zero means bookingTabLimit.
+	tabLimit int
 
 	initializedMonitors map[string]struct{}
 	knownTargets        map[string]struct{}
@@ -132,7 +191,7 @@ func (worker *desktopMonitorWorker) Run(ctx context.Context) error {
 		worker:   worker,
 		active:   make(map[string]*localMonitorExecution),
 		done:     make(chan localMonitorResult, 256),
-		capacity: bookingTabLimit(),
+		capacity: worker.ownTabLimit(),
 	}
 	for {
 		select {
@@ -148,6 +207,13 @@ func (worker *desktopMonitorWorker) Run(ctx context.Context) error {
 		}
 		runtime.refresh(ctx)
 	}
+}
+
+func (worker *desktopMonitorWorker) ownTabLimit() int {
+	if worker.tabLimit > 0 {
+		return worker.tabLimit
+	}
+	return bookingTabLimit()
 }
 
 type localMonitorRuntime struct {
@@ -307,7 +373,7 @@ func (runtime *localMonitorRuntime) removeStaleExecutions(targets []*localMonito
 func (runtime *localMonitorRuntime) startExecutions(ctx context.Context, targets []*localMonitorTarget) {
 	candidates := runtime.startable(targets)
 	rotating := runtime.capacity > 0 && len(runtime.active)+len(candidates) > runtime.capacity
-	waiting := false
+	waiting, reason := false, ""
 	for len(candidates) > 0 {
 		if !runtime.worker.server.CanAcceptExecution() {
 			waiting = true
@@ -316,19 +382,25 @@ func (runtime *localMonitorRuntime) startExecutions(ctx context.Context, targets
 		if runtime.capacity > 0 && len(runtime.active) >= runtime.capacity && !runtime.releaseHeldTab() {
 			break
 		}
+		if !runtime.worker.tabs.tryAcquire() {
+			// Other people's monitors hold every tab. Theirs end by
+			// themselves, and so does this wait.
+			waiting, reason = true, bookingHoldTabsOfOthers
+			break
+		}
 		index := runtime.nextCandidate(candidates)
 		target := candidates[index]
 		candidates = append(candidates[:index], candidates[index+1:]...)
 		runtime.startExecution(ctx, localMonitorTargetKey(target), target, rotating)
 	}
-	runtime.noteWait(ctx, waiting, len(targets))
+	runtime.noteWait(ctx, waiting, len(targets), reason)
 }
 
 // noteWait records why showtimes are waiting for a tab. The browser warming
 // up, an open payment window and a query pause are ordinary holds and are
 // logged as such; a browser that is still not ready after bookingBrowserGrace
 // is reported once as a fault.
-func (runtime *localMonitorRuntime) noteWait(ctx context.Context, waiting bool, targetCount int) {
+func (runtime *localMonitorRuntime) noteWait(ctx context.Context, waiting bool, targetCount int, named ...string) {
 	now := time.Now()
 	if !waiting {
 		if runtime.waitReason != "" {
@@ -340,7 +412,9 @@ func (runtime *localMonitorRuntime) noteWait(ctx context.Context, waiting bool, 
 		return
 	}
 	reason := bookingHoldBrowser
-	if runtime.worker.hold != nil {
+	if len(named) > 0 && named[0] != "" {
+		reason = named[0]
+	} else if runtime.worker.hold != nil {
 		if named := runtime.worker.hold(); named != "" {
 			reason = named
 		}
@@ -482,6 +556,7 @@ func (runtime *localMonitorRuntime) startExecution(
 		"active_executions", len(runtime.active), "rotating", rotating)
 	go func() {
 		err := runtime.execute(executionContext, execution)
+		runtime.worker.tabs.release()
 		result := localMonitorResult{
 			monitorID: target.monitorID, showtimeID: target.showtime.GetId(), signal: target.signal,
 			err: err, execution: execution,
@@ -555,7 +630,11 @@ func (worker *desktopMonitorWorker) observeInventory(
 		return nil
 	}
 	wasInitialized := make(map[string]bool, len(inventory.activeMonitorIDs))
-	worker.summary.inventory(inventory.activeMonitorIDs, discoveredAt)
+	owner := ""
+	if worker.store != nil {
+		owner = worker.store.UserID()
+	}
+	worker.summary.inventoryFor(owner, inventory.activeMonitorIDs, discoveredAt)
 	for _, monitorID := range inventory.activeMonitorIDs {
 		_, wasInitialized[monitorID] = worker.initializedMonitors[monitorID]
 		worker.initializedMonitors[monitorID] = struct{}{}
