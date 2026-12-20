@@ -203,6 +203,8 @@ describe('notification model', () => {
 		const automatic = create(PresetSchema, { ...preset, seatPreference: create(SeatPreferenceSchema, { ...preset.seatPreference, explicitSeats: [] }) });
 		expect(presetSummary(automatic)).toBe('전체 좌석에서 자동 선택');
 		expect(presetSummary(create(PresetSchema, { id: 'empty', name: '빈 프리셋' }))).toBe('전체 좌석에서 자동 선택');
+		const many = create(PresetSchema, { ...preset, seatPreference: create(SeatPreferenceSchema, { ...preset.seatPreference, explicitSeats: Array.from({ length: 42 }, (_, index) => `J${index + 1}`) }) });
+		expect(presetSummary(many)).toBe('선택 좌석 42석 · J1 · J2 · J3 · J4 · J5 · J6 · J7 · J8 외 34석');
 	});
 	it('maps the editor form to a protobuf mutation without sharing mutable seats', () => {
 		const seats = ['H10', 'H11'];
