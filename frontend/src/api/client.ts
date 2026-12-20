@@ -2,7 +2,7 @@ import { fromJson, toJson, type JsonValue, type Message } from '@bufbuild/protob
 import type { GenMessage } from '@bufbuild/protobuf/codegenv2';
 import { APIErrorResponseSchema, WebUISeatMapResponseSchema, type WebUISeatMapResponse } from './proto';
 import type { SettingsBridge } from './desktop';
-import { serverBridge, watchServerEvent } from './server';
+import { serverBridge, watchServerEvents } from './server';
 
 const requestIDHeader = 'X-Request-Id';
 
@@ -256,10 +256,13 @@ export function settingsBridge(): SettingsBridge {
 	return serverBridge();
 }
 
-/** Subscribes to stored-data changes over the server change stream. */
-export function watchDataChanged(callback: () => void): (() => void) | undefined {
-	if (typeof EventSource === 'function') return watchServerEvent('data:changed', callback);
-	return undefined;
+/**
+ * Subscribes to stored-data changes over the server change stream: the
+ * person's own data, and the catalog every person shares.
+ */
+export function watchDataChanged(onData: () => void, onCatalog?: () => void): (() => void) | undefined {
+	if (typeof EventSource !== 'function') return undefined;
+	return watchServerEvents(onCatalog ? { 'data:changed': onData, 'catalog:changed': onCatalog } : { 'data:changed': onData });
 }
 
 export function errorMessage(error: unknown): string {

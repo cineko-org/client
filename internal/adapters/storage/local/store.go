@@ -448,6 +448,9 @@ func (store *Store) PutCatalogSnapshot(_ context.Context, snapshot *catalogpb.Ca
 		store.posters[poster.GetMovieId()] = proto.CloneOf(poster)
 	}
 	attachPosterURLs(index, store.posters)
+	if proto.Equal(index, store.catalog) {
+		return nil
+	}
 	index.SetGeneration(index.GetGeneration() + 1)
 	if err := writeProtoAtomic(filepath.Join(store.root, "catalog.json"), index); err != nil {
 		return err
