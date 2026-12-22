@@ -133,9 +133,10 @@ type desktopMonitorWorker struct {
 	// hold names why the booking browser cannot take a showtime; nil when
 	// the caller cannot tell.
 	hold func() string
-	// canLook reports whether a look at the showtime can answer now, and
-	// siteQueued how many looks wait in CGV's line; nil means no line.
-	canLook    func(showtime *catalogpb.Showtime, urgent bool) bool
+	// canLook reports whether a look at the showtime can answer now, where
+	// newestDates asks for one that an open page cannot answer. siteQueued
+	// counts the looks that wait in CGV's line. Nil means no limit and no line.
+	canLook    func(showtime *catalogpb.Showtime, urgent, newestDates bool) bool
 	siteQueued func() int
 	// tabs is shared by everyone's workers; nil means no shared limit.
 	tabs *bookingTabBudget
@@ -149,9 +150,7 @@ type desktopMonitorWorker struct {
 	monitorSeen map[string]int
 	// newTargets holds the newly opened showtimes whose seats nobody has read
 	// yet, with the time of their discovery.
-	newTargets map[string]time.Time
-	// contested holds the showtimes that just lost seats to someone faster.
-	contested   map[string]struct{}
+	newTargets  map[string]time.Time
 	lastAttempt map[string]time.Time
 	// lastTurn is when each showtime last had its turn in the sweep. Urgent
 	// looks leave it alone: they would pull showtimes out of their day's
@@ -187,8 +186,8 @@ type localMonitorExecution struct {
 	// freed and grewAt say what made the showtime urgent.
 	freed  int
 	grewAt time.Time
-	// unread is the trend's own: no look has read the freed seats so far.
-	unread bool
+	// missed is the trend's own.
+	missed missedGrowth
 	// openedAt is when a new schedule was discovered.
 	openedAt  time.Time
 	startedAt time.Time
@@ -258,8 +257,8 @@ type localMonitorRuntime struct {
 	waitSince    time.Time
 	waitReported bool
 	retries      map[string]localMonitorRetry
-	// contestedLooks holds when each showtime was sent back to the front.
-	contestedLooks map[string][]time.Time
+	// closedDateAfter is when a closed date may be asked for again.
+	closedDateAfter time.Time
 	// capacity is the most tabs open at once; zero means no limit.
 	capacity int
 }
@@ -277,6 +276,10 @@ func (runtime *localMonitorRuntime) handleResult(ctx context.Context, result loc
 	}
 	result.execution.cancel()
 	delete(runtime.active, key)
+	if result.signal == localMonitorSignalNewSchedule && seatsAnswered(result.err) {
+		// The date takes bookings, so its other openings wait no longer.
+		delete(runtime.retries, openingDateKey(result.execution.target))
+	}
 	if result.err == nil {
 		delete(runtime.retries, key)
 		logging.Info(ctx, "monitor.execution.completed",
@@ -307,14 +310,18 @@ func (runtime *localMonitorRuntime) handleResult(ctx context.Context, result loc
 	}
 }
 
+// seatsAnswered reports whether a look came as far as the seats.
+func seatsAnswered(err error) bool {
+	return err == nil || errors.Is(err, application.ErrSeatUnavailable) && !errors.Is(err, application.ErrBookingNotOpen)
+}
+
 // roundEndedWithoutRetry reports whether a round that found no seats is
 // simply over. A rotating round goes back in line and is opened again when its
 // turn comes, except for a closed showtime, which keeps its backoff so it does
 // not cost a tab every turn. Without cancellation watching a round is one-shot
 // once CGV takes bookings for the showtime.
 func roundEndedWithoutRetry(result localMonitorResult) bool {
-	return errors.Is(result.err, application.ErrSeatUnavailable) && !errors.Is(result.err, application.ErrBookingNotOpen) &&
-		(result.execution.rotating || !result.execution.target.watchCancellations)
+	return seatsAnswered(result.err) && (result.execution.rotating || !result.execution.target.watchCancellations)
 }
 
 func (runtime *localMonitorRuntime) recordSharedQueryPause(key string, result localMonitorResult) bool {
@@ -322,7 +329,9 @@ func (runtime *localMonitorRuntime) recordSharedQueryPause(key string, result lo
 	if !errors.As(result.err, &paused) {
 		return false
 	}
-	runtime.setRetry(key, localMonitorRetry{after: paused.after, since: result.execution.startedAt})
+	retry := runtime.retries[key]
+	retry.after, retry.since = paused.after, result.execution.startedAt
+	runtime.setRetry(key, retry)
 	runtime.worker.restoreSignals(result.execution)
 	return true // The shared failure is already logged once by the query gate.
 }
@@ -351,9 +360,7 @@ func (runtime *localMonitorRuntime) refresh(ctx context.Context) {
 	}
 	now := time.Now()
 	runtime.worker.observeInventory(ctx, inventory, now)
-	if runtime.worker.hold != nil && runtime.worker.hold() == bookingHoldQueries {
-		runtime.worker.keepFreedSeats(now)
-	}
+	runtime.worker.keepFreedSeats(now)
 	runtime.removeStaleExecutions(inventory.targets)
 	runtime.startExecutions(ctx, inventory.targets)
 }
@@ -475,8 +482,9 @@ func (runtime *localMonitorRuntime) startable(targets []*localMonitorTarget) []*
 	return candidates
 }
 
-// lookable leaves out the showtimes that would only stand in CGV's line behind
-// another look. They stay candidates for the next time.
+// lookable leaves out the showtimes that would only wait for their turn, stand
+// in CGV's line behind another look, or load the site too often. They stay
+// candidates for the next time.
 func (runtime *localMonitorRuntime) lookable(candidates []*localMonitorTarget) []*localMonitorTarget {
 	worker := runtime.worker
 	if worker.canLook == nil {
@@ -484,7 +492,8 @@ func (runtime *localMonitorRuntime) lookable(candidates []*localMonitorTarget) [
 	}
 	now := time.Now()
 	return slices.DeleteFunc(candidates, func(target *localMonitorTarget) bool {
-		return !worker.canLook(target.showtime, worker.urgent(target, now))
+		reason := runtime.reason(target, now)
+		return !worker.canLook(target.showtime, reason.urgent(), reason == lookClosedDate)
 	})
 }
 
@@ -537,33 +546,39 @@ func (runtime *localMonitorRuntime) sweepFull(capacity int) bool {
 }
 
 // nextCandidate picks the target to open next and reports whether it is
-// urgent. A showtime that just lost seats to someone faster goes first, then a
-// newly opened schedule, then a showtime whose free seats just grew, and then
-// the openings that had a look already, so that waiting for CGV to take
-// bookings holds up nothing else. The others follow in the order of their last
-// turn, which keeps the showtimes of one day together: they share a seat page,
-// and changing the day costs a longer way. It returns -1 when none is due.
+// urgent, in the order of lookReason. The sweep follows the last turns, which
+// keeps the showtimes of one day together: they share a seat page, and
+// changing the day costs a longer way. It returns -1 when none is due.
 func (runtime *localMonitorRuntime) nextCandidate(candidates []*localMonitorTarget, rotating bool) (index int, urgent bool) {
 	worker := runtime.worker
 	worker.ensureTargetState()
 	now := time.Now()
-	for _, choose := range []func() int{
-		func() int { return leastRecent(candidates, worker.lastAttempt, worker.lostSeats) },
-		func() int { return worker.firstOpening(candidates) },
-		func() int { return worker.mostFreedSeats(candidates, now) },
-		func() int {
-			return leastRecent(candidates, worker.lastAttempt, func(target *localMonitorTarget) bool {
-				return target.signal == localMonitorSignalNewSchedule
+	for reason := lookOpening; reason <= lookSweep; reason++ {
+		include := func(target *localMonitorTarget) bool { return runtime.reason(target, now) == reason }
+		index := -1
+		switch reason {
+		case lookOpening:
+			index = mostFreeSeats(candidates, include)
+		case lookFreed:
+			index = worker.mostFreedSeats(candidates, now, include)
+		case lookLostRace:
+			index = leastRecent(candidates, worker.lastAttempt, include)
+		case lookClosedDate:
+			if !now.Before(runtime.closedDateAfter) {
+				index = leastRecent(candidates, worker.lastAttempt, include)
+			}
+		case lookMissed:
+			index = leastRecent(candidates, worker.lastTurn, include)
+		case lookSweep:
+			index = leastRecent(candidates, worker.lastTurn, func(target *localMonitorTarget) bool {
+				return include(target) && (!rotating || worker.sweepDue(target, now))
 			})
-		},
-	} {
-		if index := choose(); index >= 0 {
-			return index, true
+		}
+		if index >= 0 {
+			return index, reason.urgent()
 		}
 	}
-	return leastRecent(candidates, worker.lastTurn, func(target *localMonitorTarget) bool {
-		return !rotating || worker.sweepDue(target, now)
-	}), false
+	return -1, false
 }
 
 // leastRecent returns the included candidate that seen names the longest ago,
@@ -611,11 +626,17 @@ func (runtime *localMonitorRuntime) startExecution(
 	execution.openedAt = started
 	if openedAt, opened := runtime.worker.newTargets[key]; opened {
 		execution.openedAt = openedAt
+		if openedAt.After(runtime.retries[key].since) {
+			delete(runtime.retries, key) // from before CGV listed it again
+		}
+	}
+	if runtime.reason(target, started) == lookClosedDate {
+		runtime.closedDateAfter = started.Add(closedDateInterval)
 	}
 	fields := []any{}
 	if freed := runtime.worker.freedSeats(target); freed > 0 {
 		trend := runtime.worker.freeSeats[key]
-		execution.freed, execution.grewAt, execution.unread = freed, trend.grewAt, trend.unread
+		execution.freed, execution.grewAt, execution.missed = freed, trend.grewAt, trend.missed
 		fields = append(fields, "freed_ms_ago", started.Sub(trend.grewAt).Milliseconds())
 	}
 	runtime.worker.markAttempt(target, started)
@@ -791,7 +812,6 @@ func (worker *desktopMonitorWorker) markAttempt(target *localMonitorTarget, atte
 	worker.lastAttempt[key] = attemptedAt
 	delete(worker.freeSeats, key)
 	delete(worker.newTargets, key)
-	delete(worker.contested, key)
 }
 
 func (worker *desktopMonitorWorker) ensureTargetState() {
@@ -800,9 +820,6 @@ func (worker *desktopMonitorWorker) ensureTargetState() {
 	}
 	if worker.monitorSeen == nil {
 		worker.monitorSeen = make(map[string]int)
-	}
-	if worker.contested == nil {
-		worker.contested = make(map[string]struct{})
 	}
 	if worker.newTargets == nil {
 		worker.newTargets = make(map[string]time.Time)

@@ -40,7 +40,7 @@ type refusedHolds struct {
 // once there were too many within the window.
 func (holds *refusedHolds) add(hold refusedHold, cause error) error {
 	answer := refusalAnswer(cause)
-	if namesTakenSeat(answer) {
+	if cgv.NamesTakenSeat(answer) {
 		return cause
 	}
 	holds.mu.Lock()
@@ -100,20 +100,10 @@ func freeSeatLabels(observation *seatmappb.LiveSeatObservation) map[string]bool 
 // refusalAnswer returns what CGV answered, without the seats it was asked for.
 func refusalAnswer(refusal error) string {
 	text := refusal.Error()
-	if at := strings.Index(text, cgv.ErrSeatHoldRefused.Error()); at >= 0 {
-		return text[at:]
+	for _, answer := range []error{cgv.ErrSeatHoldRefused, cgv.ErrSeatAlert} {
+		if at := strings.Index(text, answer.Error()); at >= 0 {
+			return text[at:]
+		}
 	}
 	return text
-}
-
-// namesTakenSeat reports whether CGV's answer says that someone else has the
-// seat. No such answer was recorded so far, so only wordings that leave no
-// doubt are accepted, and none that also speaks of a limit. Everything else
-// counts as a refusal of the account.
-func namesTakenSeat(answer string) bool {
-	names := func(words ...string) bool {
-		return slices.ContainsFunc(words, func(word string) bool { return strings.Contains(answer, word) })
-	}
-	return strings.Contains(answer, "좌석") && !names("초과", "제한", "한도", "최대", "매수") &&
-		names("이미 선택된", "이미 예매된", "이미 판매된", "이미 선점된", "다른 고객", "다른 사용자", "선점된")
 }

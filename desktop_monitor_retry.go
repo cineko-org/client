@@ -3,7 +3,7 @@ package main
 import (
 	"context"
 	"errors"
-	"slices"
+	"fmt"
 	"time"
 
 	"github.com/cineko-org/client/internal/adapters/cgv"
@@ -12,15 +12,12 @@ import (
 )
 
 const (
-	// contestedLookLimit is how many looks a showtime gets at once within
-	// contestedLookWindow after it lost seats to someone faster.
-	contestedLookLimit  = 3
-	contestedLookWindow = time.Minute
-	// CGV lists a showtime shortly before it takes bookings for it. For
-	// openingRetryWindow after the listing it is asked every
-	// openingRetryInterval, afterwards like any other closed showtime.
-	openingRetryInterval = 10 * time.Second
-	openingRetryWindow   = 10 * time.Minute
+	// CGV lists a showtime shortly before it takes bookings for its date. One
+	// look asks for all openings of a date, and one every closedDateInterval
+	// for all dates of a person. After openingRetryWindow the date waits longer
+	// each time, like any other closed showtime.
+	closedDateInterval = 15 * time.Second
+	openingRetryWindow = 10 * time.Minute
 	// canceledLookRetry keeps a look whose browser went away from starting
 	// over and over while the browser is replaced.
 	canceledLookRetry = 5 * time.Second
@@ -29,22 +26,103 @@ const (
 	heldTabReadAfter = time.Minute
 )
 
-// localMonitorRetry keeps one showtime from being opened before after.
+// lostRaceGaps are the waits before the looks that follow lost races in a row.
+// Others who lost the same race give seats back within seconds. After the last
+// one the showtime takes its turn in the sweep until it frees seats again.
+var lostRaceGaps = []time.Duration{0, 5 * time.Second, 15 * time.Second, 45 * time.Second}
+
+// localMonitorRetry keeps one showtime, or the openings of one closed date,
+// from being opened before after.
 type localMonitorRetry struct {
 	after time.Time
 	// since is when the look that caused the wait started. Only what happened
 	// later can end the wait early.
 	since    time.Time
 	failures int
+	// lost counts the races for seats that the showtime lost in a row.
+	lost int
+	// closed marks a date that CGV did not take bookings for.
+	closed bool
+}
+
+// lookReason says why a showtime is looked at, the most pressing first.
+type lookReason int
+
+const (
+	// lookOpening is the first look at a newly opened schedule.
+	lookOpening lookReason = iota
+	// lookFreed follows free seats that just grew.
+	lookFreed
+	// lookLostRace follows a race that someone faster won.
+	lookLostRace
+	// lookClosedDate asks again whether CGV takes bookings for a date.
+	lookClosedDate
+	// lookMissed reads seats freed while CGV refused the browser.
+	lookMissed
+	lookSweep
+)
+
+// urgent reports whether the look cannot wait for a turn in the sweep.
+func (reason lookReason) urgent() bool { return reason <= lookLostRace }
+
+func (runtime *localMonitorRuntime) reason(target *localMonitorTarget, now time.Time) lookReason {
+	retry := runtime.retryOf(target)
+	freed, grewAt := runtime.worker.urgentGrowth(target, now)
+	switch {
+	case target.signal == localMonitorSignalNewSchedule && !retry.closed && retry.lost == 0:
+		return lookOpening
+	case freed > 0 && (!retry.closed || grewAt.After(retry.since)):
+		return lookFreed
+	case retry.lost > 0 && retry.lost <= len(lostRaceGaps):
+		return lookLostRace
+	case retry.closed:
+		return lookClosedDate
+	case runtime.worker.missedGrowth(target):
+		return lookMissed
+	default:
+		return lookSweep
+	}
+}
+
+// retryOf returns what holds the showtime back. An opening shares the wait of
+// its date, unless it was listed after the date was found closed.
+func (runtime *localMonitorRuntime) retryOf(target *localMonitorTarget) localMonitorRetry {
+	key := localMonitorTargetKey(target)
+	retry := runtime.retries[key]
+	if target.signal != localMonitorSignalNewSchedule {
+		return retry
+	}
+	listedAt := runtime.worker.newTargets[key]
+	if listedAt.After(retry.since) {
+		retry = localMonitorRetry{}
+	}
+	date := runtime.retries[openingDateKey(target)]
+	if !date.closed || listedAt.After(date.since) {
+		return retry
+	}
+	if retry.after.After(date.after) {
+		date.after = retry.after
+	}
+	return date
+}
+
+// openingDateKey names the theater and service date of a showtime among the
+// retries.
+func openingDateKey(target *localMonitorTarget) string {
+	identity := target.showtime.GetIdentity().GetCgv()
+	date := identity.GetScheduleDate()
+	if date == nil {
+		return "date\x00" + localMonitorTargetKey(target)
+	}
+	return fmt.Sprintf("date\x00%s\x00%04d-%02d-%02d", identity.GetSiteNo(), date.GetYear(), date.GetMonth(), date.GetDay())
 }
 
 // waits reports whether the showtime has to wait for its retry. Seats freed
-// and an opening since the failed look are worth a look at once: the failure
-// says nothing about them.
+// since the failed look are worth a look at once: the failure says nothing
+// about them.
 func (runtime *localMonitorRuntime) waits(target *localMonitorTarget, now time.Time) bool {
-	key := localMonitorTargetKey(target)
-	retry := runtime.retries[key]
-	if !now.Before(retry.after) || runtime.worker.newTargets[key].After(retry.since) {
+	retry := runtime.retryOf(target)
+	if !now.Before(retry.after) {
 		return false
 	}
 	_, grewAt := runtime.worker.urgentGrowth(target, now)
@@ -60,7 +138,7 @@ func (runtime *localMonitorRuntime) setRetry(key string, retry localMonitorRetry
 
 // backOff has a showtime wait after a look that failed or found it closed. A
 // failure must not consume a newly opened schedule, nor must the time CGV
-// takes to open it.
+// takes to open it, for which all openings of the date wait.
 func (runtime *localMonitorRuntime) backOff(ctx context.Context, key string, result localMonitorResult) {
 	unavailable := errors.Is(result.err, application.ErrSeatUnavailable)
 	notOpen := errors.Is(result.err, application.ErrBookingNotOpen)
@@ -70,11 +148,16 @@ func (runtime *localMonitorRuntime) backOff(ctx context.Context, key string, res
 	if !unavailable && !notOpen {
 		runtime.worker.restoreFreedSeats(result.execution)
 	}
+	closedDate := notOpen && result.signal == localMonitorSignalNewSchedule
+	if closedDate {
+		delete(runtime.retries, key)
+		key = openingDateKey(result.execution.target)
+	}
 	now := time.Now()
 	retry := runtime.retries[key]
-	retry.since = result.execution.startedAt
-	delay := openingRetryInterval
-	if !notOpen || result.signal != localMonitorSignalNewSchedule || now.Sub(result.execution.openedAt) >= openingRetryWindow {
+	retry.since, retry.closed = result.execution.startedAt, closedDate
+	delay := closedDateInterval
+	if !closedDate || now.Sub(result.execution.openedAt) >= openingRetryWindow {
 		retry.failures++
 		delay = min(30*time.Second*time.Duration(1<<min(retry.failures-1, 5)), 15*time.Minute)
 	}
@@ -88,27 +171,23 @@ func (runtime *localMonitorRuntime) backOff(ctx context.Context, key string, res
 	}
 }
 
-// lookAgain sends the showtime of a lost race back to the front: other seats
-// can still be free, and nothing but another look tells. Past the limit the
-// next one waits until the window has room again.
+// lookAgain has the showtime of a lost race looked at again after the next of
+// lostRaceGaps: other seats can still be free, and nothing but another look
+// tells. Seats freed since the last race start the gaps over.
 func (runtime *localMonitorRuntime) lookAgain(ctx context.Context, key string, result localMonitorResult) {
-	runtime.worker.restoreSignals(result.execution)
-	runtime.worker.contested[key] = struct{}{}
-	now := time.Now()
-	recent := slices.DeleteFunc(runtime.contestedLooks[key], func(at time.Time) bool {
-		return now.Sub(at) >= contestedLookWindow
-	})
-	next := now
-	if len(recent) >= contestedLookLimit {
-		next = recent[len(recent)-contestedLookLimit].Add(contestedLookWindow)
+	retry := localMonitorRetry{since: result.execution.startedAt, lost: runtime.retries[key].lost + 1}
+	if result.execution.freed > 0 {
+		retry.lost = 1
 	}
-	if runtime.contestedLooks == nil {
-		runtime.contestedLooks = make(map[string][]time.Time)
+	if retry.lost > len(lostRaceGaps) {
+		runtime.setRetry(key, retry)
+		return
 	}
-	runtime.contestedLooks[key] = append(recent, next)
-	retry := localMonitorRetry{after: next, since: result.execution.startedAt}
+	runtime.worker.restoreNewSchedule(result.execution)
+	gap := lostRaceGaps[retry.lost-1]
+	retry.after = time.Now().Add(gap)
 	runtime.setRetry(key, retry)
-	logMonitorRetry(ctx, result, retry, next.Sub(now))
+	logMonitorRetry(ctx, result, retry, gap)
 }
 
 func logMonitorRetry(ctx context.Context, result localMonitorResult, retry localMonitorRetry, delay time.Duration) {
@@ -129,7 +208,7 @@ func (runtime *localMonitorRuntime) cancelExecution(key string, execution *local
 }
 
 // restoreSignals gives a showtime back what made its look urgent, after a look
-// that did not read the seats or lost them.
+// that did not read the seats.
 func (worker *desktopMonitorWorker) restoreSignals(execution *localMonitorExecution) {
 	worker.restoreNewSchedule(execution)
 	worker.restoreFreedSeats(execution)

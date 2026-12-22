@@ -95,36 +95,64 @@ func finishLook(t *testing.T, runtime *localMonitorRuntime, target *localMonitor
 	return key
 }
 
-func TestALostRaceIsLookedAtAgainAtOnceButNotForever(t *testing.T) {
+func lostRace() error {
+	return errors.Join(application.ErrSeatsContested, application.ErrSeatUnavailable)
+}
+
+func TestALostRaceIsLookedAtAgainWithGrowingGaps(t *testing.T) {
 	_, runtime, targets := freeSeatRuntime(4)
 	target := targets[2]
-	target.showtime.SetAvailableSeats(43)
-	runtime.worker.trackFreeSeats(targets, time.Now())
-	lost := errors.Join(application.ErrSeatsContested, application.ErrSeatUnavailable)
-	for repeat := range contestedLookLimit {
-		finishLook(t, runtime, target, lost)
-		if got := runtime.worker.freedSeats(target); got != 3 {
-			t.Fatalf("freed seats after a lost race = %d, want 3", got)
+	key := localMonitorTargetKey(target)
+	for range 2 { // new growth starts the gaps over
+		seats := target.showtime.GetAvailableSeats() + 3
+		runtime.worker.trackFreeSeats(targets, time.Now())
+		target.showtime.SetAvailableSeats(seats)
+		runtime.worker.trackFreeSeats(targets, time.Now())
+		for lost, gap := range lostRaceGaps {
+			finishLook(t, runtime, target, lostRace())
+			if wait := time.Until(runtime.retries[key].after).Round(time.Second); wait != gap {
+				t.Fatalf("look %d follows after %s, want %s", lost+1, wait, gap)
+			}
+			later := time.Now().Add(gap)
+			if runtime.waits(target, later) || runtime.reason(target, later) != lookLostRace {
+				t.Fatalf("look %d waits %t for reason %d", lost+1, runtime.waits(target, later), runtime.reason(target, later))
+			}
+			runtime.worker.trackFreeSeats(targets, time.Now())
 		}
-		candidates := runtime.startable(targets)
-		if index, urgent := runtime.nextCandidate(candidates, true); len(candidates) != 4 || candidates[index] != target || !urgent {
-			t.Fatalf("repeat %d: opened %s, urgent %t", repeat+1, candidates[index].showtime.GetId(), urgent)
+		for range 2 {
+			finishLook(t, runtime, target, lostRace())
+			if len(runtime.startable(targets)) != 4 || runtime.reason(target, time.Now()) != lookSweep {
+				t.Fatal("a showtime that keeps losing does not take its ordinary turn")
+			}
 		}
 	}
-	key := finishLook(t, runtime, target, lost)
-	if len(runtime.startable(targets)) != 3 {
-		t.Fatal("the showtime was sent back a fourth time within a minute")
+	finishLook(t, runtime, target, application.ErrSeatUnavailable)
+	if _, kept := runtime.retries[key]; kept {
+		t.Fatal("a look that found nothing free did not end the lost races")
 	}
-	if remaining := time.Until(runtime.retries[key].after); remaining < contestedLookWindow-time.Second || remaining > contestedLookWindow {
-		t.Fatalf("the next look waits %s, want the rest of the minute", remaining)
+}
+
+func TestLooksFollowTheirReasons(t *testing.T) {
+	_, runtime, targets := freeSeatRuntime(6)
+	now := time.Now()
+	runtime.worker.ensureTargetState()
+	for index, target := range targets {
+		runtime.worker.lastTurn[localMonitorTargetKey(target)] = now.Add(time.Duration(index-10) * time.Minute)
 	}
-	// A quiet minute gives the showtime its immediate looks back.
-	for index := range runtime.contestedLooks[key] {
-		runtime.contestedLooks[key][index] = time.Now().Add(-contestedLookWindow)
-	}
-	finishLook(t, runtime, target, lost)
-	if len(runtime.startable(targets)) != 4 {
-		t.Fatal("the limit outlasted its window")
+	targets[5].signal, targets[2].signal = localMonitorSignalNewSchedule, localMonitorSignalNewSchedule
+	targets[4].showtime.SetAvailableSeats(43)
+	targets[1].showtime.SetAvailableSeats(43)
+	runtime.worker.trackFreeSeats(targets, now)
+	runtime.worker.freeSeats[localMonitorTargetKey(targets[1])] = &freeSeatTrend{latest: 43, lowest: 40, missed: missedInRefusal}
+	runtime.setRetry(localMonitorTargetKey(targets[3]), localMonitorRetry{lost: 1})
+	runtime.setRetry(openingDateKey(targets[2]), localMonitorRetry{closed: true})
+	candidates := append([]*localMonitorTarget(nil), targets...)
+	for turn, want := range []int{5, 4, 3, 2, 1, 0} {
+		index, urgent := runtime.nextCandidate(candidates, true)
+		if index < 0 || candidates[index] != targets[want] || urgent != (turn < 3) {
+			t.Fatalf("turn %d: candidate %d of %d, urgent %t; want target %d", turn, index, len(candidates), urgent, want)
+		}
+		candidates = append(candidates[:index], candidates[index+1:]...)
 	}
 }
 
@@ -132,37 +160,84 @@ func TestALostRaceKeepsTheNewSchedule(t *testing.T) {
 	runtime := newRotationRuntime(&roundServer{}, 1)
 	target := rotationTargets(1)[0]
 	target.watchCancellations, target.signal = false, localMonitorSignalNewSchedule
-	key := finishLook(t, runtime, target, errors.Join(application.ErrSeatsContested, application.ErrSeatUnavailable))
+	key := finishLook(t, runtime, target, lostRace())
 	if _, pending := runtime.worker.newTargets[key]; !pending || len(runtime.startable([]*localMonitorTarget{target})) != 1 {
 		t.Fatal("the opening was over after one lost race")
 	}
 }
 
-func TestAnOpeningIsAskedOftenUntilCGVTakesBookings(t *testing.T) {
-	for _, watching := range []bool{true, false} {
-		runtime := newRotationRuntime(&roundServer{}, 1)
-		target := rotationTargets(1)[0]
-		target.watchCancellations, target.signal = watching, localMonitorSignalNewSchedule
-		key := localMonitorTargetKey(target)
-		wait := func(opened time.Duration) time.Duration {
-			runtime.worker.ensureTargetState()
-			openedAt := time.Now().Add(-opened)
-			runtime.worker.newTargets[key] = openedAt
-			finishLook(t, runtime, target, application.ErrBookingNotOpen)
-			if !runtime.worker.newTargets[key].Equal(openedAt) {
-				t.Fatal("the opening was forgotten or dated anew")
-			}
-			return time.Until(runtime.retries[key].after).Round(time.Second)
+func TestOneLookAsksForAllOpeningsOfAClosedDate(t *testing.T) {
+	runtime := newRotationRuntime(&roundServer{}, 2)
+	targets := rotationTargets(4)
+	runtime.worker.ensureTargetState()
+	openedAt := time.Now().Add(-time.Minute)
+	for index, target := range targets {
+		day := int32(24)
+		if index == 3 {
+			day = 25
 		}
-		for range 3 {
-			if got := wait(openingRetryWindow - time.Minute); got != openingRetryInterval {
-				t.Fatalf("a new showtime waits %s, want %s", got, openingRetryInterval)
-			}
+		target.showtime.SetIdentity(testSeatPageShowtime(day).GetIdentity())
+		target.signal = localMonitorSignalNewSchedule
+		runtime.worker.newTargets[localMonitorTargetKey(target)] = openedAt
+	}
+	finishLook(t, runtime, targets[0], application.ErrBookingNotOpen)
+	if candidates := runtime.startable(targets); len(candidates) != 1 || candidates[0] != targets[3] {
+		t.Fatalf("%d showtimes are asked for beside the closed date, want the other date", len(candidates))
+	}
+	date := openingDateKey(targets[0])
+	if wait := time.Until(runtime.retries[date].after).Round(time.Second); wait != closedDateInterval {
+		t.Fatalf("the date waits %s, want %s", wait, closedDateInterval)
+	}
+	due := runtime.retries[date]
+	due.after = time.Now()
+	runtime.setRetry(date, due)
+	index, urgent := runtime.nextCandidate(targets[:3], true)
+	if index != 1 || urgent {
+		t.Fatalf("candidate %d asks for the date, urgent %t; want another showtime in the sweep", index, urgent)
+	}
+	// One date at a time.
+	finishLook(t, runtime, targets[1], errors.New("the page did not load"))
+	if index, _ := runtime.nextCandidate(targets[:3], true); index >= 0 {
+		t.Fatalf("candidate %d asks again at once", index)
+	}
+	if !runtime.waits(targets[1], time.Now()) || runtime.waits(targets[2], time.Now()) {
+		t.Fatal("a broken page holds up the showtime it broke for, and no other")
+	}
+	// Listed after the date was found closed, or freed seats since: a new sign.
+	runtime.worker.newTargets[localMonitorTargetKey(targets[1])] = time.Now()
+	if got := runtime.reason(targets[1], time.Now()); got != lookOpening {
+		t.Fatalf("a new opening of the date is looked at for reason %d", got)
+	}
+	runtime.worker.trackFreeSeats(targets, time.Now())
+	targets[2].showtime.SetAvailableSeats(600)
+	runtime.worker.trackFreeSeats(targets, time.Now())
+	if got := runtime.reason(targets[2], time.Now()); got != lookFreed {
+		t.Fatalf("an opening that freed seats is looked at for reason %d", got)
+	}
+	finishLook(t, runtime, targets[1], application.ErrSeatUnavailable)
+	if got := runtime.reason(targets[0], time.Now()); got != lookOpening || runtime.waits(targets[0], time.Now()) {
+		t.Fatalf("the date takes bookings, and its other opening is looked at for reason %d", got)
+	}
+}
+
+func TestAnOpeningThatStaysClosedWaitsLonger(t *testing.T) {
+	runtime := newRotationRuntime(&roundServer{}, 1)
+	target := rotationTargets(1)[0]
+	target.watchCancellations, target.signal = false, localMonitorSignalNewSchedule
+	key := localMonitorTargetKey(target)
+	for _, test := range []struct{ opened, want time.Duration }{
+		{openingRetryWindow - time.Minute, closedDateInterval}, {openingRetryWindow - time.Minute, closedDateInterval},
+		{openingRetryWindow, 30 * time.Second}, {openingRetryWindow, time.Minute},
+	} {
+		runtime.worker.ensureTargetState()
+		openedAt := time.Now().Add(-test.opened)
+		runtime.worker.newTargets[key] = openedAt
+		finishLook(t, runtime, target, application.ErrBookingNotOpen)
+		if !runtime.worker.newTargets[key].Equal(openedAt) {
+			t.Fatal("the opening was forgotten or dated anew")
 		}
-		for _, want := range []time.Duration{30 * time.Second, time.Minute} {
-			if got := wait(openingRetryWindow); got != want {
-				t.Fatalf("a showtime that stays closed waits %s, want %s", got, want)
-			}
+		if got := time.Until(runtime.retryOf(target).after).Round(time.Second); got != test.want {
+			t.Fatalf("a showtime listed %s ago waits %s, want %s", test.opened, got, test.want)
 		}
 	}
 }
@@ -185,7 +260,7 @@ func TestOnlyLaterSignalsEndABackoff(t *testing.T) {
 		t.Fatal("seats freed since then wait for the backoff")
 	}
 	finishLook(t, runtime, target, application.ErrBookingNotOpen)
-	runtime.worker.newTargets[key] = time.Now()
+	runtime.worker.newTargets[key], target.signal = time.Now(), localMonitorSignalNewSchedule
 	if len(runtime.startable(targets)) != 2 {
 		t.Fatal("a showtime listed again waits for its old backoff")
 	}

@@ -30,6 +30,10 @@ const (
 	urgentQueryInterval = 3 * time.Second
 )
 
+// claimRefreshTimeout bounds the refresh within a claim. The seats known before
+// it are taken meanwhile.
+const claimRefreshTimeout = 2 * time.Second
+
 // siteBusyAfterQueue is how long after a line another one is expected.
 const siteBusyAfterQueue = 5 * time.Minute
 
@@ -165,6 +169,15 @@ func (p *bookingQueryPacer) delay(urgent bool, now time.Time) time.Duration {
 	return 0
 }
 
+// turnSoon reports whether an ordinary query can start before the scheduler
+// looks again. A look that waits longer only keeps a tab and a seat page from
+// the urgent ones.
+func (p *bookingQueryPacer) turnSoon(now time.Time) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.next.Sub(now) <= localMonitorTick
+}
+
 // run starts the query of one showtime in its turn and keeps the next ordinary
 // one spacing behind it.
 func (p *bookingQueryPacer) run(ctx context.Context, showtimeID string, spacing time.Duration, query func(context.Context) error) error {
@@ -292,7 +305,8 @@ func (automation *bookingTabAutomation) OpenSeatSelection(ctx context.Context, t
 			return &bookingQueryPausedError{since: now, after: now.Add(behindSiteQueueRetry), cause: errBehindSiteQueue}
 		}
 		var err error
-		observation, err = automation.Adapter.OpenSeatSelection(ctx, task, count)
+		observation, err = automation.Adapter.OpenSeatSelection(
+			cgv.WithSiteLoadNotice(ctx, automation.host.loads.note), task, count)
 		return err
 	})
 	if errors.Is(err, errBehindSiteQueue) {
@@ -315,6 +329,9 @@ func closedShowtimeAsNotOpen(err error) error {
 }
 
 func (automation *bookingTabAutomation) RefreshSeatSelection(ctx context.Context, task *observationpb.SeatAvailabilityTask) (*seatmappb.LiveSeatObservation, error) {
+	if application.ClaimRefresh(ctx) {
+		return automation.refreshWithinClaim(ctx, task)
+	}
 	var observation *seatmappb.LiveSeatObservation
 	automation.beginLook()
 	err := automation.host.queryPacer.run(ctx, task.GetShowtime().GetId(), refreshQueryInterval, func(ctx context.Context) error {
@@ -325,4 +342,26 @@ func (automation *bookingTabAutomation) RefreshSeatSelection(ctx context.Context
 	automation.looked(err)
 	automation.host.refusedHolds.compare(task.GetShowtime().GetId(), observation)
 	return observation, closedShowtimeAsNotOpen(err)
+}
+
+// refreshWithinClaim reads the seats again between two tries to hold some. It
+// takes no turn, because the seats would be gone by then, and the look it
+// belongs to goes on. A pause holds it back like every other query.
+func (automation *bookingTabAutomation) refreshWithinClaim(ctx context.Context, task *observationpb.SeatAvailabilityTask) (*seatmappb.LiveSeatObservation, error) {
+	pacer := &automation.host.queryPacer
+	if err := pacer.pauseError(); err != nil {
+		return nil, err
+	}
+	ctx, cancel := context.WithTimeout(ctx, claimRefreshTimeout)
+	defer cancel()
+	started := time.Now()
+	observation, err := automation.Adapter.RefreshSeatSelection(ctx, task)
+	if err != nil {
+		automation.looked(err)
+	}
+	if providerRefused(err) {
+		pacer.settle(ctx, task.GetShowtime().GetId(), started, err)
+	}
+	automation.host.refusedHolds.compare(task.GetShowtime().GetId(), observation)
+	return observation, err
 }

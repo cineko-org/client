@@ -98,7 +98,7 @@ func runClient() (runErr error) {
 	return runClientRuntime(clientRuntime{
 		shared: sharedRuntime{
 			store: store, browsers: browsers, probe: embeddedProbe, summary: monitoringSummary,
-			tabs: newBookingTabBudget(bookingTabLimit()), tabsPerUser: bookingTabsPerUser(),
+			tabs: newBookingTabBudget(bookingTabLimit()), tabsPerUser: bookingTabsPerUser(), loads: &siteLoadBudget{},
 			dataDir: dataDir, networkCapture: networkCapture, logJournal: logJournal, openings: openings,
 		},
 		scanner: scannerApp, store: store, probe: embeddedProbe, browsers: browsers, dataDir: dataDir,

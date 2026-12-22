@@ -146,7 +146,18 @@ func (adapter *Adapter) CaptureSchedules(
 	return result, nil
 }
 
+type siteLoadNoticeKey struct{}
+
+// WithSiteLoadNotice calls loading before the look loads CGV's site, which
+// takes more than a hundred requests. An open page is used without it.
+func WithSiteLoadNotice(ctx context.Context, loading func()) context.Context {
+	return context.WithValue(ctx, siteLoadNoticeKey{}, loading)
+}
+
 func (adapter *Adapter) selectCinemaTheater(ctx context.Context, region, theater string) error {
+	if loading, ok := ctx.Value(siteLoadNoticeKey{}).(func()); ok {
+		loading()
+	}
 	adapter.resetScheduleResponses()
 	if err := adapter.navigate(bookingCinemaURL); err != nil {
 		return fmt.Errorf("open CGV cinema booking: %w", err)

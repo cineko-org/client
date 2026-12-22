@@ -72,15 +72,16 @@ func (page *keptSeatPage) usable(ctx context.Context) bool {
 // takeSeatPage hands out the kept page for a look: one that already shows the
 // day, else the one unused for longest when no more pages may be kept or the
 // look cannot wait for a new page to load. Nil asks for a new tab. The caller
-// closes the outdated pages it gets back. No page is outdated while a new one
-// could end up in CGV's waiting line.
+// closes the outdated pages it gets back. No page is outdated, and any will do,
+// while no new one may be loaded or could end up in CGV's waiting line.
 func (host *bookingAutomationHost) takeSeatPage(parent *browserfactory.WarmAutomation, key string, urgent bool, now time.Time) (*keptSeatPage, []*keptSeatPage) {
-	busy := host.queryPacer.siteBusy(now)
+	loads := host.loads.allows(urgent, now)
+	replace := loads && !host.queryPacer.siteBusy(now)
 	host.mu.Lock()
 	defer host.mu.Unlock()
 	var fresh, outdated []*keptSeatPage
 	for _, page := range host.kept {
-		if page.parent != parent || !busy && now.Sub(page.openedAt) >= seatPageMaxAge {
+		if page.parent != parent || replace && now.Sub(page.openedAt) >= seatPageMaxAge {
 			outdated = append(outdated, page)
 			continue
 		}
@@ -93,7 +94,7 @@ func (host *bookingAutomationHost) takeSeatPage(parent *browserfactory.WarmAutom
 			chosen = index
 			break
 		}
-		if (urgent || len(fresh)+len(host.tabs) >= host.keepLimit) && (chosen < 0 || page.usedAt.Before(fresh[chosen].usedAt)) {
+		if (urgent || !loads || len(fresh)+len(host.tabs) >= host.keepLimit) && (chosen < 0 || page.usedAt.Before(fresh[chosen].usedAt)) {
 			chosen = index
 		}
 	}
@@ -111,15 +112,22 @@ func (host *bookingAutomationHost) siteQueued() int { return host.queryPacer.sit
 // canLook reports whether a look at the showtime can answer now. While CGV
 // keeps a tab of this browser in its waiting line, only a kept seat page of the
 // showtime's day can: another tab would stand in the same line, and the tabs
-// that can still see seats would run out. An urgent look may join once.
-func (host *bookingAutomationHost) canLook(showtime *catalogpb.Showtime, urgent bool) bool {
-	if host.queryPacer.mayLeaveSeatPage(urgent) {
+// that can still see seats would run out. An urgent look may join once. When
+// the site may not be loaded any kept page can, but not for a look that needs
+// CGV's newest dates. A look of the sweep starts only when its turn is near.
+func (host *bookingAutomationHost) canLook(showtime *catalogpb.Showtime, urgent, newestDates bool) bool {
+	now := time.Now()
+	if !urgent && !host.queryPacer.turnSoon(now) {
+		return false
+	}
+	mayLeave := host.queryPacer.mayLeaveSeatPage(urgent)
+	if mayLeave && host.loads.allows(urgent, now) {
 		return true
 	}
 	key := cgv.SeatPageKey(showtime)
 	host.mu.Lock()
 	defer host.mu.Unlock()
-	return slices.ContainsFunc(host.kept, func(page *keptSeatPage) bool { return page.key == key })
+	return !newestDates && slices.ContainsFunc(host.kept, func(page *keptSeatPage) bool { return mayLeave || page.key == key })
 }
 
 // usableSeatPage takes a kept page that passed its check, or returns nil when

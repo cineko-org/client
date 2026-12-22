@@ -21,6 +21,8 @@ func freeSeatRuntime(count int) (*roundServer, *localMonitorRuntime, []*localMon
 	return server, runtime, targets
 }
 
+func anyTarget(*localMonitorTarget) bool { return true }
+
 func openNext(t *testing.T, server *roundServer, runtime *localMonitorRuntime, targets []*localMonitorTarget) string {
 	t.Helper()
 	runtime.startExecutions(t.Context(), targets)
@@ -53,7 +55,7 @@ func TestMonitorPrefersEnoughFreedSeatsThenTheLatest(t *testing.T) {
 		runtime.worker.trackFreeSeats(targets, start.Add(time.Duration(index+1)*time.Second))
 	}
 	// Four freed seats are worth no more to a party of three than three.
-	if got := runtime.worker.mostFreedSeats(targets, start.Add(4*time.Second)); got != 2 {
+	if got := runtime.worker.mostFreedSeats(targets, start.Add(4*time.Second), anyTarget); got != 2 {
 		t.Fatalf("chose target %d, want 2: enough for the party and freed later than target 1", got)
 	}
 }
@@ -130,15 +132,15 @@ func TestOnlyFreshGrowthWithRoomForThePartyIsUrgent(t *testing.T) {
 	runtime.worker.trackFreeSeats(targets, start)
 	targets[1].showtime.SetAvailableSeats(2)
 	runtime.worker.trackFreeSeats(targets, start)
-	if got := runtime.worker.mostFreedSeats(targets, start); got != -1 {
+	if got := runtime.worker.mostFreedSeats(targets, start, anyTarget); got != -1 {
 		t.Fatalf("chose target %d for two free seats, although the party is three", got)
 	}
 	targets[2].showtime.SetAvailableSeats(3)
 	runtime.worker.trackFreeSeats(targets, start)
-	if got := runtime.worker.mostFreedSeats(targets, start); got != 2 {
+	if got := runtime.worker.mostFreedSeats(targets, start, anyTarget); got != 2 {
 		t.Fatalf("chose target %d, want the one with room for the party", got)
 	}
-	if got := runtime.worker.mostFreedSeats(targets, start.Add(freedSeatsFresh)); got != -1 {
+	if got := runtime.worker.mostFreedSeats(targets, start.Add(freedSeatsFresh), anyTarget); got != -1 {
 		t.Fatalf("chose target %d for seats freed a minute ago", got)
 	}
 }
@@ -195,18 +197,27 @@ func TestGrowthDuringASharedPauseWaitsForItsLook(t *testing.T) {
 		t.Fatal(err)
 	}
 	target, late := inventory.targets[1], time.Now().Add(time.Hour)
-	if got := worker.mostFreedSeats(inventory.targets, late); got != 1 {
+	if got := worker.mostFreedSeats(inventory.targets, late, anyTarget); got != 1 {
 		t.Fatalf("chose %d after the pause, want the showtime that freed seats during it", got)
 	}
 	// A look that meets the next pause has not read them either.
-	execution := &localMonitorExecution{target: target, freed: 5, grewAt: time.Now(), unread: true}
+	execution := &localMonitorExecution{target: target, freed: 5, grewAt: time.Now(), missed: missedInPause}
 	worker.markAttempt(target, time.Now())
 	worker.restoreFreedSeats(execution)
-	if !worker.urgent(target, late) {
-		t.Fatal("freed seats that no look read are forgotten")
+	if got := runtime.reason(target, late); got != lookFreed {
+		t.Fatalf("freed seats that no look read are looked at for reason %d", got)
+	}
+	// Once CGV turned the browser away they only go first in the sweep.
+	paused = bookingHoldRefused
+	worker.keepFreedSeats(late)
+	if index, urgent := runtime.nextCandidate(inventory.targets, true); index != 1 || !urgent {
+		t.Fatalf("chose %d, urgent %t; want the fresh growth at once", index, urgent)
+	}
+	if got := runtime.reason(target, late); got != lookMissed || got.urgent() {
+		t.Fatalf("seats freed during a refusal are looked at for reason %d", got)
 	}
 	worker.markAttempt(target, time.Now())
-	if worker.urgent(target, late) {
-		t.Fatal("the freed seats stay urgent after their look")
+	if got := runtime.reason(target, late); got != lookSweep {
+		t.Fatalf("the freed seats are looked at again for reason %d", got)
 	}
 }

@@ -73,18 +73,13 @@ func (worker *desktopMonitorWorker) noteMonitorsSeen(inventory *localMonitorInve
 	}
 }
 
-// firstOpening returns the newly opened candidate to look at first, or -1. It
-// passes over those that had a look since they opened. When a whole day opens
-// at once, the showtime with the most free seats is the likeliest to have the
-// party's; the count is zero as long as it is not known.
-func (worker *desktopMonitorWorker) firstOpening(candidates []*localMonitorTarget) int {
+// mostFreeSeats returns the included candidate to look at first, or -1. When a
+// whole day opens at once, the showtime with the most free seats is the
+// likeliest to have the party's; the count is zero as long as it is not known.
+func mostFreeSeats(candidates []*localMonitorTarget, include func(*localMonitorTarget) bool) int {
 	chosen := -1
 	for index, candidate := range candidates {
-		key := localMonitorTargetKey(candidate)
-		if candidate.signal != localMonitorSignalNewSchedule || worker.lastAttempt[key].After(worker.newTargets[key]) {
-			continue
-		}
-		if chosen < 0 || moreFreeSeats(candidate, candidates[chosen]) {
+		if include(candidate) && (chosen < 0 || moreFreeSeats(candidate, candidates[chosen])) {
 			chosen = index
 		}
 	}

@@ -95,7 +95,7 @@ func TestOnlyClearAnswersNameATakenSeat(t *testing.T) {
 		"이미 예매하신 내역이 있습니다.":         false,
 		"CGV refused with HTTP 500": false,
 	} {
-		if got := namesTakenSeat(answer); got != want {
+		if got := cgv.NamesTakenSeat(answer); got != want {
 			t.Errorf("%q names a taken seat = %t, want %t", answer, got, want)
 		}
 	}

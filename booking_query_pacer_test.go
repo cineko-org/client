@@ -11,6 +11,7 @@ import (
 
 	"github.com/cineko-org/client/internal/adapters/browserfactory"
 	"github.com/cineko-org/client/internal/adapters/cgv"
+	"github.com/cineko-org/client/internal/application"
 	"github.com/cineko-org/client/internal/interfaces/webui"
 	catalogpb "github.com/cineko-org/contracts/v3/gen/go/cineko/catalog"
 	commonpb "github.com/cineko-org/contracts/v3/gen/go/cineko/common"
@@ -174,13 +175,17 @@ func TestALookInTheWaitingLineLetsOpenSeatPagesGoOn(t *testing.T) {
 	host.kept = []*keptSeatPage{{
 		adapter: &cgv.Adapter{}, parent: parent, key: cgv.SeatPageKey(open), openedAt: time.Now().Add(-seatPageMaxAge),
 	}}
-	if !host.canLook(other, false) {
+	if !host.canLook(other, false, false) {
 		t.Fatal("without a line every showtime can be looked at")
 	}
 	err := pacer.run(t.Context(), "showtime", refreshQueryInterval, func(ctx context.Context) error {
 		cgv.NoteSiteQueue(ctx)
 		cgv.NoteSiteQueue(ctx)
-		if !host.canLook(open, false) || host.canLook(other, false) || !host.canLook(other, true) {
+		if host.canLook(open, false, false) {
+			t.Error("a look of the sweep takes a tab long before its turn")
+		}
+		pacer.next = time.Now()
+		if !host.canLook(open, false, false) || host.canLook(other, false, false) || !host.canLook(other, true, false) || host.canLook(open, false, true) {
 			t.Error("in the line only the open seat page's day and one urgent showtime can be looked at")
 		}
 		// Blocks forever when the waiting look kept the turn.
@@ -195,7 +200,8 @@ func TestALookInTheWaitingLineLetsOpenSeatPagesGoOn(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !host.canLook(other, false) {
+	pacer.next = time.Now()
+	if !host.canLook(other, false, false) {
 		t.Fatal("the line is over, but looks still wait")
 	}
 	if err := pacer.wait(t.Context()); err != nil {
@@ -329,5 +335,63 @@ func TestBookingAQueryNeverShortensTheInterval(t *testing.T) {
 	later := now.Add(sweepQueryInterval)
 	if first, second := pacer.book(false, sweepQueryInterval, later), pacer.book(false, sweepQueryInterval, later); first > 0 || second != sweepQueryInterval {
 		t.Fatalf("two queries asking together wait %s and %s, want one to go", first, second)
+	}
+}
+
+func TestTheRefreshOfAClaimTakesNoTurn(t *testing.T) {
+	host := newBookingAutomationHost(nil, nil)
+	automation := &bookingTabAutomation{Adapter: &cgv.Adapter{}, host: host, answered: true, refused: true}
+	var refresher application.LiveSeatSelectionRefresher = automation
+	next := time.Now().Add(time.Hour)
+	host.queryPacer.next = next
+	task := observationpb.SeatAvailabilityTask_builder{Showtime: testSeatPageShowtime(24)}.Build()
+	// The incomplete task fails before it reaches a page.
+	started := time.Now()
+	if _, err := refresher.RefreshSeatSelection(application.WithClaimRefresh(t.Context()), task); err == nil || automation.answered || !automation.refused {
+		t.Fatalf("error %v, page kept %t, refusal remembered %t", err, automation.answered, automation.refused)
+	}
+	if waited := time.Since(started); waited > time.Second || !host.queryPacer.next.Equal(next) {
+		t.Fatalf("the refresh waited %s and moved the next look by %s", waited, host.queryPacer.next.Sub(next))
+	}
+	host.queryPacer.settle(t.Context(), "other", time.Now(), cgv.ErrCaptchaRequired)
+	if _, err := refresher.RefreshSeatSelection(application.WithClaimRefresh(t.Context()), task); !errors.Is(err, cgv.ErrCaptchaRequired) {
+		t.Fatalf("error during a pause = %v", err)
+	}
+}
+
+func TestOnlyLoadsOfTheSiteAreLimited(t *testing.T) {
+	var unlimited *siteLoadBudget
+	unlimited.note()
+	now := time.Now()
+	budget := &siteLoadBudget{loads: []time.Time{now.Add(-siteLoadWindow)}}
+	host := newBookingAutomationHost(nil, nil)
+	host.loads, host.parent = budget, &browserfactory.WarmAutomation{}
+	today, other := testSeatPageShowtime(24), testSeatPageShowtime(25)
+	for range siteLoadLimit {
+		if !host.canLook(today, false, true) || !unlimited.allows(false, now) {
+			t.Fatal("the limit came too early")
+		}
+		budget.note()
+	}
+	if len(budget.loads) != siteLoadLimit {
+		t.Fatalf("%d loads are remembered, want those of the window", len(budget.loads))
+	}
+	if host.canLook(today, false, false) || !host.canLook(today, true, false) {
+		t.Fatal("past the limit only an urgent look may load the site")
+	}
+	// Any open page will do now, however old and whatever day it shows.
+	page := &keptSeatPage{adapter: &cgv.Adapter{}, parent: host.parent, key: cgv.SeatPageKey(today), openedAt: now.Add(-2 * seatPageMaxAge)}
+	host.kept = []*keptSeatPage{page}
+	if !host.canLook(other, false, false) || host.canLook(other, false, true) {
+		t.Fatal("an open page answers for every day, but not for CGV's newest dates")
+	}
+	if got, outdated := host.takeSeatPage(host.parent, cgv.SeatPageKey(other), false, time.Now()); got != page || len(outdated) != 0 {
+		t.Fatalf("took %v and gave up %d pages", got, len(outdated))
+	}
+	for range urgentSiteLoadLimit - siteLoadLimit {
+		budget.note()
+	}
+	if host.canLook(today, true, false) {
+		t.Fatal("urgent looks load the site without a limit")
 	}
 }

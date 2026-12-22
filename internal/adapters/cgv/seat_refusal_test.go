@@ -63,6 +63,9 @@ func TestALostHoldLeavesThePageReadyForOtherSeats(t *testing.T) {
 			if !errors.As(err, &refusal) || !refusal.SeatsLost() || !strings.Contains(err.Error(), "seats A19 are no longer selectable") {
 				t.Fatalf("PreparePayment(A19) error = %v, want lost seats", err)
 			}
+			if !refusal.PageCleared() {
+				t.Fatal("the page counts as unfit for another look")
+			}
 			if !test.price && !errors.Is(err, ErrSeatHoldRefused) {
 				t.Fatalf("PreparePayment(A19) error = %v, want a refused hold", err)
 			}
@@ -162,5 +165,60 @@ func TestALookLeavesThePageAloneForEveryPartySize(t *testing.T) {
 	}
 	if presses, err := root.page.Evaluate("window.partyPresses || 0"); err != nil || presses != 0 {
 		t.Fatalf("party size presses = %v (%v), want none before there are seats to press", presses, err)
+	}
+}
+
+// A ticket limit is no lost race: CGV would refuse any other seats as well.
+func TestAnAlertAboutTheAccountIsNotALostRace(t *testing.T) {
+	fake, root := newFakeCGV(t)
+	showtime := fake.showtime(t, 0, "1")
+	if _, err := root.openSeats(t.Context(), showtime, 1); err != nil {
+		t.Fatal(err)
+	}
+	if err := root.evaluate(`(() => { window.priceRefusal = '1인 최대 8매까지 예매할 수 있는 좌석입니다.'; return true; })()`, nil); err != nil {
+		t.Fatal(err)
+	}
+	target := catalogpb.Showtime_builder{Id: &showtime.ID}.Build()
+	_, err := root.PreparePayment(t.Context(), target, []string{"A19"})
+	var refusal *seatRefusal
+	if !errors.As(err, &refusal) || refusal.SeatsLost() || !errors.Is(err, ErrSeatAlert) || errors.Is(err, ErrSeatHoldRefused) || !refusal.PageCleared() {
+		t.Fatalf("error = %v, want an alert that lost no race on a page that is clean again", err)
+	}
+	if _, err := root.openSeats(t.Context(), showtime, 1); err != nil || root.seatPath != seatPathSamePage {
+		t.Fatalf("the next look went by %s: %v", root.seatPath, err)
+	}
+	// An alert that cannot be closed would be read as the answer to the next seats.
+	if err := root.evaluate(`(() => { document.body.insertAdjacentHTML('beforeend', '<div role="dialog">처리 중</div>'); return true; })()`, nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := root.PreparePayment(t.Context(), target, []string{"A19"}); !errors.As(err, &refusal) || refusal.PageCleared() {
+		t.Fatalf("error = %v, want a page that is not clean", err)
+	}
+}
+
+func TestAnAcceptedHoldWithoutAnAmountIsHandedOver(t *testing.T) {
+	fake, root := newFakeCGV(t)
+	showtime := fake.showtime(t, 0, "1")
+	if _, err := root.openSeats(t.Context(), showtime, 1); err != nil {
+		t.Fatal(err)
+	}
+	const alert = "이미 선택된 좌석입니다."
+	if err := root.evaluate(`(() => {
+		new MutationObserver(() => {
+			const pay = [...document.querySelectorAll('button')].find(button => button.textContent.startsWith('15,000'));
+			if (!pay) return;
+			pay.remove();
+			raiseAlert('`+alert+`', () => {});
+		}).observe(root, {childList: true});
+		return true;
+	})()`, nil); err != nil {
+		t.Fatal(err)
+	}
+	held, err := root.PreparePayment(t.Context(), catalogpb.Showtime_builder{Id: &showtime.ID}.Build(), []string{"A19"})
+	if err != nil || held.GetTotalPrice() != "" || !slices.Equal(held.GetSeatLabels(), []string{"A19"}) || !root.preparedPayment {
+		t.Fatalf("PreparePayment() = %v, %v; want the held seats without an amount", held, err)
+	}
+	if text := root.seatDialogText(); !strings.Contains(text, alert) {
+		t.Fatalf("alert = %q, want it left to the person who pays", text)
 	}
 }
