@@ -123,7 +123,7 @@ func TestTheSurveyTakesOnlyCatalogTheaters(t *testing.T) {
 
 func TestSurveyedTheatersTakeTurns(t *testing.T) {
 	t.Parallel()
-	if (&embeddedProbe{}).nextSurveyTheater() != "" {
+	if (&embeddedProbe{}).nextSurveyTheater(false) != "" {
 		t.Fatal("a scanner without statistics surveyed a theater")
 	}
 	store := &openingStoreFake{history: application.OpeningHistory{SurveyTheaterIDs: []string{}}}
@@ -132,25 +132,33 @@ func TestSurveyedTheatersTakeTurns(t *testing.T) {
 		t.Fatal(err)
 	}
 	embedded := &embeddedProbe{openings: openings}
-	if embedded.nextSurveyTheater() != "" {
+	if embedded.nextSurveyTheater(false) != "" {
 		t.Fatal("an empty survey list surveyed a theater")
 	}
 	if err := openings.SetSurveyTheaters(t.Context(), []string{"a", "b", "c"}); err != nil {
 		t.Fatal(err)
 	}
-	embedded.scheduleCycles = 0
-	turns := make([]string, 0, 8)
-	for range 8 {
-		turns = append(turns, embedded.nextSurveyTheater())
+	turns := make([]string, 0, 25)
+	for range 25 {
+		turns = append(turns, embedded.nextSurveyTheater(false))
 	}
-	if !slices.Equal(turns, []string{"a", "", "b", "", "c", "", "a", ""}) {
-		t.Fatalf("turns = %v", turns)
+	want := make([]string, 25)
+	want[0], want[8], want[16], want[24] = "a", "b", "c", "a"
+	if !slices.Equal(turns, want) {
+		t.Fatalf("turns = %q", turns)
 	}
 	// A shorter list starts over instead of running past its end.
 	if err := openings.SetSurveyTheaters(t.Context(), []string{"x"}); err != nil {
 		t.Fatal(err)
 	}
-	if got := embedded.nextSurveyTheater(); got != "x" {
+	for range surveyEvery - 1 {
+		embedded.nextSurveyTheater(false)
+	}
+	// A survey that is due in a busy cycle is put off, not lost.
+	if got := embedded.nextSurveyTheater(true); got != "" {
+		t.Fatalf("a busy cycle surveyed %q", got)
+	}
+	if got := embedded.nextSurveyTheater(false); got != "x" {
 		t.Fatalf("turn after shortening = %q", got)
 	}
 }
