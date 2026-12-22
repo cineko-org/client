@@ -103,11 +103,54 @@ func ReadSnapshot(path string, query Query) (snapshot Snapshot, resultErr error)
 	if err != nil {
 		return Snapshot{}, fmt.Errorf("stat client log: %w", err)
 	}
-	offset := boundedLogOffset(info.Size())
+	offset := max(info.Size()-maximumScanBytes, 0)
 	if _, err := file.Seek(offset, io.SeekStart); err != nil {
 		return Snapshot{}, fmt.Errorf("seek client log: %w", err)
 	}
-	return scanSnapshot(file, offset, info.Size(), query, limit)
+	window := logWindow{records: file, bytes: info.Size() - offset, truncated: offset > 0}
+	if offset > 0 {
+		return scanSnapshot(window, query, limit)
+	}
+	// A journal that was started recently continues the previous one.
+	previous, err := os.Open(path + previousJournalSuffix) // #nosec G304 -- it is kept beside the application-owned journal.
+	if errors.Is(err, os.ErrNotExist) {
+		return scanSnapshot(window, query, limit)
+	}
+	if err != nil {
+		return Snapshot{}, fmt.Errorf("open previous client log: %w", err)
+	}
+	defer func() {
+		resultErr = errors.Join(resultErr, previous.Close())
+	}()
+	if window, err = window.after(previous); err != nil {
+		return Snapshot{}, err
+	}
+	return scanSnapshot(window, query, limit)
+}
+
+// logWindow is the newest part of the journal. It begins inside a record when
+// it is truncated.
+type logWindow struct {
+	records   io.Reader
+	bytes     int64
+	truncated bool
+}
+
+// after puts as much of the end of the previous journal before the window as
+// one scan still reads.
+func (window logWindow) after(previous *os.File) (logWindow, error) {
+	info, err := previous.Stat()
+	if err != nil {
+		return logWindow{}, fmt.Errorf("stat previous client log: %w", err)
+	}
+	offset := max(info.Size()-(maximumScanBytes-window.bytes), 0)
+	if _, err := previous.Seek(offset, io.SeekStart); err != nil {
+		return logWindow{}, fmt.Errorf("seek previous client log: %w", err)
+	}
+	return logWindow{
+		records: io.MultiReader(previous, window.records),
+		bytes:   window.bytes + info.Size() - offset, truncated: offset > 0,
+	}, nil
 }
 
 func normalizedQueryLimit(limit int) int {
@@ -120,24 +163,17 @@ func normalizedQueryLimit(limit int) int {
 	return limit
 }
 
-func boundedLogOffset(size int64) int64 {
-	if size > maximumScanBytes {
-		return size - maximumScanBytes
-	}
-	return 0
-}
-
-func scanSnapshot(file *os.File, offset, size int64, query Query, limit int) (Snapshot, error) {
-	scanner := bufio.NewScanner(file)
+func scanSnapshot(window logWindow, query Query, limit int) (Snapshot, error) {
+	scanner := bufio.NewScanner(window.records)
 	scanner.Buffer(make([]byte, 64<<10), maximumLogLine)
-	if offset > 0 {
+	if window.truncated {
 		// The bounded tail normally begins in the middle of a JSON object.
 		// Discard that fragment before decoding complete JSONL records.
 		_ = scanner.Scan()
 	}
 	snapshot := Snapshot{
 		Entries:   make([]Entry, 0, limit),
-		Truncated: offset > 0, ScannedBytes: size - offset,
+		Truncated: window.truncated, ScannedBytes: window.bytes,
 	}
 	if !query.Since.IsZero() {
 		snapshot.StartedAt = query.Since.Format(time.RFC3339Nano)
