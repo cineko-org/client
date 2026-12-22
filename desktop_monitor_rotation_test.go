@@ -87,6 +87,7 @@ func rotationTargets(count int) []*localMonitorTarget {
 		target := testLocalMonitorTarget(fmt.Sprintf("show-%02d", index), time.Now().Add(time.Duration(index+1)*time.Hour))
 		target.watchCancellations = true
 		target.seatCount = 3
+		target.showtime.SetAvailableSeats(40)
 		targets = append(targets, target)
 	}
 	return targets
@@ -115,21 +116,44 @@ func TestMonitorKeepsOneTabPerShowtimeWithinTheTabLimit(t *testing.T) {
 	}
 }
 
-func TestMonitorNeverOpensMoreTabsThanTheLimit(t *testing.T) {
+func TestMonitorKeepsOneTabFreeForFreedSeats(t *testing.T) {
 	server := &roundServer{holding: true}
 	runtime := newRotationRuntime(server, 4)
 	targets := rotationTargets(30)
+	runtime.worker.trackFreeSeats(targets, time.Now())
 	for range 5 {
 		runtime.startExecutions(t.Context(), targets)
 	}
 	defer runtime.cancelAll()
+	if len(runtime.active) != 3 {
+		t.Fatalf("active tabs = %d, want 3 of the 4 taking turns", len(runtime.active))
+	}
+	for _, execution := range runtime.active {
+		if !execution.rotating || execution.urgent {
+			t.Fatalf("rotating = %t, urgent = %t, want a short round in turn", execution.rotating, execution.urgent)
+		}
+	}
+	for _, target := range targets[20:22] {
+		target.showtime.SetAvailableSeats(43)
+	}
+	runtime.worker.trackFreeSeats(targets, time.Now())
+	for range 5 {
+		runtime.startExecutions(t.Context(), targets)
+	}
 	if len(runtime.active) != 4 {
 		t.Fatalf("active tabs = %d, want the limit of 4", len(runtime.active))
 	}
+	urgent := 0
 	for _, execution := range runtime.active {
-		if !execution.rotating {
-			t.Fatal("a tab was opened to stay although more showtimes are waiting than there are tabs")
+		if execution.urgent {
+			urgent++
+			if execution.freed != 3 {
+				t.Fatalf("freed = %d, want 3", execution.freed)
+			}
 		}
+	}
+	if urgent != 1 {
+		t.Fatalf("urgent tabs = %d, want the reserved one", urgent)
 	}
 }
 
@@ -137,7 +161,7 @@ func TestMonitorRotatesEveryShowtimeThroughTheTabs(t *testing.T) {
 	server := &roundServer{result: application.ErrSeatUnavailable}
 	runtime := newRotationRuntime(server, 2)
 	targets := rotationTargets(7)
-	for range 14 {
+	for range 28 {
 		runtime.startExecutions(t.Context(), targets)
 		for len(runtime.active) > 0 {
 			runtime.handleResult(t.Context(), <-runtime.done)
@@ -165,33 +189,6 @@ func TestMonitorRotatesEveryShowtimeThroughTheTabs(t *testing.T) {
 	}
 }
 
-func TestMonitorChecksShowtimesWithEnoughFreeSeatsMoreOften(t *testing.T) {
-	server := &roundServer{result: application.ErrSeatUnavailable}
-	runtime := newRotationRuntime(server, 1)
-	targets := rotationTargets(6)
-	targets[4].showtime.SetAvailableSeats(3) // enough for the party of three
-	targets[2].showtime.SetAvailableSeats(2) // not enough
-	for range 24 {
-		runtime.startExecutions(t.Context(), targets)
-		runtime.handleResult(t.Context(), <-runtime.done)
-	}
-	rounds := make(map[string]int)
-	for _, showtime := range server.openedShowtimes() {
-		rounds[showtime]++
-	}
-	likely := rounds[targets[4].showtime.GetId()]
-	for index, target := range targets {
-		count := rounds[target.showtime.GetId()]
-		if count == 0 {
-			t.Fatalf("%s was never opened: %v", target.showtime.GetId(), rounds)
-		}
-		if index != 4 && count >= likely {
-			t.Fatalf("the showtime with enough free seats was opened %d times, %s %d times: %v",
-				likely, target.showtime.GetId(), count, rounds)
-		}
-	}
-}
-
 func TestMonitorOpensANewScheduleBeforeTheRotation(t *testing.T) {
 	server := &roundServer{result: application.ErrSeatUnavailable}
 	runtime := newRotationRuntime(server, 1)
@@ -204,21 +201,21 @@ func TestMonitorOpensANewScheduleBeforeTheRotation(t *testing.T) {
 	}
 }
 
-func TestMonitorFreesAHeldTabWhenMoreShowtimesAppear(t *testing.T) {
+func TestMonitorFreesEveryHeldTabWhenMoreShowtimesAppear(t *testing.T) {
 	server := &roundServer{holding: true}
-	runtime := newRotationRuntime(server, 2)
-	targets := rotationTargets(4)
-	runtime.startExecutions(t.Context(), targets[:2])
-	if len(runtime.active) != 2 {
-		t.Fatalf("active tabs = %d, want 2", len(runtime.active))
+	runtime := newRotationRuntime(server, 3)
+	targets := rotationTargets(5)
+	runtime.startExecutions(t.Context(), targets[:3])
+	if len(runtime.active) != 3 {
+		t.Fatalf("active tabs = %d, want 3", len(runtime.active))
 	}
 	runtime.startExecutions(t.Context(), targets)
 	defer runtime.cancelAll()
 	if len(runtime.active) != 2 {
-		t.Fatalf("active tabs = %d, want the limit of 2", len(runtime.active))
+		t.Fatalf("active tabs = %d, want 2 of the 3 taking turns", len(runtime.active))
 	}
-	for _, target := range targets[2:] {
-		if runtime.active[localMonitorTargetKey(target)] == nil {
+	for _, target := range targets[3:] {
+		if execution := runtime.active[localMonitorTargetKey(target)]; execution == nil || !execution.rotating {
 			t.Fatalf("%s is still waiting behind tabs that were opened to stay", target.showtime.GetId())
 		}
 	}

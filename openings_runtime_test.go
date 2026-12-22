@@ -138,11 +138,12 @@ func TestSurveyedTheatersTakeTurns(t *testing.T) {
 	if err := openings.SetSurveyTheaters(t.Context(), []string{"a", "b", "c"}); err != nil {
 		t.Fatal(err)
 	}
-	turns := make([]string, 0, 4)
-	for range 4 {
+	embedded.scheduleCycles = 0
+	turns := make([]string, 0, 8)
+	for range 8 {
 		turns = append(turns, embedded.nextSurveyTheater())
 	}
-	if !slices.Equal(turns, []string{"a", "b", "c", "a"}) {
+	if !slices.Equal(turns, []string{"a", "", "b", "", "c", "", "a", ""}) {
 		t.Fatalf("turns = %v", turns)
 	}
 	// A shorter list starts over instead of running past its end.

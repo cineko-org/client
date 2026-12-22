@@ -18,6 +18,8 @@ github.com/cineko-org/contracts/v3 v3.8.0 h1:9DGTkjwxmqPbd7YB6XMvYpcEDBuYkSdb2NF
 github.com/cineko-org/contracts/v3 v3.8.0/go.mod h1:IYNlT5dR+P6+vJxc3sdHD+7qLKMDZCs8DuXDwxhi1ZA=
 github.com/cineko-org/probe/v2 v2.9.0 h1:GVPN8tOeaTqUu7kga7IzSpDgzZtq0dBFznINnlXByaw=
 github.com/cineko-org/probe/v2 v2.9.0/go.mod h1:75tu9CQhz0V05wovsuvWxyYC4wU9uzwxmeYpvP0sdeE=
+github.com/cineko-org/probe/v2 v2.9.1 h1:7o15eqTfT23w8hFO8roAr5uEyUM8qLbpBErGWD9HKsc=
+github.com/cineko-org/probe/v2 v2.9.1/go.mod h1:75tu9CQhz0V05wovsuvWxyYC4wU9uzwxmeYpvP0sdeE=
 github.com/davecgh/go-spew v1.1.2-0.20180830191138-d8f796af33cc h1:U9qPSI2PIWSS1VwoXQT9A3Wy9MM3WgvqSxFWenqJduM=
 github.com/davecgh/go-spew v1.1.2-0.20180830191138-d8f796af33cc/go.mod h1:J7Y8YcW2NihsgmVo/mv3lAwl/skON4iLHjSsI+c5H38=
 github.com/deckarep/golang-set/v2 v2.9.0 h1:prva4eP9UysWagLyKrtn074ughi0NnkIf0A4M5yOCKI=

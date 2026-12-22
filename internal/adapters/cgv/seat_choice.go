@@ -168,6 +168,23 @@ func (adapter *Adapter) seatDialogText() string {
 	return state.Dialog
 }
 
+// seatAlertText returns the text of an alert that waits for "확인", or "".
+// The overlay CGV shows while it works has no such button.
+func (adapter *Adapter) seatAlertText() string {
+	const expression = `(() => {
+		const normalize = value => (value || '').replace(/\s+/g, ' ').trim();` + visibleDialogScript + `
+		const dialog = visibleDialog();
+		const waits = dialog && window.__cinekoQueryAll('button', dialog)
+			.some(button => normalize(button.innerText || button.textContent) === '확인');
+		return waits ? normalize(dialog.innerText || dialog.textContent).slice(0, 300) : '';
+	})()`
+	var text string
+	if err := adapter.evaluate(expression, &text); err != nil {
+		return ""
+	}
+	return text
+}
+
 // dismissSeatDialog closes the alert so it does not cover the next attempt.
 func (adapter *Adapter) dismissSeatDialog() {
 	const expression = `(() => {
