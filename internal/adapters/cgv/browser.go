@@ -14,6 +14,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/cineko-org/client/internal/domain"
 	"github.com/cineko-org/client/internal/logging"
 	"github.com/cineko-org/probe/v2/networkcapture"
 	"github.com/cineko-org/probe/v2/networkcapture/playwrightcapture"
@@ -56,6 +57,8 @@ type BrowserConfig struct {
 	Proxy               *BrowserProxy
 	Capacity            int
 	NetworkCapture      *networkcapture.Store
+	// ObserveSeats is told of every seat map CGV sends. It must not block.
+	ObserveSeats func(showtime domain.Showtime, seats []domain.LiveSeat, at time.Time)
 	// Display is the X display a headed browser opens on, as ":101". Empty
 	// keeps the DISPLAY of the process.
 	Display string
@@ -161,6 +164,7 @@ type Adapter struct {
 	networkStarts      sync.Map
 	networkCompleted   sync.Map
 	networkCapture     *networkcapture.Store
+	observeSeats       func(domain.Showtime, []domain.LiveSeat, time.Time)
 	rateLimit          *networkcapture.RateLimitGate
 	rateLimitAutomated bool
 	paymentHandoff     atomic.Bool
@@ -396,7 +400,8 @@ func newAdapter(
 		userAgent:         selectedUserAgent,
 		userAgentMetadata: identity.metadata, webGLIdentity: identity.webGL,
 		blockResources: config.BlockResources, networkCapture: config.NetworkCapture,
-		rateLimit: config.NetworkCapture.RateLimit(), rateLimitAutomated: config.Headless || config.StartMinimized,
+		observeSeats: config.ObserveSeats,
+		rateLimit:    config.NetworkCapture.RateLimit(), rateLimitAutomated: config.Headless || config.StartMinimized,
 	}
 	if adapter.networkCapture == nil {
 		adapter.networkCapture, err = networkcapture.NewStore(filepath.Join(config.ArtifactsDir, "network"), logging.Logger(), networkcapture.WithDebug(logging.DebugEnabled()))
@@ -612,8 +617,8 @@ func (adapter *Adapter) OpenTab(parent context.Context) (*Adapter, error) {
 		ctx: ctx, cancelContext: cancel, owner: adapter,
 		browserContext: adapter.browserContext, page: page, identitySession: identitySession,
 		artifactsDir: adapter.artifactsDir, seatResponses: make(chan seatNetworkResponse, 8),
-		networkCapture: adapter.networkCapture,
-		rateLimit:      adapter.rateLimit, rateLimitAutomated: true,
+		networkCapture: adapter.networkCapture, observeSeats: adapter.observeSeats,
+		rateLimit: adapter.rateLimit, rateLimitAutomated: true,
 		userAgent: adapter.userAgent, userAgentMetadata: adapter.userAgentMetadata,
 		webGLIdentity: adapter.webGLIdentity, blockResources: adapter.blockResources,
 	}

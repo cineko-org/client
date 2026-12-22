@@ -77,6 +77,10 @@ func runClient() (runErr error) {
 		return err
 	}
 	defer browsers.Close()
+	seatHistory := openSeatHistory(context.Background())
+	// Deferred before the probe closes, so it runs after the last read.
+	defer seatHistory.Close()
+	browsers.ObserveSeats(seatRecorder(seatHistory))
 	scheduleChanged := make(chan struct{}, 1)
 	monitoringSummary := newMonitoringSummary(time.Now())
 	stopMonitoringSummary := monitoringSummary.start(5 * time.Minute)
@@ -84,7 +88,7 @@ func runClient() (runErr error) {
 	openings := loadShowtimeOpenings(context.Background(), store)
 	// Deferred before the probe closes, so it runs after the last read.
 	defer saveOpeningBaseline(context.Background(), openings)
-	embeddedProbe, err := startEmbeddedProbe(context.Background(), store, dataDir, scheduleChanged, networkCapture, monitoringSummary, openings)
+	embeddedProbe, err := startEmbeddedProbe(context.Background(), store, dataDir, scheduleChanged, networkCapture, monitoringSummary, openings, seatHistory)
 	if err != nil {
 		return err
 	}
