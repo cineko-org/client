@@ -5,9 +5,11 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/cineko-org/client/internal/testsupport/memoryrepo"
@@ -177,7 +179,7 @@ func TestABookingBrowserLoginLossSkipsTheQuickRetryAndCountsAsReported(t *testin
 	t.Parallel()
 	server, clock, published, checks := accountServer(t, true, nil, errLoggedOut)
 	_, _ = server.checkAuthentication()
-	server.NotifyBookingPreparationFailed(errors.New("CGV authentication is required"), true)
+	server.NotifyBookingBrowserFailed(errors.New("CGV authentication is required"), true)
 	passAccountTime(server, clock, 4*time.Minute)
 	if *checks != 1 || len(published.events) != 1 {
 		t.Fatalf("checks/alerts = %d/%d, want 1/1", *checks, len(published.events))
@@ -185,6 +187,86 @@ func TestABookingBrowserLoginLossSkipsTheQuickRetryAndCountsAsReported(t *testin
 	passAccountTime(server, clock, 10*time.Minute)
 	if *checks != 2 || len(published.events) != 1 {
 		t.Fatalf("checks/alerts after the retry = %d/%d, want 2/1", *checks, len(published.events))
+	}
+}
+
+func TestALookThatMissesTheLoginStopsNothingUntilACheckAgrees(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		failed := errors.New("CGV page did not answer")
+		server, clock, published, checks := accountServer(t, true, nil, nil, failed, errLoggedOut)
+		var demands []bool
+		server.bookingDemandChanged = func(active bool) { demands = append(demands, active) }
+		blocked := ""
+		server.monitoringBlockReason = func() string { return blocked }
+		_, _ = server.checkAuthentication()
+		demands = nil
+		report := func() {
+			server.NotifyBookingPreparationFailed(errors.New("CGV offers a booking without login"), true)
+			synctest.Wait()
+		}
+
+		// Reports that keep coming have the account checked every five minutes.
+		for range 10 {
+			report()
+			clock.pass(time.Minute)
+		}
+		if *checks != 3 || len(demands) != 0 || len(published.events) != 0 || server.account.GetAuthenticated() == nil {
+			t.Fatalf("after unconfirmed reports: checks = %d, demand = %v, alerts = %v, account = %v", *checks, demands, published.events, server.account)
+		}
+		blocked = "CGV 요청 제한"
+		report()
+		blocked = ""
+		server.NotifyBookingPreparationFailed(nil, true)
+		server.NotifyBookingPreparationFailed(failed, false)
+		synctest.Wait()
+		if *checks != 3 {
+			t.Fatalf("checks = %d, want none for these reports", *checks)
+		}
+		report()
+		if *checks != 4 || !slices.Equal(demands, []bool{false}) || len(published.events) != 1 || server.account.GetUnauthenticated() == nil {
+			t.Fatalf("after a confirmed report: checks = %d, demand = %v, alerts = %v, account = %v", *checks, demands, published.events, server.account)
+		}
+		// The account watch goes on from here.
+		clock.pass(accountRetryInterval)
+		report()
+		if *checks != 4 {
+			t.Fatal("a look had a known loss checked again")
+		}
+	})
+}
+
+func TestARecheckDoesNotOverrideANewerAccountState(t *testing.T) {
+	t.Parallel()
+	server, _, published, _ := accountServer(t, true, errLoggedOut)
+	doubted := accountStateMessage("authenticated", "", server.clock.Now())
+	server.account = accountStateMessage("authenticated", "", server.clock.Now())
+	server.recheckLogin(doubted)
+	if server.account.GetAuthenticated() == nil || len(published.events) != 0 {
+		t.Fatalf("account/alerts = %v/%v, want the newer login kept", server.account, published.events)
+	}
+}
+
+func TestALoginThatComesAndGoesIsReportedHourly(t *testing.T) {
+	t.Parallel()
+	server, clock, published, _ := accountServer(t, true, nil)
+	lost := errors.New("CGV authentication is required")
+	_, _ = server.checkAuthentication()
+	for range 6 {
+		server.NotifyBookingBrowserFailed(lost, true)
+		passAccountTime(server, clock, accountRetryInterval)
+		if server.account.GetAuthenticated() == nil {
+			t.Fatalf("account = %v, want the login found again", server.account)
+		}
+		server.NotifyBookingCapacityChanged()
+		clock.pass(loginHeldAfter - time.Minute)
+	}
+	if len(published.events) != 2 {
+		t.Fatalf("alerts within 84 minutes = %d, want 2", len(published.events))
+	}
+	clock.pass(time.Minute)
+	server.NotifyBookingBrowserFailed(lost, true)
+	if len(published.events) != 3 {
+		t.Fatal("the loss of a login that had held was not reported")
 	}
 }
 

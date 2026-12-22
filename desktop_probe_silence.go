@@ -96,11 +96,14 @@ func (silence *scannerSilence) run(ctx context.Context) {
 	}
 }
 
-// announceScannerSilence tells everyone whose runtime runs that the scanner
-// stopped or resumed watching, in the app and through their webhooks. It uses
-// the kind the webhook settings offer for a search that stopped.
+// announceScannerSilence tells everyone with an active monitor that the
+// scanner stopped or resumed watching, in the app and through their webhooks.
+// It uses the kind the webhook settings offer for a search that stopped.
 func (runtimes *userRuntimes) announceScannerSilence(silent bool) {
 	for _, runtime := range runtimes.live() {
+		if !runtime.server.HasActiveMonitors(runtimes.ctx) {
+			continue
+		}
 		event := scannerSilenceEvent(runtime.userID, silent)
 		runtime.server.RecordLocalSystemEvent(event)
 		if err := runtime.hooks.Publish(runtimes.ctx, event); err != nil {

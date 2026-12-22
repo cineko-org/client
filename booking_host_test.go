@@ -5,6 +5,7 @@ import (
 	"time"
 
 	"github.com/cineko-org/client/internal/adapters/browserfactory"
+	"github.com/cineko-org/client/internal/adapters/cgv"
 )
 
 func TestBookingHostResetPreservesPaymentWinner(t *testing.T) {
@@ -55,4 +56,23 @@ func TestBookingHostResetWaitsForSeatAttemptBeforeDecidingOwnership(t *testing.T
 		t.Fatal("reset discarded the successful seat attempt before payment retention")
 	}
 	host.Close()
+}
+
+// Closing the tab can wait for a question in a payment pop-up. The browser of
+// a payment is released as a whole, within the limits of the pool.
+func TestAPaymentTabIsClosedWithItsBrowserOnly(t *testing.T) {
+	for _, retained := range []bool{true, false} {
+		host := newBookingAutomationHost(nil, nil)
+		parent := &browserfactory.WarmAutomation{}
+		tabClosed := false
+		adapter := &cgv.Adapter{}
+		adapter.AddCloseHook(func() { tabClosed = true })
+		tab := &bookingTabAutomation{Adapter: adapter, host: host, parent: parent, retained: retained}
+		host.parent, host.winner = parent, tab
+		host.tabs[tab] = struct{}{}
+		tab.Close()
+		if tabClosed == retained || host.winner != nil || (host.parent == nil) != retained {
+			t.Errorf("retained %t: tab closed = %t, winner = %v, browser released = %t", retained, tabClosed, host.winner, host.parent == nil)
+		}
+	}
 }

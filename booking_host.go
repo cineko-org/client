@@ -297,11 +297,14 @@ func (automation *bookingTabAutomation) Close() {
 	retained := automation.retained
 	automation.mu.Unlock()
 	automation.host.removeTab(automation)
+	if retained {
+		// The whole browser goes, which the pool enforces. The tab alone may
+		// not close while a payment pop-up asks something.
+		automation.host.releasePayment(automation.parent)
+		return
+	}
 	if !automation.keep() {
 		automation.Adapter.Close()
-	}
-	if retained {
-		automation.host.releasePayment(automation.parent)
 	}
 }
 
@@ -352,8 +355,8 @@ func (host *bookingAutomationHost) releasePayment(parent *browserfactory.WarmAut
 	host.winner = nil
 	dropped := host.dropSeatPages()
 	host.mu.Unlock()
-	closeSeatPages(dropped)
 	parent.Close()
+	closeSeatPages(dropped)
 	logging.Info(context.Background(), "cgv.booking.host.released",
 		"event", "cgv.booking.host.released", "scenario", "booking_monitoring",
 		"operation", "release_payment_browser", "outcome", "completed")
@@ -373,11 +376,12 @@ func (host *bookingAutomationHost) invalidate(parent *browserfactory.WarmAutomat
 	}
 	dropped := host.dropSeatPages()
 	host.mu.Unlock()
+	// The browser goes first, so that no tab of a hung one is waited for.
+	parent.Close()
 	closeSeatPages(dropped)
 	for _, tab := range tabs {
 		tab.discard()
 	}
-	parent.Close()
 }
 
 func (host *bookingAutomationHost) Reset() {
@@ -402,12 +406,10 @@ func (host *bookingAutomationHost) Reset() {
 	}
 	dropped := host.dropSeatPages()
 	host.mu.Unlock()
+	parent.Close()
 	closeSeatPages(dropped)
 	for _, tab := range tabs {
 		tab.discard()
-	}
-	if parent != nil {
-		parent.Close()
 	}
 }
 

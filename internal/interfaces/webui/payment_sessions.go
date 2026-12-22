@@ -15,7 +15,7 @@ const (
 	// has not reached the payment page. On 2026-12-20 a hold on the IMAX hall
 	// lapsed between 5 and 6.5 minutes after it was made.
 	seatHoldWindow = 5 * time.Minute
-	// unattendedHoldLimit is when a hold nobody works on is given up. It lies
+	// unattendedHoldLimit is when a hold nobody has touched is given up. It lies
 	// past the longest hold measured, so CGV has released the seats.
 	unattendedHoldLimit = 7 * time.Minute
 	// maxUnattendedHolds is how many holds in a row a monitor may lose to an
@@ -40,7 +40,7 @@ type paymentSession struct {
 }
 
 // SetPaymentAttendance tells the server how to learn whether a person has
-// used the payment window. With it, a hold nobody works on is released after
+// used the payment window. With it, a hold nobody has touched is released after
 // unattendedHoldLimit. Without it the server cannot rule out a payment in
 // progress and keeps the window for paymentSessionTTL.
 func (server *Server) SetPaymentAttendance(seenSince func(since time.Time) bool) {

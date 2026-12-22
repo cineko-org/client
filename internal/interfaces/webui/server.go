@@ -198,8 +198,13 @@ type Server struct {
 	// many checks in a row ended in an error.
 	accountSettledAt time.Time // protected by accountMu
 	accountFailures  int       // protected by accountMu
-	// loginLostAt is when the person was last told to log in again.
-	loginLostAt     time.Time // protected by accountMu
+	// loginLostAt is when the person was last told to log in again. It is
+	// forgotten once a login has held for loginHeldAfter.
+	loginLostAt time.Time // protected by accountMu
+	// loggedInSince is when the present login was confirmed, zero without one.
+	loggedInSince time.Time // protected by accountMu
+	// loginDoubtedAt is when a look's report last had the account checked.
+	loginDoubtedAt  time.Time // protected by accountMu
 	paymentMu       sync.Mutex
 	paymentSessions map[string]*paymentSession
 	appLink         string // protected by paymentMu
@@ -380,19 +385,16 @@ func (server *Server) NotifyBookingCapacityChanged() {
 		server.bookingPreparationError = ""
 		server.tasksMu.Unlock()
 		if recovering {
-			// Only a logged-in browser becomes ready, so the next loss is news.
-			server.accountMu.Lock()
-			server.loginLostAt = time.Time{}
-			server.accountMu.Unlock()
 			logging.Info(server.lifetimeContext(), "booking.browser.ready", "event", "booking.browser.ready", "scenario", "booking_monitoring", "outcome", "recovered")
 		}
 	}
 	server.signalExecutionAvailable()
 }
 
-// NotifyBookingPreparationFailed makes startup failures visible without
-// changing the monitor's pending intent or retrying invalid credentials.
-func (server *Server) NotifyBookingPreparationFailed(err error, authenticationFailure bool) {
+// NotifyBookingBrowserFailed makes startup failures of the booking browser
+// visible without changing the monitor's pending intent or retrying invalid
+// credentials.
+func (server *Server) NotifyBookingBrowserFailed(err error, authenticationFailure bool) {
 	if err == nil {
 		return
 	}
@@ -466,13 +468,13 @@ func (server *Server) refreshBookingDemand(ctx context.Context) {
 	server.accountMu.RLock()
 	authenticated := server.account != nil && server.account.GetAuthenticated() != nil
 	server.accountMu.RUnlock()
-	server.bookingDemandChanged(authenticated && server.hasActiveMonitors(ctx))
+	server.bookingDemandChanged(authenticated && server.HasActiveMonitors(ctx))
 	server.signalExecutionAvailable()
 }
 
-// hasActiveMonitors reports whether the person has a monitor that waits for
+// HasActiveMonitors reports whether the person has a monitor that waits for
 // or watches a showtime.
-func (server *Server) hasActiveMonitors(ctx context.Context) bool {
+func (server *Server) HasActiveMonitors(ctx context.Context) bool {
 	if strings.TrimSpace(server.userID) == "" {
 		return false
 	}
@@ -667,16 +669,21 @@ func (server *Server) checkAuthentication() (bool, error) {
 	server.accountMu.Lock()
 	server.account = accountStateMessage("checking", "", server.clock.Now())
 	server.accountMu.Unlock()
+	authenticated, err := server.readLogin()
+	server.setAccountState(authenticated, err)
+	return authenticated, err
+}
+
+// readLogin asks CGV in a browser of its own whether the account is logged in.
+func (server *Server) readLogin() (bool, error) {
 	ctx, cancel := context.WithTimeout(server.rootContext, 45*time.Second)
 	defer cancel()
 	automation, err := server.factory(ctx, true, AutomationSession, "account")
-	authenticated := false
-	if err == nil {
-		defer automation.Close()
-		authenticated, err = automation.IsAuthenticated(ctx)
+	if err != nil {
+		return false, err
 	}
-	server.setAccountState(authenticated, err)
-	return authenticated, err
+	defer automation.Close()
+	return automation.IsAuthenticated(ctx)
 }
 
 func (server *Server) setAccountState(authenticated bool, err error) {
@@ -693,14 +700,19 @@ func (server *Server) setAccountState(authenticated bool, err error) {
 	now := server.clock.Now()
 	server.account = accountStateMessage(status, message, now)
 	server.accountSettledAt = now
-	switch status {
-	case "error":
+	if status == "error" {
 		server.accountFailures++
-	case "authenticated":
+	} else {
 		server.accountFailures = 0
-		server.loginLostAt = time.Time{}
-	default:
-		server.accountFailures = 0
+	}
+	switch held := !server.loggedInSince.IsZero(); {
+	case status == "authenticated" && !held:
+		server.loggedInSince = now
+	case status != "authenticated" && held:
+		if now.Sub(server.loggedInSince) >= loginHeldAfter {
+			server.loginLostAt = time.Time{}
+		}
+		server.loggedInSince = time.Time{}
 	}
 	server.accountMu.Unlock()
 	if err != nil {

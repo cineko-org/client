@@ -108,7 +108,7 @@ func TestOnlyACompleteReadEndsAPause(t *testing.T) {
 			return nil
 		}
 		embedded.runScheduleCycle(t.Context())
-		if embedded.pauseLeft() != 3*time.Minute || embedded.recovery.refusals != 1 {
+		if embedded.pauseLeft() != 15*time.Minute || embedded.recovery.refusals != 1 {
 			t.Fatalf("after an incomplete read: %+v", embedded.recovery)
 		}
 		time.Sleep(embedded.pauseLeft())
@@ -116,7 +116,7 @@ func TestOnlyACompleteReadEndsAPause(t *testing.T) {
 		embedded.runScheduleCycle(t.Context())
 		// A refusal at half rate goes on where the last one stopped.
 		result(probe.ErrProviderAccessBlocked)
-		if embedded.pauseLeft() != 7*time.Minute {
+		if embedded.pauseLeft() != 30*time.Minute {
 			t.Fatalf("pause of a second refusal = %s", embedded.pauseLeft())
 		}
 	})

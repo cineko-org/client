@@ -12,13 +12,6 @@ const (
 	// paymentPageInterval is how often the open payment page is read. The
 	// read stays inside the browser and sends nothing to CGV.
 	paymentPageInterval = 5 * time.Second
-	// attendanceInterval is how often, from unattendedHoldLimit on, a hold
-	// is checked for a person who still works on it.
-	attendanceInterval = 30 * time.Second
-	// recentInputWindow is how long a person counts as still working after
-	// their last input. Approving a payment in a phone app takes minutes in
-	// which the payment window receives none.
-	recentInputWindow = 5 * time.Minute
 	// paymentCompletedEventKind is the kind the webhook settings offer as
 	// "payment finished".
 	paymentCompletedEventKind = "payment.completed"
@@ -60,15 +53,10 @@ func (server *Server) followPayment(monitorID string, session *paymentSession) {
 		return
 	}
 	server.noteAttendance(monitorID, session)
-	server.rearmPaymentTimer(monitorID, session, &session.pageTimer, paymentPageInterval)
-}
-
-// rearmPaymentTimer runs timer again unless the session has ended.
-func (server *Server) rearmPaymentTimer(monitorID string, session *paymentSession, timer **time.Timer, after time.Duration) {
 	server.paymentMu.Lock()
 	defer server.paymentMu.Unlock()
-	if server.paymentSessions[monitorID] == session && *timer != nil {
-		(*timer).Reset(after)
+	if server.paymentSessions[monitorID] == session && session.pageTimer != nil {
+		session.pageTimer.Reset(paymentPageInterval)
 	}
 }
 
@@ -95,22 +83,15 @@ func (server *Server) noteAttendance(monitorID string, session *paymentSession) 
 	session.touched = server.forgetUntouchedHold(monitorID)
 }
 
-// releaseUnattendedHold gives up a hold nobody works on any more. It asks
-// again every attendanceInterval while somebody does.
+// releaseUnattendedHold gives up a hold nobody has touched. One that somebody
+// has touched stays until paymentSessionTTL however long the window receives
+// no input: the person may be approving the payment in a phone app.
 func (server *Server) releaseUnattendedHold(monitorID string, session *paymentSession) {
-	attendance := server.attendance()
-	if attendance == nil {
-		return
+	// The read takes a moment in which the person can still arrive.
+	evidence := readPaymentEvidence(session.automation)
+	if server.holdUntouched(session) {
+		server.endHold(monitorID, session, evidence)
 	}
-	since := server.clock.Now().Add(-recentInputWindow)
-	if since.Before(session.heldAt) {
-		since = session.heldAt
-	}
-	if attendance(since) {
-		server.rearmPaymentTimer(monitorID, session, &session.holdTimer, attendanceInterval)
-		return
-	}
-	server.endHold(monitorID, session, readPaymentEvidence(session.automation))
 }
 
 func (server *Server) expirePaymentSession(monitorID string, session *paymentSession) {

@@ -13,11 +13,13 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/http/httptrace"
 	"net/netip"
 	"net/url"
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/cineko-org/client/internal/logging"
@@ -552,11 +554,19 @@ func send(client *http.Client, request *http.Request) error {
 	// delivery shares the same request-ID and structured HTTP logging boundary.
 	observedClient := *client
 	observedClient.Transport = logging.RoundTripper(client.Transport)
+	var written atomic.Bool
+	request = request.WithContext(httptrace.WithClientTrace(request.Context(), &httptrace.ClientTrace{
+		WroteRequest: func(info httptrace.WroteRequestInfo) { written.Store(info.Err == nil) },
+	}))
 	response, err := observedClient.Do(request)
 	if err != nil {
+		// A receiver that got the request and is slow to answer has most
+		// likely taken it, so another attempt would tell the person twice.
+		var failure net.Error
+		unanswered := written.Load() && errors.As(err, &failure) && failure.Timeout()
 		// url.Error includes the complete webhook URL. Discord, Slack, and
 		// custom webhook paths frequently contain credentials.
-		return &deliveryError{message: "webhook request failed", temporary: true}
+		return &deliveryError{message: "webhook request failed", temporary: !unanswered}
 	}
 	defer func() { _ = response.Body.Close() }()
 	_, _ = io.Copy(io.Discard, io.LimitReader(response.Body, 4096))

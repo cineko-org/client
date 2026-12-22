@@ -153,21 +153,22 @@ func TestBookingPreparationFailureInvalidatesAuthenticationAndRecovers(t *testin
 	ready := false
 	var activeDemand bool
 	published := &webEventPublisher{}
+	clock := &movingClock{now: time.Now()}
 	server := &Server{
 		repository: memoryrepo.New(), userID: "user", ids: &webAtomicIDs{}, eventPublisher: published,
-		clock: webTestClock{time.Now()}, tasks: make(map[string]*clientpb.WebUITaskState),
+		clock: clock, tasks: make(map[string]*clientpb.WebUITaskState),
 		bookingDemandChanged:     func(active bool) { activeDemand = active },
 		bookingCapacityAvailable: func() bool { return ready },
 	}
 	server.account = accountStateMessage("authenticated", "", time.Now())
 	failure := errors.New("CGV authentication is required")
-	server.NotifyBookingPreparationFailed(failure, true)
-	server.NotifyBookingPreparationFailed(failure, true)
+	server.NotifyBookingBrowserFailed(failure, true)
+	server.NotifyBookingBrowserFailed(failure, true)
 	if server.account.GetAuthenticated() != nil || activeDemand {
 		t.Fatal("failed authentication still permits booking")
 	}
 	server.account = accountStateMessage("authenticated", "", time.Now())
-	server.NotifyBookingPreparationFailed(failure, true)
+	server.NotifyBookingBrowserFailed(failure, true)
 	if server.account.GetAuthenticated() != nil {
 		t.Fatal("deduplicating the error skipped authentication invalidation")
 	}
@@ -192,13 +193,15 @@ func TestBookingPreparationFailureInvalidatesAuthenticationAndRecovers(t *testin
 		t.Fatal("recovered browser retained stale error")
 	}
 	server.SetRemoteLinks("http://cineko.home.test:8787/", "")
-	server.NotifyBookingPreparationFailed(failure, true)
+	server.setAccountState(true, nil)
+	clock.pass(loginHeldAfter)
+	server.NotifyBookingBrowserFailed(failure, true)
 	if len(published.events) != 2 || published.events[1].GetMessage() != wantAlert+"\nhttp://cineko.home.test:8787/" {
 		t.Fatalf("published events after a second login loss = %v, want a new alert with the App link", published.events)
 	}
 	ready = true
 	server.NotifyBookingCapacityChanged()
-	server.NotifyBookingPreparationFailed(errors.New("browser did not start"), false)
+	server.NotifyBookingBrowserFailed(errors.New("browser did not start"), false)
 	if len(published.events) != 2 {
 		t.Fatalf("a local browser failure was sent to external targets: %v", published.events)
 	}

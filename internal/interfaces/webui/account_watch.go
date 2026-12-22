@@ -3,6 +3,9 @@ package webui
 import (
 	"context"
 	"time"
+
+	"github.com/cineko-org/client/internal/logging"
+	clientpb "github.com/cineko-org/contracts/v3/gen/go/cineko/client"
 )
 
 const (
@@ -20,6 +23,9 @@ const (
 	// loginReminderInterval is how often a person is told that the login is
 	// still missing.
 	loginReminderInterval = time.Hour
+	// loginHeldAfter is how long a login has to hold before its next loss is
+	// news. A login that comes and goes is reported as one that is missing.
+	loginHeldAfter = 10 * time.Minute
 	// unansweredAccountChecks is how many checks in a row may end in an
 	// error before the login counts as lost.
 	unansweredAccountChecks = 3
@@ -60,7 +66,7 @@ func (server *Server) accountCheckDue(ctx context.Context) bool {
 	case failed:
 		return elapsed >= accountRetryInterval
 	case loggedOut:
-		return elapsed >= loggedOutRecheckInterval && server.hasActiveMonitors(ctx)
+		return elapsed >= loggedOutRecheckInterval && server.HasActiveMonitors(ctx)
 	default:
 		return false
 	}
@@ -74,13 +80,52 @@ func (server *Server) skipQuickAccountRetry() {
 	server.accountMu.Unlock()
 }
 
+// NotifyBookingPreparationFailed takes the report of one look that CGV asked
+// for a login. One page is no proof, so the account is checked at once while
+// the other showtimes stay watched. A report within accountRetryInterval of
+// the last one is left alone: looks that keep failing report again.
+func (server *Server) NotifyBookingPreparationFailed(err error, authenticationFailure bool) {
+	if err == nil || !authenticationFailure || server.monitoringBlockReason != nil && server.monitoringBlockReason() != "" {
+		return
+	}
+	now := server.clock.Now()
+	server.accountMu.Lock()
+	doubted := server.account
+	due := doubted.GetAuthenticated() != nil && now.Sub(server.loginDoubtedAt) >= accountRetryInterval
+	if due {
+		server.loginDoubtedAt = now
+	}
+	server.accountMu.Unlock()
+	if due {
+		go server.recheckLogin(doubted)
+	}
+}
+
+// recheckLogin checks a login that a look doubted. Only a check that finds the
+// account logged out changes the account state, and with it the demand for a
+// booking browser. A state that somebody else has changed meanwhile is newer.
+func (server *Server) recheckLogin(doubted *clientpb.WebUIAccountState) {
+	authenticated, err := server.readLogin()
+	fields := []any{"event", "account.login.rechecked", "scenario", "booking_monitoring", "authenticated", authenticated}
+	if err != nil {
+		fields = append(fields, "error", err.Error())
+	}
+	logging.Info(server.lifetimeContext(), "account.login.rechecked", fields...)
+	server.accountMu.RLock()
+	current := server.account == doubted
+	server.accountMu.RUnlock()
+	if current && err == nil && !authenticated {
+		server.setAccountState(false, nil)
+	}
+}
+
 // alertLoginLost tells the person that their monitors wait for a login, at
 // first and then every loginReminderInterval.
 func (server *Server) alertLoginLost(ctx context.Context) {
 	server.accountMu.RLock()
 	lost := server.account.GetUnauthenticated() != nil || server.account.GetError() != nil && server.accountFailures >= unansweredAccountChecks
 	server.accountMu.RUnlock()
-	if lost && server.hasActiveMonitors(ctx) {
+	if lost && server.HasActiveMonitors(ctx) {
 		server.sendLoginLost()
 	}
 }
