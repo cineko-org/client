@@ -140,6 +140,7 @@ type desktopMonitorWorker struct {
 	knownTargets        map[string]struct{}
 	newTargets          map[string]time.Time
 	lastAttempt         map[string]time.Time
+	freeSeats           map[string]*freeSeatTrend
 }
 
 type localMonitorTarget struct {
@@ -484,7 +485,8 @@ func (runtime *localMonitorRuntime) releaseHeldTab() bool {
 }
 
 // nextCandidate picks the target to open next. A newly opened schedule always
-// goes first. After that the picks alternate between the targets whose
+// goes first, then two of three picks go to a showtime whose free seats grew
+// since it was last opened. The other picks alternate between the targets whose
 // catalog entry shows enough free seats for the party and all targets, each
 // in least-recently-opened order: likely showtimes are checked more often,
 // and none is left out when the catalog count is stale or wrong.
@@ -505,6 +507,13 @@ func (runtime *localMonitorRuntime) nextCandidate(candidates []*localMonitorTarg
 		return index
 	}
 	runtime.starts++
+	// Every third pick skips freed seats, so a busy schedule cannot keep the
+	// other showtimes from their turn.
+	if runtime.starts%3 != 0 {
+		if index := runtime.worker.mostFreedSeats(candidates); index >= 0 {
+			return index
+		}
+	}
 	if runtime.starts%2 == 1 {
 		if index := best(localMonitorTargetLikely); index >= 0 {
 			return index
@@ -545,6 +554,7 @@ func (runtime *localMonitorRuntime) startExecution(
 	rotating bool,
 ) {
 	started := time.Now()
+	freed := runtime.worker.freedSeats(target)
 	runtime.worker.markAttempt(target, started)
 	executionContext, cancel := context.WithCancel(ctx)
 	execution := &localMonitorExecution{target: target, cancel: cancel, rotating: rotating, startedAt: started}
@@ -553,7 +563,7 @@ func (runtime *localMonitorRuntime) startExecution(
 		"event", "monitor.execution.started", "scenario", "booking_monitoring",
 		"operation", "watch_showtime_tab", "outcome", "started",
 		"monitor_id", target.monitorID, "showtime_id", target.showtime.GetId(), "signal_kind", target.signal,
-		"active_executions", len(runtime.active), "rotating", rotating)
+		"active_executions", len(runtime.active), "rotating", rotating, "freed_seats", freed)
 	go func() {
 		err := runtime.execute(executionContext, execution)
 		runtime.worker.tabs.release()
@@ -635,6 +645,7 @@ func (worker *desktopMonitorWorker) observeInventory(
 		owner = worker.store.UserID()
 	}
 	worker.summary.inventoryFor(owner, inventory.activeMonitorIDs, discoveredAt)
+	worker.trackFreeSeats(inventory.targets, discoveredAt)
 	for _, monitorID := range inventory.activeMonitorIDs {
 		_, wasInitialized[monitorID] = worker.initializedMonitors[monitorID]
 		worker.initializedMonitors[monitorID] = struct{}{}
@@ -718,6 +729,7 @@ func (worker *desktopMonitorWorker) markAttempt(target *localMonitorTarget, atte
 		return
 	}
 	worker.lastAttempt[key] = attemptedAt
+	delete(worker.freeSeats, key)
 	delete(worker.newTargets, key)
 }
 

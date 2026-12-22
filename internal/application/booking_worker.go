@@ -294,18 +294,18 @@ func (worker *BookingWorker) attemptClaimedShowtime(
 	auditorium *catalogpb.Auditorium,
 	showtime *catalogpb.Showtime,
 ) (*clientpb.Resource, error) {
-	reservation, latestUnavailable, err := worker.openAndPrepareShowtime(
+	reservation, latestUnavailable, unavailable := worker.openAndPrepareShowtime(
 		ctx, job, preset, theater, auditorium, showtime,
 	)
-	if !errors.Is(err, ErrSeatUnavailable) {
-		return reservation, err
+	if !errors.Is(unavailable, ErrSeatUnavailable) {
+		return reservation, unavailable
 	}
 	if reportErr := worker.submitLiveSeatObservation(ctx, latestUnavailable); reportErr != nil {
-		return nil, errors.Join(ErrSeatUnavailable, fmt.Errorf("report live no-seat observation: %w", reportErr))
+		return nil, errors.Join(unavailable, fmt.Errorf("report live no-seat observation: %w", reportErr))
 	}
 	refresher, supported := worker.booking.(LiveSeatSelectionRefresher)
 	if !supported || worker.claimedWatch == (ClaimedSeatWatchPolicy{}) {
-		return nil, ErrSeatUnavailable
+		return nil, unavailable
 	}
 	task := bookingSeatTask(theater, auditorium, showtime)
 	startedAt := worker.clock.Now()
@@ -372,7 +372,7 @@ func (worker *BookingWorker) prepareSeatSelection(
 		selection.SeatMap, selection.LiveSeats, int(job.GetSeatCount()), preference,
 	)
 	if err != nil || len(ranked) == 0 {
-		return nil, ErrSeatUnavailable
+		return nil, noSeatGroup(selection, preference)
 	}
 	draft, err := worker.prepareRankedSeats(ctx, showtime, ranked)
 	if err != nil {
@@ -409,6 +409,7 @@ func (worker *BookingWorker) prepareRankedSeats(
 	showtime *catalogpb.Showtime,
 	ranked []domain.SeatGroup,
 ) (*clientpb.Reservation, error) {
+	var refused error
 	for _, group := range ranked[:min(len(ranked), maxSeatGroupAttempts)] {
 		draft, err := worker.booking.PreparePayment(ctx, showtime, seatLabels(group.Seats))
 		if err == nil {
@@ -417,11 +418,19 @@ func (worker *BookingWorker) prepareRankedSeats(
 		if !strings.Contains(strings.ToLower(err.Error()), "no longer selectable") {
 			return nil, err
 		}
+		refused = err
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
 	}
-	return nil, ErrSeatUnavailable
+	return nil, fmt.Errorf("%w: a free group was refused: %w", ErrSeatUnavailable, refused)
+}
+
+// noSeatGroup says how close the seat page came to a group, so the log tells
+// a sold-out showtime from one with free chosen seats that are not together.
+func noSeatGroup(selection domain.SeatSelection, preference domain.SeatPreference) error {
+	free, together := domain.FreeChosenSeats(selection.SeatMap, selection.LiveSeats, preference)
+	return fmt.Errorf("%w: %d chosen seats free, at most %d together", ErrSeatUnavailable, free, together)
 }
 
 // submitLiveSeatObservation makes the live provider read durable under the

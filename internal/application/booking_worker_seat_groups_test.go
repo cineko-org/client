@@ -72,8 +72,8 @@ func TestRefusedSeatGroupFallsBackToTheNextRankedGroup(t *testing.T) {
 			worker := &BookingWorker{booking: gateway}
 			draft, err := worker.prepareRankedSeats(t.Context(), nil, ranked)
 			if test.taken == "" {
-				if !errors.Is(err, ErrSeatUnavailable) {
-					t.Fatalf("error = %v, want seat unavailable", err)
+				if !errors.Is(err, ErrSeatUnavailable) || !strings.Contains(err.Error(), "a free group was refused") {
+					t.Fatalf("error = %v, want seat unavailable naming the refusal", err)
 				}
 			} else if err != nil || strings.Join(draft.GetSeatLabels(), "+") != test.taken {
 				t.Fatalf("prepared seats = %v, %v; want %s", draft.GetSeatLabels(), err, test.taken)

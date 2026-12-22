@@ -251,3 +251,21 @@ func TestSeatRankerPutsGroupsThatStrandASeatLast(t *testing.T) {
 		})
 	}
 }
+
+func TestFreeChosenSeatsCountsSeatsAndTheLongestRun(t *testing.T) {
+	seatMap := SeatMap{Seats: []Seat{
+		{Label: "J9", Row: "J", Number: 9}, {Label: "J7", Row: "J", Number: 7}, {Label: "J8", Row: "J", Number: 8, RightAisle: true},
+		{Label: "K7", Row: "K", Number: 7}, {Label: "K8", Row: "K", Number: 8}, {Label: "A1", Row: "A", Number: 1},
+	}}
+	live := []LiveSeat{
+		{Label: "J7", Available: true}, {Label: "J8", Available: true}, {Label: "J9", Available: true},
+		{Label: "K7", Available: true}, {Label: "K8"}, {Label: "A1", Available: true},
+	}
+	preference := SeatPreference{CandidateSeats: []string{"J7", "J8", "J9", "K7", "K8"}}
+	if free, together := FreeChosenSeats(seatMap, live, preference); free != 4 || together != 2 {
+		t.Fatalf("free/together = %d/%d, want 4 free and 2 together across the aisle", free, together)
+	}
+	if free, together := FreeChosenSeats(seatMap, nil, preference); free != 0 || together != 0 {
+		t.Fatalf("sold out = %d/%d, want 0/0", free, together)
+	}
+}

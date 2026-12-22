@@ -3,6 +3,7 @@ package application
 import (
 	"context"
 	"errors"
+	"strings"
 	"testing"
 	"time"
 
@@ -150,7 +151,7 @@ func TestRunClaimedShowtimeReportsOneShotSoldOutObservation(t *testing.T) {
 		Clock: fixedClock{now: now}, Waiter: noWaiter{},
 	})
 	_, err := runClaimedShowtime(t.Context(), worker, base, claimedSeatWatchShowtime())
-	if !errors.Is(err, ErrSeatUnavailable) {
+	if !errors.Is(err, ErrSeatUnavailable) || !strings.Contains(err.Error(), "0 chosen seats free, at most 0 together") {
 		t.Fatalf("one-shot sold-out error = %v", err)
 	}
 	if len(observations.requests) != 1 {
