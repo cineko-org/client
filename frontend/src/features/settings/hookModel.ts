@@ -18,7 +18,7 @@ export const hookEventGroups = [
     label: '예매 찾기',
     events: [
       { kind: 'monitor.completed', label: '좌석을 잡아 결제를 기다릴 때' },
-      { kind: 'monitor.failed', label: 'CGV 로그인이 풀려 예매 찾기가 멈췄을 때' },
+      { kind: 'monitor.failed', label: '로그인이 풀리거나 일정을 못 읽어 예매 찾기가 멈췄을 때' },
     ],
   },
   {

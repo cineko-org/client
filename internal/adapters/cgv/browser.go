@@ -168,6 +168,7 @@ type Adapter struct {
 	rateLimit          *networkcapture.RateLimitGate
 	rateLimitAutomated bool
 	paymentHandoff     atomic.Bool
+	payment            paymentWatch // used on the root adapter
 	userAgent          browserUserAgent
 	userAgentMetadata  userAgentBootstrapIdentity
 	webGLIdentity      webGLIdentity
@@ -1234,6 +1235,8 @@ func (adapter *Adapter) CloseWithError() error {
 			if adapter.cancelContext != nil {
 				adapter.cancelContext()
 			}
+			// An open dialog would hold up everything that follows.
+			adapter.rootAdapter().payment.closePage(adapter.page)
 			var closeErr error
 			if adapter.identitySession != nil {
 				closeErr = errors.Join(closeErr, adapter.identitySession.Detach())

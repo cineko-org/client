@@ -14,13 +14,13 @@ import (
 const gentlePeriod = 5 * time.Minute
 
 var (
-	// refusedPauses are the pauses after CGV refused the scanner (403), one
-	// after the other while the refusals go on. Each ends with a single read,
-	// not with full scanning. The first is short because CGV was seen to
-	// answer again within minutes, and nobody notices a freed seat meanwhile.
-	refusedPauses = []time.Duration{3 * time.Minute, 7 * time.Minute, 15 * time.Minute, 30 * time.Minute, time.Hour}
-	// throttledPauses are the pauses after CGV asked for fewer requests (429).
-	throttledPauses = []time.Duration{15 * time.Minute, 30 * time.Minute, time.Hour}
+	// scannerPauses are the pauses after CGV refused (403) or throttled (429)
+	// the scanner, one after the other while that goes on. Each ends with a
+	// single read, not with full scanning. They are not shorter for a refusal,
+	// although nobody notices a freed seat meanwhile: the probe reports a
+	// refused exit, which may come back with another address, and asking again
+	// soon from there would be dodging the refusal.
+	scannerPauses = []time.Duration{15 * time.Minute, 30 * time.Minute, time.Hour}
 
 	errRecoveryReadIncomplete = errors.New("the single read after a refusal was incomplete")
 )
@@ -60,19 +60,17 @@ func (embedded *embeddedProbe) noteRefusal(ctx context.Context, err error) {
 	switch {
 	case err == nil:
 		embedded.noteAnswer(ctx)
-	case errors.Is(err, probe.ErrProviderAccessBlocked):
-		embedded.pauseScans(ctx, refusedPauses, err)
-	case errors.Is(err, probe.ErrProviderThrottled):
-		embedded.pauseScans(ctx, throttledPauses, err)
+	case errors.Is(err, probe.ErrProviderAccessBlocked), errors.Is(err, probe.ErrProviderThrottled):
+		embedded.pauseScans(ctx, err)
 	case embedded.recovery.probing && !errors.Is(err, context.Canceled):
 		// Whatever failed, the single read did not show that CGV answers.
 		embedded.recovery.pausedUntil = time.Now().Add(embedded.recovery.pause)
 	}
 }
 
-func (embedded *embeddedProbe) pauseScans(ctx context.Context, pauses []time.Duration, err error) {
+func (embedded *embeddedProbe) pauseScans(ctx context.Context, err error) {
 	recovery := &embedded.recovery
-	recovery.pause = pauses[min(recovery.refusals, len(pauses)-1)]
+	recovery.pause = scannerPauses[min(recovery.refusals, len(scannerPauses)-1)]
 	recovery.refusals++
 	recovery.probing = true
 	recovery.gentleUntil = time.Time{}

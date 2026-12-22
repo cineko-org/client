@@ -21,8 +21,8 @@ import (
 const (
 	// openingPrecision is the widest window between the last read that did
 	// not list a showtime and the first that did, for the opening to count in
-	// the statistics. Monitored dates are read every 15 to 30 seconds and
-	// surveyed theaters' dates every few minutes, so a wider window means the
+	// the statistics. Monitored dates are read about every 15 seconds and
+	// surveyed theaters' dates within about 12 minutes, so a wider window means the
 	// scanner was stopped.
 	openingPrecision = 15 * time.Minute
 	// openingRetention keeps an opening this long after it was seen.
@@ -34,7 +34,7 @@ const (
 	// it, which only widens the windows of showtimes listed across the crash.
 	openingBaselineInterval = time.Minute
 	// MaxSurveyTheaters bounds the theaters read in full for the statistics.
-	// Each adds about six schedule requests to a scan every 30 to 60 seconds.
+	// Each adds its dates to every eighth scan.
 	MaxSurveyTheaters = 4
 )
 

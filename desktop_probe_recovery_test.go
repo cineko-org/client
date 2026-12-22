@@ -40,7 +40,7 @@ func TestARefusedScannerAsksOnceAfterEachPause(t *testing.T) {
 		for index := 1; index < len(asked); index++ {
 			waits = append(waits, asked[index].Sub(asked[index-1]).Round(time.Minute))
 		}
-		want := []time.Duration{3 * time.Minute, 7 * time.Minute, 15 * time.Minute, 30 * time.Minute, time.Hour, time.Hour}
+		want := []time.Duration{15 * time.Minute, 30 * time.Minute, time.Hour, time.Hour}
 		if !slices.Equal(waits, want) {
 			t.Fatalf("waits = %v, want %v", waits, want)
 		}
