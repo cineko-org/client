@@ -101,10 +101,10 @@ func TestParseSeatSnapshotPreservesLayoutSemantics(t *testing.T) {
 		t.Fatalf("parseSeatSnapshot() error = %v", err)
 	}
 	seat := seatByLabel(snapshot.Seats, "A19")
-	if seat.Type != domain.SeatTypeWheelchair {
-		t.Fatalf("A19 type = %q, want wheelchair", seat.Type)
+	if place := seatByLabel(snapshot.Seats, "A22"); place.Type != domain.SeatTypeWheelchair || place.SaleFormName != "이동식" {
+		t.Fatalf("A22 = %+v, want a wheelchair place", place)
 	}
-	if seat.ZoneName != "Light존" || seat.SaleFormName != "이동식" || !seat.RightAisle {
+	if seat.ZoneName != "Light존" || seat.SaleFormName != "일반" || !seat.RightAisle {
 		t.Fatalf("A19 layout metadata = %+v", seat)
 	}
 	if seat.X <= 0.40 || seat.X >= 0.45 || seat.Y <= 0 || seat.Y >= 0.1 {
@@ -195,7 +195,7 @@ const seatSnapshotFixture = `{
         {"sblckNo":"01001","sblckNm":"입구","sblckKindCd":"01","sblckKindNm":"입구","xcoordStartVal":"0067","ycoordStartVal":"0000","xcoordEndVal":"0068","ycoordEndVal":"0001"}
       ],
       "seats": [
-        {"seatLocNo":"1","seatRowNm":"A","seatNo":"19","stkndCd":"01","stkndNm":"일반석","szoneNm":"Light존","szoneKindNm":"Light존","seatSalfrmCd":"04","seatStusCd":"00","seatStusNm":"미정","seatSaleYn":"Y","xcoordStartVal":"0041","ycoordStartVal":"0001","xcoordEndVal":"0043","ycoordEndVal":"0003","leftPwayYn":"N","rghtPwayYn":"Y"},
+        {"seatLocNo":"1","seatRowNm":"A","seatNo":"19","stkndCd":"01","stkndNm":"일반석","szoneNm":"Light존","szoneKindNm":"Light존","seatSalfrmCd":"01","seatStusCd":"00","seatStusNm":"미정","seatSaleYn":"Y","xcoordStartVal":"0041","ycoordStartVal":"0001","xcoordEndVal":"0043","ycoordEndVal":"0003","leftPwayYn":"N","rghtPwayYn":"Y"},
         {"seatLocNo":"2","seatRowNm":"A","seatNo":"22","stkndCd":"01","stkndNm":"일반석","szoneNm":"Light존","szoneKindNm":"Light존","seatSalfrmCd":"04","seatStusCd":"04","seatStusNm":"진행","seatSaleYn":"N","xcoordStartVal":"0047","ycoordStartVal":"0001","xcoordEndVal":"0049","ycoordEndVal":"0003","leftPwayYn":"Y","rghtPwayYn":"N"},
         {"seatLocNo":"3","seatRowNm":"B","seatNo":"1","stkndCd":"01","stkndNm":"일반석","szoneNm":"일반존","szoneKindNm":"일반","seatSalfrmCd":"01","seatStusCd":"01","seatStusNm":"판매","seatSaleYn":"N","xcoordStartVal":"0001","ycoordStartVal":"0005","xcoordEndVal":"0003","ycoordEndVal":"0007","leftPwayYn":"Y","rghtPwayYn":"N"}
       ]

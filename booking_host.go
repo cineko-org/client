@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"errors"
+	"slices"
 	"sync"
 	"time"
 
@@ -270,10 +271,22 @@ func (automation *bookingTabAutomation) claimFailed(hold refusedHold, err error)
 	// An alert about the seats themselves, such as a place for wheelchairs,
 	// says nothing about the account. Only a limit does.
 	ofAccount := errors.Is(err, cgv.ErrSeatHoldRefused) || errors.Is(err, cgv.ErrSeatAlert) && cgv.NamesLimit(err.Error())
-	if ofAccount && automation.firstRefusal() {
+	if ofAccount && !someoneGotSeats(err, hold.labels) && automation.firstRefusal() {
 		return automation.host.refusedHolds.add(hold, err)
 	}
 	return err
+}
+
+// someoneGotSeats reports whether the seats CGV sent after a refusal show that
+// one of the refused ones is gone, so that the race was lost and the account is
+// not at fault. An answer that names a limit is about the account all the same.
+func someoneGotSeats(err error, labels []string) bool {
+	var refusal application.SeatRefusal
+	if !errors.As(err, &refusal) || refusal.FreshSeats() == nil || cgv.NamesLimit(err.Error()) {
+		return false
+	}
+	free := freeSeatLabels(refusal.FreshSeats())
+	return slices.ContainsFunc(labels, func(label string) bool { return !free[label] })
 }
 
 func (automation *bookingTabAutomation) PreparePayment(
@@ -281,7 +294,12 @@ func (automation *bookingTabAutomation) PreparePayment(
 	showtime *catalogpb.Showtime,
 	labels []string,
 ) (*clientpb.Reservation, error) {
-	return automation.host.PreparePayment(automation, ctx, showtime, labels)
+	reservation, err := automation.host.PreparePayment(automation, ctx, showtime, labels)
+	if errors.Is(err, cgv.ErrAuthenticationRequired) {
+		// Its looks may go on well while CGV holds no seats for it.
+		automation.host.Reset()
+	}
+	return reservation, err
 }
 
 func (automation *bookingTabAutomation) RetainPayment() error {
@@ -418,6 +436,9 @@ const loggedOutLookLimit = 2
 // noteLogin replaces the browser once looks keep finding it logged out. The
 // account check may see a valid login all the while, so nothing else would.
 func (host *bookingAutomationHost) noteLogin(err error) {
+	if paused := (*bookingQueryPausedError)(nil); errors.As(err, &paused) {
+		return // The look did not happen.
+	}
 	host.mu.Lock()
 	switch {
 	case err == nil:

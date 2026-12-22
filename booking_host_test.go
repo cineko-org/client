@@ -8,6 +8,7 @@ import (
 
 	"github.com/cineko-org/client/internal/adapters/browserfactory"
 	"github.com/cineko-org/client/internal/adapters/cgv"
+	seatmappb "github.com/cineko-org/contracts/v3/gen/go/cineko/seatmap"
 )
 
 func TestABrowserThatKeepsBeingLoggedOutIsReplaced(t *testing.T) {
@@ -15,7 +16,8 @@ func TestABrowserThatKeepsBeingLoggedOutIsReplaced(t *testing.T) {
 	parent := &browserfactory.WarmAutomation{}
 	host := newBookingAutomationHost(nil, nil)
 	host.parent = parent
-	for _, look := range []error{loggedOut, cgv.ErrUIContractChanged, nil, loggedOut} {
+	paused := &bookingQueryPausedError{cause: loggedOut}
+	for _, look := range []error{loggedOut, cgv.ErrUIContractChanged, nil, loggedOut, paused} {
 		host.noteLogin(look)
 	}
 	if host.parent != parent {
@@ -91,7 +93,36 @@ type clearedRefusal struct {
 }
 
 func (refusal clearedRefusal) PageCleared() bool { return refusal.cleared }
-func (refusal clearedRefusal) Unwrap() error     { return refusal.error }
+
+// freshRefusal is a refused hold of J17 and J18 after which CGV sent the seats.
+type freshRefusal struct {
+	error
+	fresh *seatmappb.LiveSeatObservation
+}
+
+func (refusal freshRefusal) SeatsLost() bool                            { return true }
+func (refusal freshRefusal) FreshSeats() *seatmappb.LiveSeatObservation { return refusal.fresh }
+func (refusal freshRefusal) Unwrap() error                              { return refusal.error }
+
+func TestARaceTheFreshSeatsShowAsLostIsNotHeldAgainstTheAccount(t *testing.T) {
+	for name, test := range map[string]struct {
+		err    error
+		counts int
+	}{
+		"a seat is gone":        {freshRefusal{refusal("잠시 후 다시"), observationWithFree("J17")}, 0},
+		"both seats still free": {freshRefusal{refusal("잠시 후 다시"), observationWithFree("J17", "J18")}, 1},
+		"a limit":               {freshRefusal{refusal("최대 예매 매수를 초과"), observationWithFree()}, 1},
+		"no seats came":         {freshRefusal{refusal("잠시 후 다시"), nil}, 1},
+	} {
+		automation := &bookingTabAutomation{host: newBookingAutomationHost(nil, nil)}
+		automation.beginLook()
+		_ = automation.claimFailed(refusedHold{at: time.Now(), labels: []string{"J17", "J18"}}, test.err)
+		if got := len(automation.host.refusedHolds.list); got != test.counts {
+			t.Errorf("%s: %d refusals of the account, want %d", name, got, test.counts)
+		}
+	}
+}
+func (refusal clearedRefusal) Unwrap() error { return refusal.error }
 
 func TestACleanlyRefusedClaimKeepsItsPage(t *testing.T) {
 	alert := fmt.Errorf("no longer selectable: %w %q", cgv.ErrSeatAlert, "1인 최대 8매까지 예매할 수 있습니다.")
