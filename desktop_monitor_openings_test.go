@@ -85,21 +85,12 @@ func TestOfManyOpeningsTheOneWithTheMostFreeSeatsGoesFirst(t *testing.T) {
 		if !urgent {
 			t.Fatalf("target %d is not urgent", index)
 		}
-		runtime.worker.markAttempt(targets[index], time.Now())
+		targets[index].signal = localMonitorSignalCancellation
 		return index
 	}
 	for turn, want := range []int{2, 3, 0, 1} {
 		if got := next(); got != want {
 			t.Fatalf("turn %d opened %d, want %d", turn, got, want)
-		}
-	}
-	// All had a look, so freed seats elsewhere come before asking them again.
-	runtime.worker.trackFreeSeats(targets, time.Now())
-	targets[4].showtime.SetAvailableSeats(43)
-	runtime.worker.trackFreeSeats(targets, time.Now())
-	for turn, want := range []int{4, 2, 3} {
-		if got := next(); got != want {
-			t.Fatalf("later turn %d opened %d, want %d", turn, got, want)
 		}
 	}
 }

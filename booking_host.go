@@ -33,6 +33,8 @@ type bookingAutomationHost struct {
 	// keepLimit of them.
 	kept      []*keptSeatPage
 	keepLimit int
+	// loads is shared by everyone's hosts; nil means no limit.
+	loads *siteLoadBudget
 
 	attemptMu    sync.Mutex
 	refusedHolds refusedHolds
@@ -171,6 +173,8 @@ const (
 	bookingHoldClosed  = "host_closed"
 	bookingHoldPayment = "payment_open"
 	bookingHoldQueries = "queries_paused"
+	// bookingHoldRefused is a query pause because CGV turned the browser away.
+	bookingHoldRefused = "browser_refused"
 	bookingHoldBrowser = "browser_not_ready"
 )
 
@@ -183,12 +187,15 @@ func (host *bookingAutomationHost) Hold() string {
 	closed, paying := host.closed, host.winner != nil
 	available := host.parent != nil || host.opening != nil
 	host.mu.Unlock()
+	paused := host.queryPacer.pauseError()
 	switch {
 	case closed:
 		return bookingHoldClosed
 	case paying:
 		return bookingHoldPayment
-	case host.queryPacer.pauseError() != nil:
+	case providerRefused(paused):
+		return bookingHoldRefused
+	case paused != nil:
 		return bookingHoldQueries
 	case available || host.pool != nil && host.pool.Stats().Ready > 0:
 		return ""
@@ -227,14 +234,16 @@ func (host *bookingAutomationHost) PreparePayment(
 		return nil, application.ErrSeatUnavailable
 	}
 	host.mu.Unlock()
-	// A page seats were pressed on is not used for another showtime.
+	if err := host.queryPacer.pauseError(); providerRefused(err) {
+		return nil, err
+	}
+	// A page seats were pressed on is not used for another look, unless the
+	// refusal left it clean.
 	automation.looked(errTabBusy)
 	started := time.Now()
 	reservation, err := automation.Adapter.PreparePayment(ctx, showtime, labels)
 	if err != nil {
-		if errors.Is(err, cgv.ErrSeatHoldRefused) && automation.firstRefusal() {
-			err = host.refusedHolds.add(refusedHold{at: time.Now(), showtimeID: showtime.GetId(), labels: labels}, err)
-		}
+		err = automation.claimFailed(refusedHold{at: time.Now(), showtimeID: showtime.GetId(), labels: labels}, err)
 		if providerRefused(err) {
 			host.queryPacer.settle(ctx, showtime.GetId(), started, err)
 		}
@@ -247,6 +256,18 @@ func (host *bookingAutomationHost) PreparePayment(
 	}
 	host.mu.Unlock()
 	return reservation, nil
+}
+
+// claimFailed notes what a failed claim says about its page and the account.
+func (automation *bookingTabAutomation) claimFailed(hold refusedHold, err error) error {
+	var refusal interface{ PageCleared() bool }
+	if errors.As(err, &refusal) && refusal.PageCleared() {
+		automation.looked(nil)
+	}
+	if (errors.Is(err, cgv.ErrSeatHoldRefused) || errors.Is(err, cgv.ErrSeatAlert)) && automation.firstRefusal() {
+		return automation.host.refusedHolds.add(hold, err)
+	}
+	return err
 }
 
 func (automation *bookingTabAutomation) PreparePayment(

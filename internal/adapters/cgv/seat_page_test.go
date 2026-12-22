@@ -440,10 +440,17 @@ func TestADateOpenedAfterThePageWasLoadedIsFoundByLoadingAgain(t *testing.T) {
 		t.Fatal(err)
 	}
 	fake.setDates(append(slices.Clone(fake.dates), opened))
-	if _, err := root.openSeats(t.Context(), fake.showtime(t, 1, "1"), 3); err != nil {
-		t.Fatal(err)
+	noticed := 0
+	ctx := WithSiteLoadNotice(t.Context(), func() { noticed++ })
+	for look := range 2 { // the second look stays on the page
+		if _, err := root.openSeats(ctx, fake.showtime(t, 1, "1"), 3); err != nil {
+			t.Fatal(err)
+		}
+		if want := [...]string{seatPathNewLoad, seatPathSamePage}[look]; noticed != 1 || root.seatPath != want {
+			t.Fatalf("look %d went by %s with %d loads noticed, want %s with 1", look+1, root.seatPath, noticed, want)
+		}
 	}
-	if loads, _ := fake.counts(); loads != 2 || root.seatPath != seatPathNewLoad {
-		t.Fatalf("site loads = %d by %s, want a second load", loads, root.seatPath)
+	if loads, _ := fake.counts(); loads != 2 {
+		t.Fatalf("site loads = %d, want a second load", loads)
 	}
 }

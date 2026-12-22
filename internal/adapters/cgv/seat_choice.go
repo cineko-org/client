@@ -59,7 +59,7 @@ func (adapter *Adapter) chooseSeats(targets []string) error {
 		}
 		if state.Dialog != "" {
 			adapter.dismissSeatDialog()
-			return fmt.Errorf("seats %s are %w: CGV answered %q", requested, errNotSelectable, state.Dialog)
+			return seatAlertError(requested, state.Dialog)
 		}
 		stray := firstSeatOutside(state.Selected, targets)
 		missing := seatsMissing(targets, state.Selected)
@@ -115,22 +115,25 @@ func (adapter *Adapter) pressSeat(label string, before seatChoiceState) (seatCho
 	}
 }
 
-// clearSeatChoice closes an alert and releases every chosen seat. It is best
-// effort: the caller is already reporting why the seats could not be chosen.
-// The alert goes first and also when no seat is chosen: CGV clears the choice
-// itself when it refuses a hold, and an alert left open would be read as the
-// answer to the next seats.
-func (adapter *Adapter) clearSeatChoice() {
+// clearSeatChoice closes an alert and releases every chosen seat, and reports
+// whether the page shows neither afterwards. The alert goes first and also
+// when no seat is chosen: CGV clears the choice itself when it refuses a hold,
+// and an alert left open would be read as the answer to the next seats.
+func (adapter *Adapter) clearSeatChoice() bool {
 	state, err := adapter.readSeatChoice()
 	for presses := 0; err == nil && presses < 8; presses++ {
 		if state.Dialog != "" {
 			adapter.dismissSeatDialog()
+			if state, err = adapter.readSeatChoice(); err != nil || state.Dialog != "" {
+				return false
+			}
 		}
 		if len(state.Selected) == 0 {
-			return
+			return true
 		}
 		state, err = adapter.pressSeat(state.Selected[0], state)
 	}
+	return false
 }
 
 func (adapter *Adapter) readSeatChoice() (seatChoiceState, error) {

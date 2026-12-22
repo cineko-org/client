@@ -1,10 +1,13 @@
 package main
 
 import (
+	"errors"
+	"fmt"
 	"testing"
 	"time"
 
 	"github.com/cineko-org/client/internal/adapters/browserfactory"
+	"github.com/cineko-org/client/internal/adapters/cgv"
 )
 
 func TestBookingHostResetPreservesPaymentWinner(t *testing.T) {
@@ -55,4 +58,49 @@ func TestBookingHostResetWaitsForSeatAttemptBeforeDecidingOwnership(t *testing.T
 		t.Fatal("reset discarded the successful seat attempt before payment retention")
 	}
 	host.Close()
+}
+
+type clearedRefusal struct {
+	error
+	cleared bool
+}
+
+func (refusal clearedRefusal) PageCleared() bool { return refusal.cleared }
+func (refusal clearedRefusal) Unwrap() error     { return refusal.error }
+
+func TestACleanlyRefusedClaimKeepsItsPage(t *testing.T) {
+	alert := fmt.Errorf("no longer selectable: %w %q", cgv.ErrSeatAlert, "1인 최대 8매까지 예매할 수 있습니다.")
+	for name, test := range map[string]struct {
+		err    error
+		kept   bool
+		counts int
+	}{
+		"cleared page":     {clearedRefusal{alert, true}, true, 1},
+		"page still dirty": {clearedRefusal{alert, false}, false, 1},
+		"seats not on it":  {clearedRefusal{errors.New("CGV does not offer J17"), true}, true, 0},
+		"taken seat":       {clearedRefusal{refusal("이미 선택된 좌석입니다."), true}, true, 0},
+		"broken page":      {cgv.ErrUIContractChanged, false, 0},
+	} {
+		automation := &bookingTabAutomation{host: newBookingAutomationHost(nil, nil)}
+		automation.beginLook()
+		if err := automation.claimFailed(refusedHold{at: time.Now()}, test.err); !errors.Is(err, test.err) {
+			t.Errorf("%s: error = %v", name, err)
+		}
+		if automation.answered != test.kept || len(automation.host.refusedHolds.list) != test.counts {
+			t.Errorf("%s: page kept %t with %d refusals of the account, want %t with %d",
+				name, automation.answered, len(automation.host.refusedHolds.list), test.kept, test.counts)
+		}
+	}
+}
+
+func TestNoClaimGoesOnAfterCGVRefusedTheBrowser(t *testing.T) {
+	host := newBookingAutomationHost(nil, nil)
+	automation := &bookingTabAutomation{host: host, answered: true}
+	host.queryPacer.settle(t.Context(), "other", time.Now(), cgv.ErrProviderAccessBlocked)
+	if _, err := automation.PreparePayment(t.Context(), testSeatPageShowtime(24), []string{"J17"}); !errors.Is(err, cgv.ErrProviderAccessBlocked) || !automation.answered {
+		t.Fatalf("PreparePayment() = %v, page kept %t", err, automation.answered)
+	}
+	if host.Hold() != bookingHoldRefused {
+		t.Fatalf("hold = %q", host.Hold())
+	}
 }

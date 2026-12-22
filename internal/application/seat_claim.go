@@ -25,8 +25,8 @@ const maxSeatGroupAttempts = 4
 type SeatRefusal interface {
 	error
 	// SeatsLost reports whether the hold itself was refused, so that the seats
-	// have to be taken for sold. Otherwise the provider's rules only forbid
-	// this combination of seats that are still free.
+	// have to be taken for sold. Otherwise the provider only does not give the
+	// account this combination of seats that are still free.
 	SeatsLost() bool
 	// FreshSeats returns the seats the page read after the refusal, or nil.
 	FreshSeats() *seatmappb.LiveSeatObservation
@@ -60,12 +60,9 @@ func (worker *BookingWorker) claimSeats(
 		if !errors.As(err, &refusal) {
 			return nil, observation, err
 		}
-		if err := ctx.Err(); err != nil {
-			return nil, observation, err
-		}
 		refused.add(group, refusal, err)
-		fresh, err := worker.seatsAfterRefusal(ctx, task, refusal, refused.exhausted())
-		if err != nil {
+		fresh := worker.seatsAfterRefusal(ctx, task, refusal, &refused)
+		if err := ctx.Err(); err != nil {
 			return nil, observation, err
 		}
 		if fresh == nil {
@@ -80,23 +77,44 @@ func (worker *BookingWorker) claimSeats(
 	}
 }
 
+type claimRefreshKey struct{}
+
+// WithClaimRefresh marks the refresh of a claim.
+func WithClaimRefresh(ctx context.Context) context.Context {
+	return context.WithValue(ctx, claimRefreshKey{}, true)
+}
+
+// ClaimRefresh reports whether a refresh belongs to a claim under way. There is
+// at most one per claim, and it must not wait for the turn of a look: the seats
+// it is for are taken within seconds.
+func ClaimRefresh(ctx context.Context) bool {
+	claim, _ := ctx.Value(claimRefreshKey{}).(bool)
+	return claim
+}
+
 // seatsAfterRefusal returns the seats as they are after a lost hold: those the
-// page read by itself, else those of one ordinary refresh. It returns nil when
-// the seats known before still hold or no other try follows.
+// page read by itself, else those of the claim's one refresh. It returns nil
+// when the claim goes on with the seats known before: they still hold, the
+// refresh failed or is used up, or no other try follows.
 func (worker *BookingWorker) seatsAfterRefusal(
 	ctx context.Context,
 	task *observationpb.SeatAvailabilityTask,
 	refusal SeatRefusal,
-	last bool,
-) (*seatmappb.LiveSeatObservation, error) {
+	refused *refusedSeats,
+) *seatmappb.LiveSeatObservation {
 	if fresh := refusal.FreshSeats(); fresh != nil {
-		return fresh, nil
+		return fresh
 	}
 	refresher, supported := worker.booking.(LiveSeatSelectionRefresher)
-	if last || !refusal.SeatsLost() || !supported {
-		return nil, nil
+	if refused.refreshed || refused.exhausted() || !refusal.SeatsLost() || !supported {
+		return nil
 	}
-	return refresher.RefreshSeatSelection(ctx, task)
+	refused.refreshed = true
+	fresh, err := refresher.RefreshSeatSelection(WithClaimRefresh(ctx), task)
+	if err != nil {
+		return nil
+	}
+	return fresh
 }
 
 // refusedSeats is what one look learned from the groups it was refused.
@@ -108,6 +126,8 @@ type refusedSeats struct {
 	lost      map[string]bool
 	forbidden map[string]bool
 	contested bool
+	// refreshed is set once the claim used its refresh.
+	refreshed bool
 	cause     error
 }
 

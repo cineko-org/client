@@ -24,10 +24,20 @@ type freeSeatTrend struct {
 	latest int
 	// grewAt is when latest last went up.
 	grewAt time.Time
-	// unread is set for growth that a shared pause kept everyone from looking
-	// at. It stays urgent past freedSeatsFresh until a look reads it.
-	unread bool
+	// missed is the shared pause that kept everyone from looking at the growth.
+	missed missedGrowth
 }
+
+// missedGrowth says how growth past freedSeatsFresh is still looked at.
+type missedGrowth int
+
+const (
+	// missedInPause stays urgent: only pages failed, and not for long.
+	missedInPause missedGrowth = iota + 1
+	// missedInRefusal goes first in the sweep. CGV had turned the browser away,
+	// so everything freed meanwhile must not be asked for at once.
+	missedInRefusal
+)
 
 func (trend *freeSeatTrend) freed() int { return trend.latest - trend.lowest }
 
@@ -63,13 +73,32 @@ func (worker *desktopMonitorWorker) freedSeats(target *localMonitorTarget) int {
 }
 
 // keepFreedSeats marks the growth that nobody can look at during a shared
-// pause. The limit of urgent looks spreads what is due when the pause ends.
+// pause.
 func (worker *desktopMonitorWorker) keepFreedSeats(now time.Time) {
+	if worker.hold == nil {
+		return
+	}
+	var pause missedGrowth
+	switch worker.hold() {
+	case bookingHoldQueries:
+		pause = missedInPause
+	case bookingHoldRefused:
+		pause = missedInRefusal
+	default:
+		return
+	}
 	for _, trend := range worker.freeSeats {
-		if trend.freed() > 0 && now.Sub(trend.grewAt) < freedSeatsFresh {
-			trend.unread = true
+		if trend.freed() > 0 && (trend.missed > 0 || now.Sub(trend.grewAt) < freedSeatsFresh) {
+			trend.missed = max(trend.missed, pause)
 		}
 	}
+}
+
+// missedGrowth reports whether the showtime freed seats for the party while
+// CGV refused the browser, and no look read them since.
+func (worker *desktopMonitorWorker) missedGrowth(target *localMonitorTarget) bool {
+	trend := worker.freeSeats[localMonitorTargetKey(target)]
+	return trend != nil && trend.missed == missedInRefusal && trend.freed() > 0 && trend.latest >= target.seatCount
 }
 
 // restoreFreedSeats gives a showtime its freed seats back after a look that
@@ -92,19 +121,7 @@ func (worker *desktopMonitorWorker) restoreFreedSeats(execution *localMonitorExe
 	if trend.grewAt.IsZero() {
 		trend.grewAt = execution.grewAt
 	}
-	trend.unread = trend.unread || execution.unread
-}
-
-// lostSeats reports whether the showtime just lost seats to someone faster.
-func (worker *desktopMonitorWorker) lostSeats(target *localMonitorTarget) bool {
-	_, lost := worker.contested[localMonitorTargetKey(target)]
-	return lost
-}
-
-// urgent reports whether the showtime cannot wait for its turn in the sweep.
-func (worker *desktopMonitorWorker) urgent(target *localMonitorTarget, now time.Time) bool {
-	freed, _ := worker.urgentGrowth(target, now)
-	return freed > 0 || target.signal == localMonitorSignalNewSchedule || worker.lostSeats(target)
+	trend.missed = max(trend.missed, execution.missed)
 }
 
 // urgentGrowth returns how many seats the showtime freed and when, or zero
@@ -113,7 +130,7 @@ func (worker *desktopMonitorWorker) urgent(target *localMonitorTarget, now time.
 func (worker *desktopMonitorWorker) urgentGrowth(target *localMonitorTarget, now time.Time) (freed int, grewAt time.Time) {
 	trend := worker.freeSeats[localMonitorTargetKey(target)]
 	if trend == nil || trend.freed() <= 0 || trend.latest < target.seatCount ||
-		!trend.unread && now.Sub(trend.grewAt) >= freedSeatsFresh {
+		trend.missed != missedInPause && now.Sub(trend.grewAt) >= freedSeatsFresh {
 		return 0, time.Time{}
 	}
 	return trend.freed(), trend.grewAt
@@ -125,15 +142,18 @@ func (worker *desktopMonitorWorker) sweepDue(target *localMonitorTarget, now tim
 		now.Sub(worker.lastAttempt[localMonitorTargetKey(target)]) >= soldOutRecheck
 }
 
-// mostFreedSeats returns the candidate to open for its freed seats, or -1
-// when none just freed any or has room for the party. A showtime that freed enough seats for the whole party
-// goes first, and among equals the latest one, because freed seats are taken
-// again quickly. Fewer freed seats still count: they can complete a group with
-// seats that were already free.
-func (worker *desktopMonitorWorker) mostFreedSeats(candidates []*localMonitorTarget, now time.Time) int {
+// mostFreedSeats returns the included candidate to open for its freed seats, or
+// -1 when none just freed any or has room for the party. A showtime that freed
+// enough seats for the whole party goes first, and among equals the latest one,
+// because freed seats are taken again quickly. Fewer freed seats still count:
+// they can complete a group with seats that were already free.
+func (worker *desktopMonitorWorker) mostFreedSeats(candidates []*localMonitorTarget, now time.Time, include func(*localMonitorTarget) bool) int {
 	chosen, chosenFreed := -1, 0
 	var chosenAt time.Time
 	for index, candidate := range candidates {
+		if !include(candidate) {
+			continue
+		}
 		freed, grewAt := worker.urgentGrowth(candidate, now)
 		freed = min(freed, max(candidate.seatCount, 1))
 		if freed > chosenFreed || freed == chosenFreed && grewAt.After(chosenAt) {

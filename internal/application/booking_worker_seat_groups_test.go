@@ -49,12 +49,14 @@ type refreshingSeatGroupGateway struct {
 	fresh     *seatmappb.LiveSeatObservation
 	err       error
 	refreshes int
+	paced     bool
 }
 
 func (gateway *refreshingSeatGroupGateway) RefreshSeatSelection(
-	context.Context, *observationpb.SeatAvailabilityTask,
+	ctx context.Context, _ *observationpb.SeatAvailabilityTask,
 ) (*seatmappb.LiveSeatObservation, error) {
 	gateway.refreshes++
+	gateway.paced = !ClaimRefresh(ctx)
 	return gateway.fresh, gateway.err
 }
 
@@ -182,28 +184,29 @@ func TestClaimRefreshesOnceWhenThePageReadNoNewerSeats(t *testing.T) {
 			fresh:            seatGroupHall("J7 J8"),
 		}
 		draft, newest, err := claimPairs(t.Context(), gateway, rowJ, chosen...)
-		if err != nil || strings.Join(draft.GetSeatLabels(), "+") != "J7+J8" || gateway.refreshes != 1 {
-			t.Fatalf("held %v, %v after %d refreshes; want J7+J8 after 1", draft.GetSeatLabels(), err, gateway.refreshes)
+		if err != nil || strings.Join(draft.GetSeatLabels(), "+") != "J7+J8" || gateway.refreshes != 1 || gateway.paced {
+			t.Fatalf("held %v, %v after %d refreshes; want J7+J8 after 1 of the claim itself", draft.GetSeatLabels(), err, gateway.refreshes)
 		}
 		if len(newest.GetAvailability().GetAvailableSeats()) != 2 {
 			t.Fatal("the reported seats are not the refreshed ones")
 		}
 	})
-	t.Run("no refresh follows the last try or a rule", func(t *testing.T) {
+	t.Run("one refresh per claim and none after a rule", func(t *testing.T) {
 		gateway := &refreshingSeatGroupGateway{
 			seatGroupGateway: &seatGroupGateway{workerGateway: &workerGateway{}, answers: []error{&seatRefusalFake{}, unread, unread, unread}},
 			fresh:            seatGroupHall(rowJ),
 		}
-		if _, _, err := claimPairs(t.Context(), gateway, rowJ, chosen...); !errors.Is(err, ErrSeatsContested) || gateway.refreshes != 2 {
-			t.Fatalf("error = %v after %d refreshes, want contested seats after 2", err, gateway.refreshes)
+		if _, _, err := claimPairs(t.Context(), gateway, rowJ, chosen...); !errors.Is(err, ErrSeatsContested) || gateway.refreshes != 1 {
+			t.Fatalf("error = %v after %d refreshes, want contested seats after 1", err, gateway.refreshes)
 		}
 	})
-	t.Run("a failed refresh ends the look", func(t *testing.T) {
+	t.Run("a failed refresh leaves the seats known before", func(t *testing.T) {
 		gateway := &refreshingSeatGroupGateway{
 			seatGroupGateway: &seatGroupGateway{workerGateway: &workerGateway{}, answers: []error{unread}}, err: errInjected,
 		}
-		if _, _, err := claimPairs(t.Context(), gateway, rowJ, chosen...); !errors.Is(err, errInjected) || len(gateway.asked) != 1 {
-			t.Fatalf("error = %v after %d groups, want the failure after 1", err, len(gateway.asked))
+		draft, _, err := claimPairs(t.Context(), gateway, rowJ, chosen...)
+		if err != nil || strings.Join(draft.GetSeatLabels(), "+") != "J5+J6" || gateway.refreshes != 1 {
+			t.Fatalf("held %v, %v after %d refreshes; want J5+J6 after 1", draft.GetSeatLabels(), err, gateway.refreshes)
 		}
 	})
 }

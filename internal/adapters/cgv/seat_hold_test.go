@@ -78,7 +78,10 @@ func TestSeatHoldAnswerDecidesWhetherTheSeatsAreKept(t *testing.T) {
 			if err := root.confirmSeatSelection(); err != nil {
 				t.Fatal(err)
 			}
-			err := root.verifySeatHold(t.Context(), "showtime", []string{"D3", "D4"})
+			held, err := root.verifySeatHold(t.Context(), "showtime", []string{"D3", "D4"})
+			if held != (err == nil && test.code == "0") {
+				t.Fatalf("held = %t after %v and code %q", held, err, test.code)
+			}
 			if test.blocked != nil && (!errors.Is(err, test.blocked) || strings.Contains(err.Error(), "no longer selectable")) {
 				t.Fatalf("verifySeatHold() error = %v, want %v and no try for other seats", err, test.blocked)
 			}
@@ -121,7 +124,7 @@ func TestSeatHoldEndsAtOnceWhenCGVRaisesAnAlertInstead(t *testing.T) {
 		t.Fatal(err)
 	}
 	started := time.Now()
-	err = root.verifySeatHold(t.Context(), "showtime", []string{"D3"})
+	_, err = root.verifySeatHold(t.Context(), "showtime", []string{"D3"})
 	if err == nil || !strings.Contains(err.Error(), "no longer selectable") || !strings.Contains(err.Error(), "이미 판매된 좌석입니다.") {
 		t.Fatalf("verifySeatHold() error = %v, want CGV's alert", err)
 	}
@@ -160,7 +163,7 @@ func TestARefusedPriceQueryIsNotReadAsLostSeats(t *testing.T) {
 		t.Fatal(err)
 	}
 	started := time.Now()
-	err = root.verifySeatHold(t.Context(), "showtime", []string{"D3"})
+	_, err = root.verifySeatHold(t.Context(), "showtime", []string{"D3"})
 	if !errors.Is(err, ErrCaptchaRequired) || strings.Contains(err.Error(), "no longer selectable") {
 		t.Fatalf("verifySeatHold() error = %v, want the security check", err)
 	}

@@ -158,7 +158,7 @@ func TestAPageUnderCheckIsOfferedAndWaitedFor(t *testing.T) {
 	key := cgv.SeatPageKey(testSeatPageShowtime(24))
 	look := webui.BookingLook{Showtime: testSeatPageShowtime(24)}
 	host, page := checkedPageHost(t, key)
-	if !host.canLook(look.Showtime, false) {
+	if !host.canLook(look.Showtime, false, false) {
 		t.Fatal("the page is not offered while it is checked")
 	}
 	compare := make(chan error)

@@ -260,7 +260,7 @@ func TestOpenSeatPagesAreSweptWhileATabWaitsInLine(t *testing.T) {
 	queued := 0
 	runtime.worker.siteQueued = func() int { return queued }
 	// Only the last two showtimes are on an open seat page.
-	runtime.worker.canLook = func(showtime *catalogpb.Showtime, urgent bool) bool {
+	runtime.worker.canLook = func(showtime *catalogpb.Showtime, urgent, _ bool) bool {
 		return queued == 0 || urgent && queued == 1 || showtime.GetId() >= "show-28"
 	}
 	runtime.startExecutions(t.Context(), targets)
