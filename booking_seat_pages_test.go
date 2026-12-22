@@ -1,7 +1,6 @@
 package main
 
 import (
-	"context"
 	"testing"
 	"time"
 
@@ -94,11 +93,11 @@ func TestOnlyAPageThatAnsweredIsKept(t *testing.T) {
 		"payment":  {answered: true, retained: true, release: release},
 		"detached": {answered: true},
 	} {
-		if tab.keep(t.Context()) || released != 0 {
+		if tab.keep() || released != 0 {
 			t.Fatalf("a %s tab was kept", name)
 		}
 	}
-	if (&bookingTabAutomation{answered: true, release: release}).keep(t.Context()) || released != 1 {
+	if (&bookingTabAutomation{answered: true, release: release}).keep() || released != 1 {
 		t.Fatal("the tab of a canceled look was kept")
 	}
 }
@@ -131,7 +130,9 @@ func TestUrgentQueryDoesNotWaitForTheInterval(t *testing.T) {
 
 func TestRefusedClaimPausesEveryQuery(t *testing.T) {
 	var pacer bookingQueryPacer
-	pacer.settle(context.Background(), cgv.ErrCaptchaRequired)
+	pacer.settle(t.Context(), time.Now(), cgv.ErrCaptchaRequired)
+	// A query that was already on its way answers after the refusal.
+	pacer.settle(t.Context(), time.Now().Add(-time.Second), nil)
 	if err := pacer.wait(webui.WithUrgentLook(t.Context())); err == nil {
 		t.Fatal("an urgent look went out while CGV refuses the browser")
 	}

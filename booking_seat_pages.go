@@ -123,10 +123,12 @@ func (automation *bookingTabAutomation) looked(err error) {
 	automation.mu.Unlock()
 }
 
-// keep gives the tab back to the host after a look that found nothing to
-// hold. It reports false when the tab has to be closed instead: its look was
-// canceled or failed, or the drawn seat map no longer matches the seat data.
-func (automation *bookingTabAutomation) keep(ctx context.Context) bool {
+// keep takes the tab away from a look that found nothing to hold. It reports
+// false when the tab has to be closed instead, because its look was canceled
+// or failed. The drawn seat map is compared with the seat data before the page
+// is offered again, but not here: that can take seconds, and the next look
+// waits for this one to end.
+func (automation *bookingTabAutomation) keep() bool {
 	automation.mu.Lock()
 	answered := automation.answered && !automation.retained
 	release := automation.release
@@ -136,10 +138,16 @@ func (automation *bookingTabAutomation) keep(ctx context.Context) bool {
 		return false
 	}
 	key, openedAt := automation.SeatPageOpen()
-	if key == "" || automation.CheckSeatPage(ctx) != nil {
+	if key == "" {
 		return false
 	}
-	return automation.host.keepSeatPage(&keptSeatPage{
+	page := &keptSeatPage{
 		adapter: automation.Adapter, parent: automation.parent, key: key, openedAt: openedAt, usedAt: time.Now(),
-	})
+	}
+	go func() {
+		if page.adapter.CheckSeatPage(context.Background()) != nil || !automation.host.keepSeatPage(page) {
+			page.adapter.Close()
+		}
+	}()
+	return true
 }

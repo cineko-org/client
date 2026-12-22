@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"sync"
+	"time"
 
 	"github.com/cineko-org/client/internal/adapters/browserfactory"
 	"github.com/cineko-org/client/internal/adapters/cgv"
@@ -225,10 +226,11 @@ func (host *bookingAutomationHost) PreparePayment(
 	host.mu.Unlock()
 	// A page seats were pressed on is not used for another showtime.
 	automation.looked(errTabBusy)
+	started := time.Now()
 	reservation, err := automation.Adapter.PreparePayment(ctx, showtime, labels)
 	if err != nil {
 		if providerRefused(err) {
-			host.queryPacer.settle(ctx, err)
+			host.queryPacer.settle(ctx, started, err)
 		}
 		return nil, err
 	}
@@ -288,7 +290,7 @@ func (automation *bookingTabAutomation) Close() {
 	retained := automation.retained
 	automation.mu.Unlock()
 	automation.host.removeTab(automation)
-	if !automation.keep(context.Background()) {
+	if !automation.keep() {
 		automation.Adapter.Close()
 	}
 	if retained {

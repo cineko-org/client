@@ -36,6 +36,7 @@ type bookingQueryPacer struct {
 // One shared failure deadline prevents another showtime from immediately
 // repeating a broken cinema/login flow. It does not change provider 429 gates.
 type bookingQueryPausedError struct {
+	since time.Time
 	after time.Time
 	cause error
 }
@@ -90,24 +91,27 @@ func (p *bookingQueryPacer) run(ctx context.Context, query func() error) error {
 		return err
 	}
 	defer func() { p.token <- struct{}{} }()
-	p.next = time.Now().Add(bookingQueryInterval)
+	started := time.Now()
+	p.next = started.Add(bookingQueryInterval)
 	// Keep the token until the read completes, so queued tabs observe its
 	// failure before issuing requests of their own. Seat claims bypass this.
 	err := query()
-	p.settle(ctx, err)
+	p.settle(ctx, started, err)
 	return err
 }
 
 // settle starts or ends the shared pause after a query or a refused claim.
-func (p *bookingQueryPacer) settle(ctx context.Context, err error) {
+// Only a query that went out after the pause began can end it: one already on
+// its way when a claim was refused says nothing about the refusal.
+func (p *bookingQueryPacer) settle(ctx context.Context, started time.Time, err error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if delay, pause := p.pauseAfter(err); pause {
-		p.paused = &bookingQueryPausedError{after: time.Now().Add(delay), cause: err}
+		p.paused = &bookingQueryPausedError{since: time.Now(), after: time.Now().Add(delay), cause: err}
 		logging.WarnUnexpected(ctx, "booking.queries.paused", "booking_monitoring", "query_seats",
 			"shared CGV page is ready before other tabs query", "all seat queries paused after a common browser failure",
 			"retry_at", p.paused.after, "failures", p.failures, "error", err.Error())
-	} else if err == nil {
+	} else if err == nil && (p.paused == nil || started.After(p.paused.since)) {
 		p.failures, p.paused = 0, nil
 	}
 }
