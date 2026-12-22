@@ -10,6 +10,31 @@ import (
 	"github.com/cineko-org/client/internal/adapters/cgv"
 )
 
+func TestABrowserThatKeepsBeingLoggedOutIsReplaced(t *testing.T) {
+	loggedOut := fmt.Errorf("open: %w", cgv.ErrAuthenticationRequired)
+	parent := &browserfactory.WarmAutomation{}
+	host := newBookingAutomationHost(nil, nil)
+	host.parent = parent
+	for _, look := range []error{loggedOut, cgv.ErrUIContractChanged, nil, loggedOut} {
+		host.noteLogin(look)
+	}
+	if host.parent != parent {
+		t.Fatal("one look without a login replaced the browser")
+	}
+	winner := &bookingTabAutomation{host: host, parent: parent, retained: true}
+	host.winner = winner
+	host.noteLogin(loggedOut)
+	if host.parent != parent {
+		t.Fatal("the browser of an open payment was replaced")
+	}
+	host.winner = nil
+	host.noteLogin(loggedOut)
+	host.noteLogin(loggedOut)
+	if host.parent != nil {
+		t.Fatal("a browser without a login was kept")
+	}
+}
+
 func TestBookingHostResetPreservesPaymentWinner(t *testing.T) {
 	// No browser is opened: this tests host ownership independently of CGV.
 	parent := &browserfactory.WarmAutomation{}
@@ -77,6 +102,7 @@ func TestACleanlyRefusedClaimKeepsItsPage(t *testing.T) {
 	}{
 		"cleared page":     {clearedRefusal{alert, true}, true, 1},
 		"page still dirty": {clearedRefusal{alert, false}, false, 1},
+		"wheelchair place": {clearedRefusal{fmt.Errorf("%w %q", cgv.ErrSeatAlert, "해당 좌석은 휠체어 전용 좌석으로 일반 고객은 이용하실 수 없습니다."), true}, true, 0},
 		"seats not on it":  {clearedRefusal{errors.New("CGV does not offer J17"), true}, true, 0},
 		"taken seat":       {clearedRefusal{refusal("이미 선택된 좌석입니다."), true}, true, 0},
 		"broken page":      {cgv.ErrUIContractChanged, false, 0},
@@ -102,5 +128,24 @@ func TestNoClaimGoesOnAfterCGVRefusedTheBrowser(t *testing.T) {
 	}
 	if host.Hold() != bookingHoldRefused {
 		t.Fatalf("hold = %q", host.Hold())
+	}
+}
+
+// Closing the tab can wait for a question in a payment pop-up. The browser of
+// a payment is released as a whole, within the limits of the pool.
+func TestAPaymentTabIsClosedWithItsBrowserOnly(t *testing.T) {
+	for _, retained := range []bool{true, false} {
+		host := newBookingAutomationHost(nil, nil)
+		parent := &browserfactory.WarmAutomation{}
+		tabClosed := false
+		adapter := &cgv.Adapter{}
+		adapter.AddCloseHook(func() { tabClosed = true })
+		tab := &bookingTabAutomation{Adapter: adapter, host: host, parent: parent, retained: retained}
+		host.parent, host.winner = parent, tab
+		host.tabs[tab] = struct{}{}
+		tab.Close()
+		if tabClosed == retained || host.winner != nil || (host.parent == nil) != retained {
+			t.Errorf("retained %t: tab closed = %t, winner = %v, browser released = %t", retained, tabClosed, host.winner, host.parent == nil)
+		}
 	}
 }

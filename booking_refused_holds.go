@@ -18,6 +18,9 @@ import (
 const (
 	refusedHoldLimit  = 6
 	refusedHoldWindow = 10 * time.Minute
+	// refusedHoldsPerShowtime bounds what one showtime adds: looks at it
+	// follow each other within seconds, and its trouble may be its own.
+	refusedHoldsPerShowtime = 2
 )
 
 var errHoldsRefused = errors.New("CGV keeps refusing to hold seats")
@@ -48,6 +51,10 @@ func (holds *refusedHolds) add(hold refusedHold, cause error) error {
 	holds.list = slices.DeleteFunc(append(holds.list, hold), func(earlier refusedHold) bool {
 		return hold.at.Sub(earlier.at) >= refusedHoldWindow
 	})
+	ofShowtime := func(other refusedHold) bool { return other.showtimeID == hold.showtimeID }
+	if earlier := slices.IndexFunc(holds.list, ofShowtime); countHolds(holds.list, ofShowtime) > refusedHoldsPerShowtime {
+		holds.list = slices.Delete(holds.list, earlier, earlier+1)
+	}
 	if len(holds.list) < refusedHoldLimit {
 		return cause
 	}
@@ -56,6 +63,16 @@ func (holds *refusedHolds) add(hold refusedHold, cause error) error {
 	// Only CGV's answer is repeated: the full text says that the seats are no
 	// longer selectable, which has the worker go on with the next group.
 	return fmt.Errorf("%w: %d times within %s, last: %s", errHoldsRefused, count, refusedHoldWindow, answer)
+}
+
+func countHolds(list []refusedHold, matches func(refusedHold) bool) int {
+	count := 0
+	for _, hold := range list {
+		if matches(hold) {
+			count++
+		}
+	}
+	return count
 }
 
 // compare forgets the refusals of a showtime whose seats are gone on its next

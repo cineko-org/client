@@ -142,7 +142,7 @@ func TestSeatsCGVDoesNotSellAreNotAvailable(t *testing.T) {
 		want   bool
 	}{
 		"free":             {func(*seatDataSeat) {}, true},
-		"wheelchair place": {func(seat *seatDataSeat) { seat.SaleForm = "04" }, true},
+		"wheelchair place": {func(seat *seatDataSeat) { seat.SaleForm = "04" }, false},
 		"sold":             {func(seat *seatDataSeat) { seat.StatusCode = "01" }, false},
 		"not on sale":      {func(seat *seatDataSeat) { seat.SaleYN = "N" }, false},
 		"sale form 03":     {func(seat *seatDataSeat) { seat.SaleForm = "03" }, false},

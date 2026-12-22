@@ -1235,15 +1235,7 @@ func (adapter *Adapter) CloseWithError() error {
 			if adapter.cancelContext != nil {
 				adapter.cancelContext()
 			}
-			// An open dialog would hold up everything that follows.
-			adapter.rootAdapter().payment.closePage(adapter.page)
-			var closeErr error
-			if adapter.identitySession != nil {
-				closeErr = errors.Join(closeErr, adapter.identitySession.Detach())
-			}
-			if adapter.page != nil {
-				closeErr = errors.Join(closeErr, adapter.page.Close())
-			}
+			closeErr := adapter.closeTab()
 			adapter.lifecycleMu.Lock()
 			adapter.closeErr = closeErr
 			adapter.closed = true
@@ -1261,6 +1253,8 @@ func (adapter *Adapter) CloseWithError() error {
 		if adapter.cancelContext != nil {
 			adapter.cancelContext()
 		}
+		// An open dialog would hold up everything that follows.
+		adapter.payment.closePage(nil)
 		var closeErr error
 		if adapter.identitySession != nil {
 			closeErr = errors.Join(closeErr, adapter.identitySession.Detach())
@@ -1298,6 +1292,32 @@ func (adapter *Adapter) CloseWithError() error {
 	adapter.lifecycleMu.Lock()
 	defer adapter.lifecycleMu.Unlock()
 	return adapter.closeErr
+}
+
+// closeTab closes the tab's page. After tabCloseTimeout it leaves the page to
+// the browser, which outlives it and closes it in the end.
+func (adapter *Adapter) closeTab() error {
+	result := make(chan error, 1)
+	go func() {
+		// An open dialog would hold up everything that follows.
+		adapter.rootAdapter().payment.closePage(adapter.page)
+		var err error
+		if adapter.identitySession != nil {
+			err = errors.Join(err, adapter.identitySession.Detach())
+		}
+		if adapter.page != nil {
+			err = errors.Join(err, adapter.page.Close())
+		}
+		result <- err
+	}()
+	timer := time.NewTimer(tabCloseTimeout)
+	defer timer.Stop()
+	select {
+	case err := <-result:
+		return err
+	case <-timer.C:
+		return errTabCloseTimeout
+	}
 }
 
 // markProcessReaped records that the driver has been reaped and runs deferred

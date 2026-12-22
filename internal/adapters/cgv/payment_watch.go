@@ -1,6 +1,7 @@
 package cgv
 
 import (
+	"errors"
 	"net/url"
 	"strings"
 	"sync"
@@ -15,7 +16,13 @@ const (
 	// evaluation has no limit of its own and waits for as long as a native
 	// dialog stands on the page.
 	paymentReadTimeout = 2 * time.Second
+	// tabCloseTimeout bounds the closing of a tab. A dialog in another window
+	// that shares the tab's renderer keeps the tab from closing for as long as
+	// it stands, and it may be a question the paying person is reading.
+	tabCloseTimeout = 3 * time.Second
 )
+
+var errTabCloseTimeout = errors.New("CGV booking tab did not close in time")
 
 // paymentWatch is what Cineko notes about the browser once a person has taken
 // over the payment. One watch covers the whole browser, because CGV and the
@@ -28,8 +35,9 @@ type paymentWatch struct {
 	// dialogs holds the native dialogs that wait for the person. A dialog
 	// that closed before it was noted is held as false until it is.
 	dialogs map[playwright.Dialog]bool
-	// closing holds the pages Cineko is closing. A dialog there would keep
-	// the page from closing for as long as it stands, so it is answered at once.
+	// closing holds the pages Cineko is closing, or nil for every page of the
+	// browser. A dialog there would keep the page from closing for as long as
+	// it stands, so it is answered at once.
 	closing map[playwright.Page]struct{}
 	reading map[playwright.Page]struct{}
 }
@@ -95,7 +103,7 @@ func (watch *paymentWatch) start() bool {
 
 func (watch *paymentWatch) dialogOpened(dialog playwright.Dialog) {
 	watch.mu.Lock()
-	_, closing := watch.closing[dialog.Page()]
+	closing := watch.isClosing(dialog.Page())
 	if _, closed := watch.dialogs[dialog]; closed {
 		delete(watch.dialogs, dialog)
 	} else {
@@ -117,9 +125,17 @@ func (watch *paymentWatch) dialogClosed(dialog playwright.Dialog) {
 	watch.dialogs[dialog] = false
 }
 
+// isClosing is called with watch.mu held.
+func (watch *paymentWatch) isClosing(page playwright.Page) bool {
+	_, one := watch.closing[page]
+	_, every := watch.closing[nil]
+	return one || every
+}
+
 // closePage answers the dialogs of a page that is about to close and those
-// it still opens. Closing a page waits for its dialog without a limit, and so
-// does every other call on the page.
+// it still opens; a nil page stands for every page of the browser. Closing a
+// page waits for its dialog without a limit, and so does every other call on
+// the page.
 func (watch *paymentWatch) closePage(page playwright.Page) {
 	watch.mu.Lock()
 	if !watch.started {
@@ -129,7 +145,7 @@ func (watch *paymentWatch) closePage(page playwright.Page) {
 	watch.closing[page] = struct{}{}
 	open := make([]playwright.Dialog, 0, len(watch.dialogs))
 	for dialog, waiting := range watch.dialogs {
-		if waiting && dialog.Page() == page {
+		if waiting && watch.isClosing(dialog.Page()) {
 			open = append(open, dialog)
 		}
 	}

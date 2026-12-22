@@ -1,6 +1,7 @@
 package cgv
 
 import (
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"net/http/httputil"
@@ -139,9 +140,9 @@ func TestAnOpenDialogDoesNotKeepThePaymentPageOpen(t *testing.T) {
 	}
 }
 
-func TestDialogsOfPaymentPopUpsStayOpen(t *testing.T) {
-	root, tab := paymentBrowser(t)
-	root.HandOverPayment()
+// openPaymentPopUp has the payment page open a window.
+func openPaymentPopUp(t *testing.T, root, tab *Adapter) playwright.Page {
+	t.Helper()
 	// The window holds a page of its own, because Playwright's request routing
 	// is not safe against a window that is just opening.
 	if _, err := tab.page.Evaluate(`{ window.open(URL.createObjectURL(new Blob(['card'], {type: 'text/html'}))); }`); err != nil {
@@ -150,6 +151,57 @@ func TestDialogsOfPaymentPopUpsStayOpen(t *testing.T) {
 	within(t, "the pop-up", func() bool { return len(root.browserContext.Pages()) == 3 })
 	popup := root.browserContext.Pages()[2]
 	_ = popup.WaitForLoadState()
+	return popup
+}
+
+// A pop-up can share the renderer of the page that opened it, and its dialog
+// then keeps that page from closing.
+func TestAQuestionInAPopUpDoesNotHoldUpClosing(t *testing.T) {
+	for name, test := range map[string]struct {
+		visits []string
+		script string
+	}{
+		"own window":            {script: `setTimeout(() => confirm('card?'), 0)`},
+		"card provider":         {visits: []string{"https://card.example.test/pay"}, script: `setTimeout(() => confirm('card?'), 0)`},
+		"back on CGV's results": {visits: []string{"https://card.example.test/pay", "https://cgv.co.kr/mpy/result"}, script: `setTimeout(() => { alert('canceled'); window.close() }, 0)`},
+	} {
+		t.Run(name, func(t *testing.T) {
+			root, tab := paymentBrowser(t)
+			root.HandOverPayment()
+			if _, err := tab.page.Goto("https://cgv.co.kr/mpy/main"); err != nil {
+				t.Fatal(err)
+			}
+			popup := openPaymentPopUp(t, root, tab)
+			for _, address := range test.visits {
+				_, _ = popup.Evaluate("setTimeout(() => { location.href = '" + address + "' }, 0)")
+				within(t, address, func() bool { return popup.URL() == address })
+				_ = popup.WaitForLoadState()
+			}
+			_, _ = popup.Evaluate(test.script)
+			within(t, "the pop-up's dialog", func() bool { return waitingDialogs(root) == 1 })
+			for what, closing := range []struct {
+				limit time.Duration
+				close func() error
+			}{{tabCloseTimeout + time.Second, tab.CloseWithError}, {5 * time.Second, root.CloseWithError}} {
+				closed := make(chan error, 1)
+				go func() { closed <- closing.close() }()
+				select {
+				case err := <-closed:
+					if err != nil && !errors.Is(err, errTabCloseTimeout) {
+						t.Fatal(err)
+					}
+				case <-time.After(closing.limit):
+					t.Fatalf("closing %s takes longer than %v", []string{"the tab", "the browser"}[what], closing.limit)
+				}
+			}
+		})
+	}
+}
+
+func TestDialogsOfPaymentPopUpsStayOpen(t *testing.T) {
+	root, tab := paymentBrowser(t)
+	root.HandOverPayment()
+	popup := openPaymentPopUp(t, root, tab)
 	_, _ = popup.Evaluate(`setTimeout(() => confirm('card?'), 0)`)
 	within(t, "the pop-up's dialog", func() bool { return waitingDialogs(root) == 1 })
 	if paid, lapsed, left := tab.PaymentEvidence(); paid || lapsed || !left {

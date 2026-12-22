@@ -26,16 +26,23 @@ func seatAlertError(seats, alert string) error {
 	return fmt.Errorf("seats %s are %w: %w %q", seats, errNotSelectable, ErrSeatAlert, alert)
 }
 
+// NamesLimit reports whether CGV's answer speaks of a limit of the account or
+// the order. Other seats would only meet it again.
+func NamesLimit(answer string) bool {
+	return containsAny(answer, "초과", "제한", "한도", "최대", "매수")
+}
+
+func containsAny(text string, words ...string) bool {
+	return slices.ContainsFunc(words, func(word string) bool { return strings.Contains(text, word) })
+}
+
 // NamesTakenSeat reports whether CGV's answer says that someone else has the
 // seat. No such answer was recorded so far, so only wordings that leave no
 // doubt are accepted, and none that also speaks of a limit. Everything else
 // counts as a refusal of the account.
 func NamesTakenSeat(answer string) bool {
-	names := func(words ...string) bool {
-		return slices.ContainsFunc(words, func(word string) bool { return strings.Contains(answer, word) })
-	}
-	return strings.Contains(answer, "좌석") && !names("초과", "제한", "한도", "최대", "매수") &&
-		names("이미 선택된", "이미 예매된", "이미 판매된", "이미 선점된", "다른 고객", "다른 사용자", "선점된")
+	return strings.Contains(answer, "좌석") && !NamesLimit(answer) &&
+		containsAny(answer, "이미 선택된", "이미 예매된", "이미 판매된", "이미 선점된", "다른 고객", "다른 사용자", "선점된")
 }
 
 // seatRefusal is an errNotSelectable failure together with what the page

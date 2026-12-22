@@ -2,6 +2,7 @@ package main
 
 import (
 	"fmt"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -31,8 +32,10 @@ func observationWithFree(labels ...string) *seatmappb.LiveSeatObservation {
 func TestRepeatedlyRefusedHoldsStopTheClaims(t *testing.T) {
 	var holds refusedHolds
 	now, cause := time.Now(), refusal("처리할 수 없습니다.")
+	showtimes := 0
 	hold := func(at time.Time) refusedHold {
-		return refusedHold{at: at, showtimeID: "one", labels: []string{"J17", "J18"}}
+		showtimes++
+		return refusedHold{at: at, showtimeID: strconv.Itoa(showtimes), labels: []string{"J17", "J18"}}
 	}
 	for range refusedHoldLimit - 1 {
 		if err := holds.add(hold(now), cause); err != cause { //nolint:errorlint // The cause itself has to come back.
@@ -56,6 +59,18 @@ func TestRepeatedlyRefusedHoldsStopTheClaims(t *testing.T) {
 	}
 }
 
+func TestOneShowtimeAloneDoesNotStopTheClaims(t *testing.T) {
+	var holds refusedHolds
+	for range 3 * refusedHoldLimit {
+		if err := holds.add(refusedHold{at: time.Now(), showtimeID: "one"}, refusal("처리할 수 없습니다.")); providerRefused(err) {
+			t.Fatal("refusals of one showtime stopped the claims of all")
+		}
+	}
+	if len(holds.list) != refusedHoldsPerShowtime {
+		t.Fatalf("one showtime counts %d times", len(holds.list))
+	}
+}
+
 func TestSeatsSomeoneElseTookDoNotCountAsRefusals(t *testing.T) {
 	hold := refusedHold{at: time.Now(), showtimeID: "one", labels: []string{"J17", "J18"}}
 	var holds refusedHolds
@@ -72,6 +87,7 @@ func TestSeatsSomeoneElseTookDoNotCountAsRefusals(t *testing.T) {
 		holds.compare("one", observationWithFree("J18", "J19"))
 	}
 	for look := range refusedHoldLimit {
+		hold.showtimeID = []string{"one", "three", "four"}[look/2]
 		err := holds.add(hold, refusal(""))
 		holds.compare("two", observationWithFree())
 		holds.compare("one", nil)

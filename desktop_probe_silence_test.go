@@ -10,6 +10,7 @@ import (
 	"time"
 
 	clientpb "github.com/cineko-org/contracts/v3/gen/go/cineko/client"
+	commonpb "github.com/cineko-org/contracts/v3/gen/go/cineko/common"
 
 	"github.com/cineko-org/client/internal/adapters/eventhook"
 	localstore "github.com/cineko-org/client/internal/adapters/storage/local"
@@ -51,7 +52,7 @@ func TestASilentScannerIsReportedOnceAndSoIsItsRecovery(t *testing.T) {
 				t.Fatalf("told = %v after %s", told, toldAt.Sub(start))
 			}
 			refused = false
-			scan(t, embedded, 12*time.Minute)
+			scan(t, embedded, scannerPauses[0]+10*time.Minute)
 			if !slices.Equal(told, []bool{true, false}) {
 				t.Fatalf("told = %v", told)
 			}
@@ -87,7 +88,7 @@ func TestNothingToWatchIsNoSilence(t *testing.T) {
 	})
 }
 
-func TestTheSilenceReachesEveryoneInTheAppAndByWebhook(t *testing.T) {
+func TestTheSilenceReachesWhoeverWatchesInTheAppAndByWebhook(t *testing.T) {
 	var output strings.Builder
 	restore := logging.SetOutput(&output)
 	defer restore()
@@ -109,6 +110,17 @@ func TestTheSilenceReachesEveryoneInTheAppAndByWebhook(t *testing.T) {
 	person := &userRuntime{userID: "user", ready: make(chan struct{}), server: server, hooks: eventhook.New(nil)}
 	close(person.ready)
 	runtimes := &userRuntimes{ctx: t.Context(), runtimes: map[string]*userRuntime{"user": person}}
+	runtimes.announceScannerSilence(true)
+	if events, err := view.ListAppEvents(t.Context(), "user", 10); err != nil || len(events) != 0 {
+		t.Fatalf("events without an active monitor = %v, %v", events, err)
+	}
+	monitor := watchingMonitor("yongsan", 0)
+	monitor.GetMonitor().SetUserId("user")
+	monitorID := "monitor"
+	monitor.SetIdentity(commonpb.ResourceIdentity_builder{Id: &monitorID}.Build())
+	if err := view.PutMonitor(t.Context(), monitor); err != nil {
+		t.Fatal(err)
+	}
 	runtimes.announceScannerSilence(true)
 	runtimes.announceScannerSilence(false)
 	events, err := view.ListAppEvents(t.Context(), "user", 10)

@@ -116,28 +116,29 @@ func (held *heldSeats) wantEvent(t *testing.T, kind, part string) {
 	}
 }
 
-func TestAPersonWhoStillWorksOnThePaymentKeepsTheWindow(t *testing.T) {
-	held := holdSeats(t)
-	held.browser.evidence = paymentEvidence{leftBooking: true}
-	session := held.session()
-	held.clock.pass(6 * time.Minute)
-	held.usedAt = held.clock.Now()
-	for range 10 {
-		held.clock.pass(attendanceInterval)
-		held.server.releaseUnattendedHold("monitor", session)
+// Approving a payment in a phone app takes minutes in which the payment window
+// receives no input.
+func TestATouchedHoldKeepsItsWindowUntilTheSessionEnds(t *testing.T) {
+	for name, evidence := range map[string]paymentEvidence{"seat page": {}, "payment page": {leftBooking: true}} {
+		t.Run(name, func(t *testing.T) {
+			held := holdSeats(t)
+			held.browser.evidence = evidence
+			session := held.session()
+			held.usedAt = held.clock.Now().Add(110 * time.Second)
+			held.clock.pass(unattendedHoldLimit)
+			held.server.releaseUnattendedHold("monitor", session)
+			held.server.followPayment("monitor", session)
+			if held.session() != session || held.closed.Load() != 0 || len(held.published.events) != 0 {
+				t.Fatalf("the window was closed %v after the last input", held.clock.Now().Sub(held.usedAt))
+			}
+			held.clock.pass(paymentSessionTTL - unattendedHoldLimit)
+			held.server.expirePaymentSession("monitor", session)
+			if held.session() != nil || held.closed.Load() != 1 {
+				t.Fatal("the window outlasted the session")
+			}
+			held.wantEvent(t, "payment.expired", "")
+		})
 	}
-	if held.session() != session || held.closed.Load() != 0 || len(held.published.events) != 0 {
-		t.Fatalf("the window was closed %v after the last input", held.clock.Now().Sub(held.usedAt))
-	}
-	held.clock.pass(attendanceInterval)
-	held.server.releaseUnattendedHold("monitor", session)
-	if held.session() != nil || held.closed.Load() != 1 {
-		t.Fatal("a window nobody has worked on for longer than the limit stayed open")
-	}
-	if held.monitor(t).GetState().GetPaymentUnknown() == nil || held.monitor(t).GetReservationId() != "reservation" {
-		t.Fatalf("monitor = %v, want an unknown payment", held.monitor(t))
-	}
-	held.wantEvent(t, "payment.expired", "'확인 후 다시 찾기'")
 }
 
 func TestATouchedHoldResumesOnlyWhenNothingCanHaveBeenPaid(t *testing.T) {
@@ -146,7 +147,6 @@ func TestATouchedHoldResumesOnlyWhenNothingCanHaveBeenPaid(t *testing.T) {
 		end      func(*heldSeats, *paymentSession)
 		pending  bool
 	}{
-		"never left the seat page":        {end: func(held *heldSeats, session *paymentSession) { held.server.releaseUnattendedHold("monitor", session) }, pending: true},
 		"session limit on the seat page":  {end: func(held *heldSeats, session *paymentSession) { held.server.expirePaymentSession("monitor", session) }, pending: true},
 		"CGV says the seats are gone":     {evidence: paymentEvidence{lapsed: true}, end: func(held *heldSeats, session *paymentSession) { held.server.followPayment("monitor", session) }, pending: true},
 		"seats gone after a payment page": {evidence: paymentEvidence{lapsed: true, leftBooking: true}, end: func(held *heldSeats, session *paymentSession) { held.server.followPayment("monitor", session) }},

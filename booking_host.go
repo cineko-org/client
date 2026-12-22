@@ -38,7 +38,10 @@ type bookingAutomationHost struct {
 
 	attemptMu    sync.Mutex
 	refusedHolds refusedHolds
-	queryPacer   bookingQueryPacer
+	// loggedOutLooks counts the looks in a row that met a browser without a
+	// login.
+	loggedOutLooks int
+	queryPacer     bookingQueryPacer
 }
 
 type bookingTabAutomation struct {
@@ -264,7 +267,10 @@ func (automation *bookingTabAutomation) claimFailed(hold refusedHold, err error)
 	if errors.As(err, &refusal) && refusal.PageCleared() {
 		automation.looked(nil)
 	}
-	if (errors.Is(err, cgv.ErrSeatHoldRefused) || errors.Is(err, cgv.ErrSeatAlert)) && automation.firstRefusal() {
+	// An alert about the seats themselves, such as a place for wheelchairs,
+	// says nothing about the account. Only a limit does.
+	ofAccount := errors.Is(err, cgv.ErrSeatHoldRefused) || errors.Is(err, cgv.ErrSeatAlert) && cgv.NamesLimit(err.Error())
+	if ofAccount && automation.firstRefusal() {
 		return automation.host.refusedHolds.add(hold, err)
 	}
 	return err
@@ -318,11 +324,14 @@ func (automation *bookingTabAutomation) Close() {
 	retained := automation.retained
 	automation.mu.Unlock()
 	automation.host.removeTab(automation)
+	if retained {
+		// The whole browser goes, which the pool enforces. The tab alone may
+		// not close while a payment pop-up asks something.
+		automation.host.releasePayment(automation.parent)
+		return
+	}
 	if !automation.keep() {
 		automation.Adapter.Close()
-	}
-	if retained {
-		automation.host.releasePayment(automation.parent)
 	}
 }
 
@@ -373,8 +382,8 @@ func (host *bookingAutomationHost) releasePayment(parent *browserfactory.WarmAut
 	host.winner = nil
 	dropped := host.dropSeatPages()
 	host.mu.Unlock()
-	closeSeatPages(dropped)
 	parent.Close()
+	closeSeatPages(dropped)
 	logging.Info(context.Background(), "cgv.booking.host.released",
 		"event", "cgv.booking.host.released", "scenario", "booking_monitoring",
 		"operation", "release_payment_browser", "outcome", "completed")
@@ -394,11 +403,36 @@ func (host *bookingAutomationHost) invalidate(parent *browserfactory.WarmAutomat
 	}
 	dropped := host.dropSeatPages()
 	host.mu.Unlock()
+	// The browser goes first, so that no tab of a hung one is waited for.
+	parent.Close()
 	closeSeatPages(dropped)
 	for _, tab := range tabs {
 		tab.discard()
 	}
-	parent.Close()
+}
+
+// loggedOutLookLimit is how many looks in a row may find the browser without
+// its login before a fresh browser, which checks the login first, replaces it.
+const loggedOutLookLimit = 2
+
+// noteLogin replaces the browser once looks keep finding it logged out. The
+// account check may see a valid login all the while, so nothing else would.
+func (host *bookingAutomationHost) noteLogin(err error) {
+	host.mu.Lock()
+	switch {
+	case err == nil:
+		host.loggedOutLooks = 0
+	case errors.Is(err, cgv.ErrAuthenticationRequired):
+		host.loggedOutLooks++
+	}
+	replace := host.loggedOutLooks >= loggedOutLookLimit
+	if replace {
+		host.loggedOutLooks = 0
+	}
+	host.mu.Unlock()
+	if replace {
+		host.Reset() // Leaves a browser with an open payment alone.
+	}
 }
 
 func (host *bookingAutomationHost) Reset() {
@@ -423,12 +457,10 @@ func (host *bookingAutomationHost) Reset() {
 	}
 	dropped := host.dropSeatPages()
 	host.mu.Unlock()
+	parent.Close()
 	closeSeatPages(dropped)
 	for _, tab := range tabs {
 		tab.discard()
-	}
-	if parent != nil {
-		parent.Close()
 	}
 }
 

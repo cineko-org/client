@@ -3,6 +3,7 @@ package eventhook
 import (
 	"context"
 	"errors"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -133,6 +134,43 @@ func TestUnresolvedAndUnreachableHooksAreRetried(t *testing.T) {
 	err = dispatcher.attempt(targetForTest("hook", "Hook", closed.URL+"/secret", "", nil), event, deadline)
 	if err == nil || !retryable(err) || err.Error() != "webhook request failed" {
 		t.Fatalf("unreachable hook: error = %v, want a retryable one without the URL", err)
+	}
+}
+
+func TestARequestTheReceiverGotIsNotSentAgain(t *testing.T) {
+	t.Parallel()
+	calls := &atomic.Int32{}
+	server := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, request *http.Request) {
+		calls.Add(1)
+		if request.URL.Path == "/drops" {
+			panic(http.ErrAbortHandler)
+		}
+		// The server notices that the sender left only after reading the body.
+		_, _ = io.Copy(io.Discard, request.Body)
+		<-request.Context().Done()
+	}))
+	t.Cleanup(server.Close)
+	dispatcher := New(&http.Client{Timeout: 100 * time.Millisecond})
+	t.Cleanup(dispatcher.Close)
+	dispatcher.retryDelays = []time.Duration{time.Millisecond, time.Millisecond}
+	event, deadline := eventForTest("event", "", "failed", "", false), time.Now().Add(time.Minute)
+	for path, want := range map[string]int32{"/slow": 1, "/drops": 3} {
+		calls.Store(0)
+		target := targetForTest("hook", "Hook", server.URL+path, "", nil)
+		err := dispatcher.retry(target, event, deadline, dispatcher.attempt(target, event, deadline))
+		if err == nil || err.Error() != "webhook request failed" || calls.Load() != want {
+			t.Errorf("%s: %d requests and error %v, want %d requests", path, calls.Load(), err, want)
+		}
+	}
+	// The connection is never made, so the receiver cannot have the request.
+	target := targetForTest("hook", "Hook", "https://hooks.example.com/secret", "", nil)
+	dispatcher.resolver = fixedResolver{addresses: []net.IPAddr{{IP: net.IPv4(8, 8, 8, 8)}}}
+	dispatcher.dial = func(ctx context.Context, _, _ string) (net.Conn, error) {
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}
+	if err := dispatcher.attempt(target, event, deadline); !retryable(err) {
+		t.Errorf("a connection that timed out: error = %v, want a retryable one", err)
 	}
 }
 

@@ -315,6 +315,7 @@ func (automation *bookingTabAutomation) OpenSeatSelection(ctx context.Context, t
 		automation.looked(err)
 	}
 	automation.host.refusedHolds.compare(task.GetShowtime().GetId(), observation)
+	automation.host.noteLogin(err)
 	return observation, closedShowtimeAsNotOpen(err)
 }
 
