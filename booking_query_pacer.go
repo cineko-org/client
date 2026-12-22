@@ -39,18 +39,30 @@ const behindSiteQueueRetry = 5 * time.Second
 // bookingRefusedPause is the first pause after CGV refused the browser.
 const bookingRefusedPause = 15 * time.Minute
 
+// brokenPagePauseLimit is the longest pause after the pages of different
+// showtimes failed. CGV did not turn anyone away then, and free seats go by.
+const brokenPagePauseLimit = 2 * time.Minute
+
 // One start budget for all seat-query tabs, not one budget per showtime.
 // This only paces reads. Preparing the selected seats never waits here.
 type bookingQueryPacer struct {
-	once  sync.Once
-	token chan struct{}
-	next  time.Time
+	once sync.Once
+	// ordinary and urgent each hold the token of one running query. An urgent
+	// look thus reads beside an ordinary one instead of after it, and never
+	// more than two read at a time.
+	ordinary chan struct{}
+	urgent   chan struct{}
+
+	mu   sync.Mutex
+	next time.Time
 	// urgentPaid is when the urgent looks so far will have been paid for at
-	// one per urgentQueryInterval. Like next it belongs to the token's holder.
+	// one per urgentQueryInterval.
 	urgentPaid time.Time
-	mu         sync.Mutex
 	failures   int
 	paused     *bookingQueryPausedError
+	// brokenShowtime is the showtime whose page failed last, "" once any
+	// query succeeded after it.
+	brokenShowtime string
 	// inSiteQueue counts the looks that wait in CGV's line, and siteQueueSeen
 	// is when one last entered or left it.
 	inSiteQueue   int
@@ -80,26 +92,38 @@ func (p *bookingQueryPacer) pauseError() error {
 	return nil
 }
 
+// token returns the token that ctx's query needs.
+func (p *bookingQueryPacer) token(ctx context.Context) chan struct{} {
+	p.once.Do(func() {
+		p.ordinary, p.urgent = make(chan struct{}, 1), make(chan struct{}, 1)
+		p.ordinary <- struct{}{}
+		p.urgent <- struct{}{}
+	})
+	if webui.UrgentLook(ctx) {
+		return p.urgent
+	}
+	return p.ordinary
+}
+
 // claimTurn takes the token when the interval has passed, or at once for an
 // urgent query within its limit. Others wait out their delay without the
-// token, so an urgent one never queues behind a wait.
-func (p *bookingQueryPacer) claimTurn(ctx context.Context) error {
-	p.once.Do(func() { p.token = make(chan struct{}, 1); p.token <- struct{}{} })
+// token, so that a query never queues behind a wait.
+func (p *bookingQueryPacer) claimTurn(ctx context.Context, token chan struct{}, spacing time.Duration) error {
 	for {
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
-		case <-p.token:
+		case <-token:
 		}
 		if err := errors.Join(ctx.Err(), p.pauseError()); err != nil {
-			p.token <- struct{}{}
+			token <- struct{}{}
 			return err
 		}
-		delay := p.delay(webui.UrgentLook(ctx), time.Now())
+		delay := p.book(webui.UrgentLook(ctx), spacing, time.Now())
 		if delay <= 0 {
 			return nil
 		}
-		p.token <- struct{}{}
+		token <- struct{}{}
 		timer := time.NewTimer(delay)
 		select {
 		case <-ctx.Done():
@@ -110,8 +134,21 @@ func (p *bookingQueryPacer) claimTurn(ctx context.Context) error {
 	}
 }
 
-// delay returns how long the next query still has to wait, and books an urgent
-// one that need not. The caller holds the token.
+// book returns how long the next query still has to wait. For one that need
+// not wait it keeps the next ordinary query spacing behind it. Both happen in
+// one step, because an ordinary and an urgent query can ask together.
+func (p *bookingQueryPacer) book(urgent bool, spacing time.Duration, now time.Time) time.Duration {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	delay := p.delay(urgent, now)
+	if after := now.Add(spacing); delay <= 0 && after.After(p.next) {
+		p.next = after
+	}
+	return delay
+}
+
+// delay returns how long the next query still has to wait, and pays for an
+// urgent one that need not. The caller holds p.mu.
 func (p *bookingQueryPacer) delay(urgent bool, now time.Time) time.Duration {
 	ordinary := p.next.Sub(now)
 	if !urgent || ordinary <= 0 {
@@ -128,20 +165,20 @@ func (p *bookingQueryPacer) delay(urgent bool, now time.Time) time.Duration {
 	return 0
 }
 
-// run starts the query in its turn and keeps the next ordinary one spacing
-// behind it.
-func (p *bookingQueryPacer) run(ctx context.Context, spacing time.Duration, query func(context.Context) error) error {
-	if err := p.claimTurn(ctx); err != nil {
+// run starts the query of one showtime in its turn and keeps the next ordinary
+// one spacing behind it.
+func (p *bookingQueryPacer) run(ctx context.Context, showtimeID string, spacing time.Duration, query func(context.Context) error) error {
+	token := p.token(ctx)
+	if err := p.claimTurn(ctx, token, spacing); err != nil {
 		return err
 	}
 	queued := false
 	defer func() {
 		if !queued {
-			p.token <- struct{}{}
+			token <- struct{}{}
 		}
 	}()
 	started := time.Now()
-	p.next = started.Add(spacing)
 	// Keep the token until the read completes, so queued tabs observe its
 	// failure before issuing requests of their own. Seat claims bypass this.
 	// A look that has to stand in CGV's line gives the token back: looks on
@@ -152,12 +189,12 @@ func (p *bookingQueryPacer) run(ctx context.Context, spacing time.Duration, quer
 		}
 		queued = true
 		p.addSiteQueue(1)
-		p.token <- struct{}{}
+		token <- struct{}{}
 	}))
 	if queued {
 		p.addSiteQueue(-1)
 	}
-	p.settle(ctx, started, err)
+	p.settle(ctx, showtimeID, started, err)
 	return err
 }
 
@@ -197,10 +234,13 @@ func (p *bookingQueryPacer) mayLeaveSeatPage(urgent bool) bool {
 // settle starts or ends the shared pause after a query or a refused claim.
 // Only a query that went out after the pause began can end it: one already on
 // its way when a claim was refused says nothing about the refusal.
-func (p *bookingQueryPacer) settle(ctx context.Context, started time.Time, err error) {
+func (p *bookingQueryPacer) settle(ctx context.Context, showtimeID string, started time.Time, err error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if delay, pause := p.pauseAfter(err); pause {
+	if err == nil {
+		p.brokenShowtime = ""
+	}
+	if delay, pause := p.pauseAfter(showtimeID, err); pause {
 		p.paused = &bookingQueryPausedError{since: time.Now(), after: time.Now().Add(delay), cause: err}
 		logging.WarnUnexpected(ctx, "booking.queries.paused", "booking_monitoring", "query_seats",
 			"shared CGV page is ready before other tabs query", "all seat queries paused after a common browser failure",
@@ -218,14 +258,22 @@ func providerRefused(err error) bool {
 
 // pauseAfter returns how long every seat query stops after err. CGV has kept
 // a refused browser out for 15 to 45 minutes, so a refusal or a CAPTCHA waits
-// far longer than a page that did not come up. The caller holds p.mu.
-func (p *bookingQueryPacer) pauseAfter(err error) (time.Duration, bool) {
+// far longer than a page that did not come up. A page that fails for one
+// showtime only concerns that showtime, whose own retry waits. The site is
+// taken for broken once another showtime fails next. The caller holds p.mu.
+func (p *bookingQueryPacer) pauseAfter(showtimeID string, err error) (time.Duration, bool) {
 	first, longest := 30*time.Second, 15*time.Minute
 	switch {
 	case providerRefused(err):
 		first, longest = bookingRefusedPause, time.Hour
-	case errors.Is(err, cgv.ErrUIContractChanged), errors.Is(err, cgv.ErrAuthenticationRequired),
-		errors.Is(err, cgv.ErrAuthenticationUnverified):
+	case errors.Is(err, cgv.ErrAuthenticationRequired), errors.Is(err, cgv.ErrAuthenticationUnverified):
+	case errors.Is(err, cgv.ErrUIContractChanged):
+		previous := p.brokenShowtime
+		p.brokenShowtime = showtimeID
+		if previous == "" || previous == showtimeID {
+			return 0, false
+		}
+		longest = brokenPagePauseLimit
 	default:
 		return 0, false
 	}
@@ -235,8 +283,8 @@ func (p *bookingQueryPacer) pauseAfter(err error) (time.Duration, bool) {
 
 func (automation *bookingTabAutomation) OpenSeatSelection(ctx context.Context, task *observationpb.SeatAvailabilityTask, count int) (*seatmappb.LiveSeatObservation, error) {
 	var observation *seatmappb.LiveSeatObservation
-	automation.looked(errTabBusy)
-	err := automation.host.queryPacer.run(ctx, sweepQueryInterval, func(ctx context.Context) error {
+	automation.beginLook()
+	err := automation.host.queryPacer.run(ctx, task.GetShowtime().GetId(), sweepQueryInterval, func(ctx context.Context) error {
 		// The line may have formed while this look waited for its turn.
 		open, _ := automation.SeatPageOpen()
 		if open != cgv.SeatPageKey(task.GetShowtime()) && !automation.host.queryPacer.mayLeaveSeatPage(webui.UrgentLook(ctx)) {
@@ -252,6 +300,7 @@ func (automation *bookingTabAutomation) OpenSeatSelection(ctx context.Context, t
 	} else {
 		automation.looked(err)
 	}
+	automation.host.refusedHolds.compare(task.GetShowtime().GetId(), observation)
 	return observation, closedShowtimeAsNotOpen(err)
 }
 
@@ -267,12 +316,13 @@ func closedShowtimeAsNotOpen(err error) error {
 
 func (automation *bookingTabAutomation) RefreshSeatSelection(ctx context.Context, task *observationpb.SeatAvailabilityTask) (*seatmappb.LiveSeatObservation, error) {
 	var observation *seatmappb.LiveSeatObservation
-	automation.looked(errTabBusy)
-	err := automation.host.queryPacer.run(ctx, refreshQueryInterval, func(ctx context.Context) error {
+	automation.beginLook()
+	err := automation.host.queryPacer.run(ctx, task.GetShowtime().GetId(), refreshQueryInterval, func(ctx context.Context) error {
 		var err error
 		observation, err = automation.Adapter.RefreshSeatSelection(ctx, task)
 		return err
 	})
 	automation.looked(err)
+	automation.host.refusedHolds.compare(task.GetShowtime().GetId(), observation)
 	return observation, closedShowtimeAsNotOpen(err)
 }

@@ -4,8 +4,7 @@ import "time"
 
 const (
 	// freedSeatsFresh is how long freed seats are worth an urgent look. Good
-	// ones are taken again within seconds. It also keeps the growth gathered
-	// during a pause from becoming a burst of looks when the pause ends.
+	// ones are taken again within seconds.
 	freedSeatsFresh = time.Minute
 	// soldOutRecheck is how often the sweep still opens a showtime that the
 	// scan reports with fewer free seats than the party needs. The scan sees
@@ -25,6 +24,9 @@ type freeSeatTrend struct {
 	latest int
 	// grewAt is when latest last went up.
 	grewAt time.Time
+	// unread is set for growth that a shared pause kept everyone from looking
+	// at. It stays urgent past freedSeatsFresh until a look reads it.
+	unread bool
 }
 
 func (trend *freeSeatTrend) freed() int { return trend.latest - trend.lowest }
@@ -60,11 +62,21 @@ func (worker *desktopMonitorWorker) freedSeats(target *localMonitorTarget) int {
 	return 0
 }
 
+// keepFreedSeats marks the growth that nobody can look at during a shared
+// pause. The limit of urgent looks spreads what is due when the pause ends.
+func (worker *desktopMonitorWorker) keepFreedSeats(now time.Time) {
+	for _, trend := range worker.freeSeats {
+		if trend.freed() > 0 && now.Sub(trend.grewAt) < freedSeatsFresh {
+			trend.unread = true
+		}
+	}
+}
+
 // restoreFreedSeats gives a showtime its freed seats back after a look that
 // broke before it read them, so that it keeps its place in front.
-func (worker *desktopMonitorWorker) restoreFreedSeats(target *localMonitorTarget, freed int, grewAt time.Time) {
-	key := localMonitorTargetKey(target)
-	if freed <= 0 || key == "" {
+func (worker *desktopMonitorWorker) restoreFreedSeats(execution *localMonitorExecution) {
+	key := localMonitorTargetKey(execution.target)
+	if execution.freed <= 0 || key == "" {
 		return
 	}
 	if worker.freeSeats == nil {
@@ -72,14 +84,39 @@ func (worker *desktopMonitorWorker) restoreFreedSeats(target *localMonitorTarget
 	}
 	trend := worker.freeSeats[key]
 	if trend == nil {
-		seats := int(target.showtime.GetAvailableSeats())
+		seats := int(execution.target.showtime.GetAvailableSeats())
 		trend = &freeSeatTrend{lowest: seats, latest: seats}
 		worker.freeSeats[key] = trend
 	}
-	trend.lowest = max(min(trend.lowest, trend.latest-freed), 0)
+	trend.lowest = max(min(trend.lowest, trend.latest-execution.freed), 0)
 	if trend.grewAt.IsZero() {
-		trend.grewAt = grewAt
+		trend.grewAt = execution.grewAt
 	}
+	trend.unread = trend.unread || execution.unread
+}
+
+// lostSeats reports whether the showtime just lost seats to someone faster.
+func (worker *desktopMonitorWorker) lostSeats(target *localMonitorTarget) bool {
+	_, lost := worker.contested[localMonitorTargetKey(target)]
+	return lost
+}
+
+// urgent reports whether the showtime cannot wait for its turn in the sweep.
+func (worker *desktopMonitorWorker) urgent(target *localMonitorTarget, now time.Time) bool {
+	freed, _ := worker.urgentGrowth(target, now)
+	return freed > 0 || target.signal == localMonitorSignalNewSchedule || worker.lostSeats(target)
+}
+
+// urgentGrowth returns how many seats the showtime freed and when, or zero
+// values when that is no reason for an urgent look: the party has no room, or
+// the seats were freed too long ago.
+func (worker *desktopMonitorWorker) urgentGrowth(target *localMonitorTarget, now time.Time) (freed int, grewAt time.Time) {
+	trend := worker.freeSeats[localMonitorTargetKey(target)]
+	if trend == nil || trend.freed() <= 0 || trend.latest < target.seatCount ||
+		!trend.unread && now.Sub(trend.grewAt) >= freedSeatsFresh {
+		return 0, time.Time{}
+	}
+	return trend.freed(), trend.grewAt
 }
 
 // sweepDue reports whether a showtime takes its turn in the sweep.
@@ -97,15 +134,8 @@ func (worker *desktopMonitorWorker) mostFreedSeats(candidates []*localMonitorTar
 	chosen, chosenFreed := -1, 0
 	var chosenAt time.Time
 	for index, candidate := range candidates {
-		freed := min(worker.freedSeats(candidate), max(candidate.seatCount, 1))
-		if freed <= 0 {
-			continue
-		}
-		trend := worker.freeSeats[localMonitorTargetKey(candidate)]
-		grewAt := trend.grewAt
-		if trend.latest < candidate.seatCount || now.Sub(grewAt) >= freedSeatsFresh {
-			continue
-		}
+		freed, grewAt := worker.urgentGrowth(candidate, now)
+		freed = min(freed, max(candidate.seatCount, 1))
 		if freed > chosenFreed || freed == chosenFreed && grewAt.After(chosenAt) {
 			chosen, chosenFreed, chosenAt = index, freed, grewAt
 		}
