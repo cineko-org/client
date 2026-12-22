@@ -27,6 +27,13 @@ const RequestIDHeader = "X-Request-Id"
 
 const maxLoggedBodyBytes = 64 << 10
 
+const (
+	// maximumJournalBytes is how large client.log grows before it becomes the
+	// previous journal, so both together take at most twice as much.
+	maximumJournalBytes   = 64 << 20
+	previousJournalSuffix = ".1"
+)
+
 type requestIDContextKey struct{}
 
 type requestLoggedContextKey struct{}
@@ -91,6 +98,9 @@ func SetOutput(output io.Writer) func() {
 type PersistentJournal struct {
 	mu     sync.Mutex
 	file   *os.File
+	path   string
+	size   int64
+	limit  int64
 	closed bool
 }
 
@@ -115,7 +125,36 @@ func (journal *PersistentJournal) Write(payload []byte) (int, error) {
 	if journal.closed || journal.file == nil {
 		return 0, os.ErrClosed
 	}
-	return journal.file.Write(payload)
+	if journal.size > 0 && journal.size+int64(len(payload)) > journal.limit {
+		if err := journal.rotate(); err != nil {
+			// Keep writing to the full journal, and try again after as much more.
+			journal.size = 0
+			_, _ = fmt.Fprintln(os.Stderr, "rotate Client log:", err)
+		}
+	}
+	written, err := journal.file.Write(payload)
+	journal.size += int64(written)
+	return written, err
+}
+
+// rotate makes the full journal the previous one and starts an empty one. When
+// it fails the journal stays writable.
+func (journal *PersistentJournal) rotate() error {
+	// It is missing when an earlier attempt renamed it but opened no new one.
+	if err := os.Rename(journal.path, journal.path+previousJournalSuffix); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	file, err := openJournalFile(journal.path)
+	if err != nil {
+		return err
+	}
+	full := journal.file
+	journal.file, journal.size = file, 0
+	return full.Close()
+}
+
+func openJournalFile(path string) (*os.File, error) {
+	return os.OpenFile(filepath.Clean(path), os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600)
 }
 
 // Clear removes every durable structured log record while keeping the active
@@ -134,6 +173,10 @@ func (journal *PersistentJournal) Clear() error {
 	}
 	if _, err := journal.file.Seek(0, io.SeekStart); err != nil {
 		return fmt.Errorf("rewind Client log: %w", err)
+	}
+	journal.size = 0
+	if err := os.Remove(journal.path + previousJournalSuffix); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("remove previous Client log: %w", err)
 	}
 	return journal.file.Sync()
 }
@@ -164,11 +207,15 @@ func OpenPersistentJournal(dataDir string) (*PersistentJournal, func() error, er
 		return nil, nil, fmt.Errorf("create Client log directory: %w", err)
 	}
 	path := filepath.Join(dataDir, "client.log")
-	file, err := os.OpenFile(filepath.Clean(path), os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600)
+	file, err := openJournalFile(path)
 	if err != nil {
 		return nil, nil, fmt.Errorf("open Client log: %w", err)
 	}
-	journal := &PersistentJournal{file: file}
+	info, err := file.Stat()
+	if err != nil {
+		return nil, nil, errors.Join(fmt.Errorf("stat Client log: %w", err), file.Close())
+	}
+	journal := &PersistentJournal{file: file, path: path, size: info.Size(), limit: maximumJournalBytes}
 	restore := SetOutput(io.MultiWriter(os.Stderr, journal))
 	return journal, func() error {
 		restore()
