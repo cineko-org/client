@@ -199,3 +199,37 @@ func TestSeatNodeDiagnosisNamesSeatsThatHaveNoSize(t *testing.T) {
 		}
 	}
 }
+
+// The strip can come up without the date, or with it disabled, and offer it a
+// moment later.
+func TestSelectDateWaitsForADateThatIsNotOfferedYet(t *testing.T) {
+	root, err := NewAdapter(t.Context(), localBrowserTestConfig(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer root.Close()
+	now := time.Now().In(domain.KoreaLocation)
+	target := now.AddDate(0, 0, 5)
+	label := dateStripWeekdays[target.Weekday()] + " " + target.Format("02")
+	for name, first := range map[string]string{
+		"missing":  "",
+		"disabled": `<button id="target" disabled>` + label + `</button>`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			if err := root.page.SetContent(`<script>window.chosen = '';
+				setTimeout(() => {
+					document.querySelector('#target')?.remove();
+					document.body.insertAdjacentHTML('beforeend', '<button onclick="window.chosen = this.textContent">` + label + `</button>');
+				}, 900);</script>
+				<button>오늘 ` + now.Format("02") + `</button>` + first); err != nil {
+				t.Fatal(err)
+			}
+			if err := root.selectDate(target.Format(time.DateOnly)); err != nil {
+				t.Fatalf("selectDate() error = %v, want the date chosen once it is offered", err)
+			}
+			if chosen, err := root.page.Evaluate("window.chosen"); err != nil || chosen != label {
+				t.Fatalf("chose %v, %v; want %q", chosen, err, label)
+			}
+		})
+	}
+}

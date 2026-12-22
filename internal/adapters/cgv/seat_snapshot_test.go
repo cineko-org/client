@@ -101,10 +101,10 @@ func TestParseSeatSnapshotPreservesLayoutSemantics(t *testing.T) {
 		t.Fatalf("parseSeatSnapshot() error = %v", err)
 	}
 	seat := seatByLabel(snapshot.Seats, "A19")
-	if seat.Type != domain.SeatTypeWheelchair {
-		t.Fatalf("A19 type = %q, want wheelchair", seat.Type)
+	if place := seatByLabel(snapshot.Seats, "A22"); place.Type != domain.SeatTypeWheelchair || place.SaleFormName != "이동식" {
+		t.Fatalf("A22 = %+v, want a wheelchair place", place)
 	}
-	if seat.ZoneName != "Light존" || seat.SaleFormName != "이동식" || !seat.RightAisle {
+	if seat.ZoneName != "Light존" || seat.SaleFormName != "일반" || !seat.RightAisle {
 		t.Fatalf("A19 layout metadata = %+v", seat)
 	}
 	if seat.X <= 0.40 || seat.X >= 0.45 || seat.Y <= 0 || seat.Y >= 0.1 {
@@ -133,40 +133,29 @@ func TestParseSeatSnapshotDoesNotTreatBookingCapacityAsPhysicalSeatCount(t *test
 	}
 }
 
-func TestIntersectAvailabilityTrustsADisabledButtonOnlyForOneOrTwoSeats(t *testing.T) {
+// CGV's seat page keeps these sale forms disabled whatever their status.
+func TestSeatsCGVDoesNotSellAreNotAvailable(t *testing.T) {
 	t.Parallel()
-
-	live := []domain.LiveSeat{
-		{Label: "D3", Available: true},
-		{Label: "D5", Available: true},  // middle of five free seats, disabled until an end pair is chosen
-		{Label: "D8", Available: false}, // sold
-		{Label: "D9", Available: true},  // offered by the snapshot, absent from the seat map
-	}
-	raw := []rawSeat{
-		{Label: "D3", Disabled: false},
-		{Label: "D5", Disabled: true},
-		{Label: "D8", Disabled: true},
-	}
-	for partySize, want := range map[int]struct{ available, source string }{
-		1: {"D3", "cgv-seat-snapshot+enabled-button"},
-		2: {"D3", "cgv-seat-snapshot+enabled-button"},
-		3: {"D3,D5", "cgv-seat-snapshot+seat-button"},
-		4: {"D3,D5", "cgv-seat-snapshot+seat-button"},
+	free := seatDataSeat{SaleYN: "Y", StatusCode: "00", SaleForm: "01"}
+	for name, test := range map[string]struct {
+		change func(*seatDataSeat)
+		want   bool
+	}{
+		"free":             {func(*seatDataSeat) {}, true},
+		"wheelchair place": {func(seat *seatDataSeat) { seat.SaleForm = "04" }, false},
+		"sold":             {func(seat *seatDataSeat) { seat.StatusCode = "01" }, false},
+		"not on sale":      {func(seat *seatDataSeat) { seat.SaleYN = "N" }, false},
+		"sale form 03":     {func(seat *seatDataSeat) { seat.SaleForm = "03" }, false},
+		"sale form 17":     {func(seat *seatDataSeat) { seat.SaleForm = "17" }, false},
+		"sale form 18":     {func(seat *seatDataSeat) { seat.SaleForm = "18" }, false},
 	} {
-		result := intersectAvailability(live, raw, partySize)
-		var available []string
-		for _, seat := range result {
-			if seat.Available {
-				available = append(available, seat.Label)
+		t.Run(name, func(t *testing.T) {
+			seat := free
+			test.change(&seat)
+			if got := seat.forSale(); got != test.want {
+				t.Fatalf("forSale() = %t, want %t", got, test.want)
 			}
-		}
-		if strings.Join(available, ",") != want.available || result[0].Source != want.source {
-			t.Fatalf("party of %d: available = %v from %q, want %s from %q",
-				partySize, available, result[0].Source, want.available, want.source)
-		}
-	}
-	if live[1].Source != "" {
-		t.Fatal("the snapshot's own seats were modified")
+		})
 	}
 }
 
@@ -206,7 +195,7 @@ const seatSnapshotFixture = `{
         {"sblckNo":"01001","sblckNm":"입구","sblckKindCd":"01","sblckKindNm":"입구","xcoordStartVal":"0067","ycoordStartVal":"0000","xcoordEndVal":"0068","ycoordEndVal":"0001"}
       ],
       "seats": [
-        {"seatLocNo":"1","seatRowNm":"A","seatNo":"19","stkndCd":"01","stkndNm":"일반석","szoneNm":"Light존","szoneKindNm":"Light존","seatSalfrmCd":"04","seatStusCd":"00","seatStusNm":"미정","seatSaleYn":"Y","xcoordStartVal":"0041","ycoordStartVal":"0001","xcoordEndVal":"0043","ycoordEndVal":"0003","leftPwayYn":"N","rghtPwayYn":"Y"},
+        {"seatLocNo":"1","seatRowNm":"A","seatNo":"19","stkndCd":"01","stkndNm":"일반석","szoneNm":"Light존","szoneKindNm":"Light존","seatSalfrmCd":"01","seatStusCd":"00","seatStusNm":"미정","seatSaleYn":"Y","xcoordStartVal":"0041","ycoordStartVal":"0001","xcoordEndVal":"0043","ycoordEndVal":"0003","leftPwayYn":"N","rghtPwayYn":"Y"},
         {"seatLocNo":"2","seatRowNm":"A","seatNo":"22","stkndCd":"01","stkndNm":"일반석","szoneNm":"Light존","szoneKindNm":"Light존","seatSalfrmCd":"04","seatStusCd":"04","seatStusNm":"진행","seatSaleYn":"N","xcoordStartVal":"0047","ycoordStartVal":"0001","xcoordEndVal":"0049","ycoordEndVal":"0003","leftPwayYn":"Y","rghtPwayYn":"N"},
         {"seatLocNo":"3","seatRowNm":"B","seatNo":"1","stkndCd":"01","stkndNm":"일반석","szoneNm":"일반존","szoneKindNm":"일반","seatSalfrmCd":"01","seatStusCd":"01","seatStusNm":"판매","seatSaleYn":"N","xcoordStartVal":"0001","ycoordStartVal":"0005","xcoordEndVal":"0003","ycoordEndVal":"0007","leftPwayYn":"Y","rghtPwayYn":"N"}
       ]

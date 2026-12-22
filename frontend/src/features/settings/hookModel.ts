@@ -18,12 +18,13 @@ export const hookEventGroups = [
     label: '예매 찾기',
     events: [
       { kind: 'monitor.completed', label: '좌석을 잡아 결제를 기다릴 때' },
-      { kind: 'monitor.failed', label: 'CGV 로그인이 풀려 예매 찾기가 멈췄을 때' },
+      { kind: 'monitor.failed', label: '로그인이 풀리거나 일정을 못 읽어 예매 찾기가 멈췄을 때' },
     ],
   },
   {
     label: '예매',
     events: [
+      { kind: 'payment.completed', label: '결제가 끝나 예매가 완료됐을 때' },
       { kind: 'payment.expired', label: '결제 대기 시간이 끝났을 때' },
       { kind: 'payment.browser_failed', label: '결제 화면이 예기치 않게 닫혔을 때' },
       { kind: 'reservation.cancelled', label: '예매 취소가 완료됐을 때' },
@@ -32,6 +33,12 @@ export const hookEventGroups = [
 ] as const;
 
 export const hookEventKinds = hookEventGroups.flatMap((group) => group.events.map((event) => event.kind));
+
+/** Whether some target is told when seats are held. A target without kinds gets every event. */
+export function announcesHeldSeats(targets: WebhookTarget[]): boolean {
+  return targets.some((target) => target.enabled
+    && (target.eventKinds.length === 0 || target.eventKinds.includes('monitor.completed')));
+}
 
 export function hookForms(settings?: WebhookTarget[]): HookTargetForm[] {
 	return (settings ?? []).map((target) => ({

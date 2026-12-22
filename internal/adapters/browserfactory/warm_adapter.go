@@ -65,7 +65,16 @@ func (automation *WarmAutomation) RetainPayment() error {
 		return err
 	}
 	automation.retained = true
+	handOverPayment(automation.Adapter)
 	return nil
+}
+
+// handOverPayment tells the browser that a person takes over from here, so
+// that the questions of CGV and the card providers wait for that person.
+func handOverPayment(browser any) {
+	if handover, ok := browser.(interface{ HandOverPayment() }); ok {
+		handover.HandOverPayment()
+	}
 }
 
 // PaymentFailure signals that a retained browser exited before payment finished.

@@ -78,7 +78,7 @@ func TestPrepareSeatSelectionFailureBoundaries(t *testing.T) {
 			Reservations: &reservationRepositoryFake{}, Booking: gateway,
 			Observations: &liveObservationRepositoryFake{}, IDs: &sequenceIDs{},
 		})
-		if _, err := worker.prepareSeatSelection(t.Context(), job, preset, showtime, observation); !errors.Is(err, errInjected) {
+		if _, _, err := worker.prepareSeatSelection(t.Context(), job, preset, bookingSeatTask(nil, nil, showtime), observation); !errors.Is(err, errInjected) {
 			t.Fatalf("prepareSeatSelection(payment) = %v", err)
 		}
 	})
@@ -95,7 +95,7 @@ func TestPrepareSeatSelectionFailureBoundaries(t *testing.T) {
 			Reservations: &reservationRepositoryFake{}, Booking: gateway,
 			Observations: observations, IDs: &sequenceIDs{},
 		})
-		if reservation, err := worker.prepareSeatSelection(t.Context(), job, preset, showtime, observation); err != nil || reservation == nil {
+		if reservation, _, err := worker.prepareSeatSelection(t.Context(), job, preset, bookingSeatTask(nil, nil, showtime), observation); err != nil || reservation == nil {
 			t.Fatalf("prepareSeatSelection(observation) = %s, %v", reservation, err)
 		}
 		if len(observations.requests) != 1 {
@@ -110,7 +110,7 @@ func TestPrepareSeatSelectionFailureBoundaries(t *testing.T) {
 			Observations: &liveObservationRepositoryFake{waitForCancellation: true},
 			IDs:          &sequenceIDs{}, ReportTimeout: time.Nanosecond,
 		})
-		if reservation, err := worker.prepareSeatSelection(t.Context(), job, preset, showtime, observation); err != nil || reservation == nil {
+		if reservation, _, err := worker.prepareSeatSelection(t.Context(), job, preset, bookingSeatTask(nil, nil, showtime), observation); err != nil || reservation == nil {
 			t.Fatalf("prepareSeatSelection(timeout) = %s, %v", reservation, err)
 		}
 	})
@@ -122,7 +122,7 @@ func TestPrepareSeatSelectionFailureBoundaries(t *testing.T) {
 			Reservations: &reservationRepositoryFake{}, Booking: gateway,
 			Observations: &liveObservationRepositoryFake{}, IDs: &sequenceIDs{},
 		})
-		if _, err := worker.prepareSeatSelection(ctx, job, preset, showtime, observation); !errors.Is(err, context.Canceled) {
+		if _, _, err := worker.prepareSeatSelection(ctx, job, preset, bookingSeatTask(nil, nil, showtime), observation); !errors.Is(err, context.Canceled) {
 			t.Fatalf("prepareSeatSelection(cancelled) = %v", err)
 		}
 	})
@@ -133,7 +133,7 @@ func TestPrepareSeatSelectionFailureBoundaries(t *testing.T) {
 			Reservations: &reservationRepositoryFake{putErr: errInjected}, Booking: gateway,
 			Observations: &liveObservationRepositoryFake{}, IDs: &sequenceIDs{},
 		})
-		if _, err := worker.prepareSeatSelection(t.Context(), job, preset, showtime, observation); !errors.Is(err, errInjected) {
+		if _, _, err := worker.prepareSeatSelection(t.Context(), job, preset, bookingSeatTask(nil, nil, showtime), observation); !errors.Is(err, errInjected) {
 			t.Fatalf("prepareSeatSelection(persistence) = %v", err)
 		}
 	})
@@ -197,7 +197,7 @@ func TestLiveSeatObservationFailureBoundaries(t *testing.T) {
 		Reservations: &reservationRepositoryFake{}, Booking: &workerGateway{},
 		Observations: &liveObservationRepositoryFake{}, IDs: &sequenceIDs{},
 	})
-	if _, err := worker.prepareSeatSelection(t.Context(), job, preset, showtime, nil); err == nil {
+	if _, _, err := worker.prepareSeatSelection(t.Context(), job, preset, bookingSeatTask(nil, nil, showtime), nil); err == nil {
 		t.Fatal("prepareSeatSelection() accepted a missing observation")
 	}
 }

@@ -23,6 +23,9 @@ const (
 	// seatPageReadyTimeout bounds how long the page may take to show the
 	// chosen showtime and offer its seats once a party size is chosen.
 	seatPageReadyTimeout = 1500 * time.Millisecond
+	// partySizeSettleTimeout is how long a press on a party size gets to show
+	// before it is pressed again.
+	partySizeSettleTimeout = 400 * time.Millisecond
 )
 
 // SeatPageKey names the seat page a showtime can be opened from. CGV's seat
@@ -299,31 +302,95 @@ func (adapter *Adapter) readySeatPage(showtimeID string, seatLabels []string) er
 			return err
 		}
 	}
-	if err := adapter.selectPartySize(adapter.partySize); err != nil {
-		return err
-	}
-	return adapter.awaitOfferedSeats(seatLabels, deadline)
+	return adapter.offerSeats(seatLabels, deadline)
 }
 
-// awaitOfferedSeats waits until the page offers one of the seats. A page that
-// does not is left to the seat choice, which reports what CGV offers.
-func (adapter *Adapter) awaitOfferedSeats(seatLabels []string, deadline time.Time) error {
+// offerSeats chooses the party size and waits until the page offers one of
+// the seats for it. The size is looked at again on every turn: after a refused
+// hold CGV clears it, and a read that comes just before that still shows it
+// chosen. A page that offers none of the seats is left to the seat choice,
+// which reports what CGV offers.
+func (adapter *Adapter) offerSeats(seatLabels []string, deadline time.Time) error {
+	var pressed time.Time
 	for {
-		state, err := adapter.readSeatChoice()
+		size, err := adapter.choosePartySize(adapter.partySize, time.Since(pressed) >= partySizeSettleTimeout)
 		if err != nil {
 			return err
 		}
-		offered := slices.ContainsFunc(seatLabels, func(label string) bool {
-			label = strings.ToUpper(strings.TrimSpace(label))
-			return slices.Contains(state.Enabled, label) || slices.Contains(state.Selected, label)
-		})
-		if offered || state.Dialog != "" || !time.Now().Before(deadline) {
+		if size.Pressed {
+			// The page has drawn the press by the next read.
+			pressed = time.Now()
+			continue
+		}
+		offered := false
+		if size.Chosen {
+			if offered, err = adapter.seatsOffered(seatLabels); err != nil {
+				return err
+			}
+		}
+		if offered {
+			return nil
+		}
+		if !time.Now().Before(deadline) {
+			if !size.Found {
+				return fmt.Errorf("%w: party size %d control not found", ErrUIContractChanged, adapter.partySize)
+			}
 			return nil
 		}
 		if err := adapter.wait(seatPagePollInterval); err != nil {
 			return err
 		}
 	}
+}
+
+// seatsOffered reports whether the page lets one of the seats be pressed. An
+// alert counts as well: the seat choice reads and reports it.
+func (adapter *Adapter) seatsOffered(seatLabels []string) (bool, error) {
+	state, err := adapter.readSeatChoice()
+	if err != nil {
+		return false, err
+	}
+	return state.Dialog != "" || slices.ContainsFunc(seatLabels, func(label string) bool {
+		label = strings.ToUpper(strings.TrimSpace(label))
+		return slices.Contains(state.Enabled, label) || slices.Contains(state.Selected, label)
+	}), nil
+}
+
+type partySizeState struct {
+	Found   bool `json:"found"`
+	Chosen  bool `json:"chosen"`
+	Pressed bool `json:"pressed"`
+}
+
+// choosePartySize reads whether the party size is chosen and, when it is not
+// and press is set, presses it. A chosen size is never pressed: CGV takes a
+// second press on it as taking it back.
+func (adapter *Adapter) choosePartySize(count int, press bool) (partySizeState, error) {
+	expression := fmt.Sprintf(`(() => {
+		const target = %d;
+		const normalize = value => (value || '').replace(/\s+/g, ' ').trim();
+		const groups = window.__cinekoQueryAll('[role="group"]');
+		let group = groups.find(item => normalize(item.getAttribute('aria-label')) === '일반');
+		let button = group && window.__cinekoQueryAll('button', group)
+			.find(item => !item.disabled && normalize(item.innerText || item.textContent) === String(target));
+		if (!button) {
+			const sections = window.__cinekoQueryAll('section,div,li')
+				.filter(element => /^(일반|성인)(\s|$)/.test(normalize(element.innerText || '')));
+			for (const section of sections) {
+				button = window.__cinekoQueryAll('button', section)
+					.find(item => !item.disabled && normalize(item.innerText || item.textContent) === String(target));
+				if (button) break;
+			}
+		}
+		if (!button) return {found: false, chosen: false, pressed: false};
+		const chosen = () => button.getAttribute('aria-pressed') === 'true';
+		const pressed = %t && !chosen();
+		if (pressed) button.click();
+		return {found: true, chosen: chosen(), pressed};
+	})()`, count, press)
+	var state partySizeState
+	err := adapter.evaluate(expression, &state)
+	return state, err
 }
 
 // CheckSeatPage compares the drawn seat map with the seat data once per page.

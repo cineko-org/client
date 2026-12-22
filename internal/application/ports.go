@@ -16,6 +16,11 @@ var (
 	ErrConflict        = errors.New("conflict")
 	ErrBookingNotOpen  = errors.New("booking is not open")
 	ErrSeatUnavailable = errors.New("preferred seats are unavailable")
+	// ErrSeatsContested accompanies ErrSeatUnavailable when the preferred seats
+	// were free but every try to hold some of them was lost to someone else.
+	// Unlike a look that found nothing free, another look is worth taking at
+	// once: others who lost the same race release seats within seconds.
+	ErrSeatsContested = errors.New("preferred seats were lost to someone else")
 )
 
 type Clock interface {

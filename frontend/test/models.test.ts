@@ -1,14 +1,14 @@
 import { create } from '@bufbuild/protobuf';
 import { describe, expect, it } from 'vitest';
 import {
-	LocalTimeSchema, MonitorPaymentUnknownSchema, MonitorPendingSchema, MonitorSchema, MonitorStateSchema, MonitorTriggeredSchema,
+	AuditoriumSchema, CgvShowtimeIdentitySchema, LocalDateSchema, LocalTimeSchema, MonitorPaymentUnknownSchema, MonitorPendingSchema, MonitorSchema, MonitorStateSchema, MonitorTriggeredSchema,
 	MovieSchema, PresetSchema,
-	ReservationBookedSchema, ReservationCancelledSchema, ReservationPreparedSchema, ReservationSchema, SeatPreferenceSchema, TheaterSchema, WebhookTargetSchema,
+	ReservationBookedSchema, ReservationCancelledSchema, ReservationPreparedSchema, ReservationSchema, SeatPreferenceSchema, ShowtimeIdentitySchema, ShowtimeSchema, TheaterSchema, WebUIAccountStateSchema, WebhookTargetSchema,
 	type Theater,
 } from '../src/api/proto';
 import { canSignOut, emptyAppState, unknownUser, userDisplayName } from '../src/features/application/model';
 import {
-	daysAheadLabel, formFromMonitor, initialMonitorForm, monitorFormError,
+	daysAheadLabel, formFromMonitor, initialMonitorForm, matchingShowtimes, monitorFormError, monitorSavedNotice,
 	monitorBookingLabel, monitorScheduleLabel, monitorTimeLabel, monitorSaveRequest, monitorStatusLabel,
 	monitorWatchLabel,
 	scheduleDescription, weekdayOptions, orderedCatalogMovies,
@@ -22,7 +22,7 @@ import {
 		catalogRegions, catalogTheaters, formFromPreset, initialPresetForm,
 	presetSaveRequest, presetSummary, seatPresentation,
 } from '../src/features/presets/model';
-import { hookForms, hookSettingsInput, selectAllHookEvents, toggleHookEvent } from '../src/features/settings/hookModel';
+import { announcesHeldSeats, hookForms, hookSettingsInput, selectAllHookEvents, toggleHookEvent } from '../src/features/settings/hookModel';
 import { reservationPhase, reservationReference, reservationStatusColor, reservationStatusLabel } from '../src/features/reservations/model';
 import { monitorStatus } from '../src/api/resources';
 
@@ -227,7 +227,69 @@ describe('notification model', () => {
 	});
 });
 
+const showtime = (startsAt: string, options: { movie?: string; auditorium?: string; theater?: string; scheduled?: [number, number, number] } = {}) => create(ShowtimeSchema, {
+	theaterId: options.theater ?? 'theater', movie: create(MovieSchema, { id: options.movie ?? 'movie' }),
+	auditorium: create(AuditoriumSchema, { id: options.auditorium ?? 'imax' }),
+	startsAt: { seconds: BigInt(Date.parse(startsAt) / 1000) },
+	identity: options.scheduled && create(ShowtimeIdentitySchema, { provider: { case: 'cgv', value: create(CgvShowtimeIdentitySchema, {
+		scheduleDate: create(LocalDateSchema, { year: options.scheduled[0], month: options.scheduled[1], day: options.scheduled[2] }),
+	}) } }),
+});
+const accountIn = (state: 'authenticated' | 'unauthenticated' | 'error' | 'checking') => create(WebUIAccountStateSchema, { state: { case: state, value: {} } });
+const targetWith = (enabled: boolean, eventKinds: string[]) => create(WebhookTargetSchema, { enabled, eventKinds });
+
+describe('monitor save notice', () => {
+	// Tuesday 2026-12-22 12:00 in Korea.
+	const now = Date.parse('2026-12-22T12:00:00+09:00');
+	const preset = create(PresetSchema, { id: 'preset', theaterId: 'theater', auditoriumId: 'imax' });
+	const form = { ...initialMonitorForm, movieId: 'movie', presetId: 'preset' };
+
+	it('counts the listed showtimes the server would look at', () => {
+		const showtimes = [
+			showtime('2026-12-22T09:00:00+09:00'),
+			showtime('2026-12-22T20:00:00+09:00'),
+			showtime('2026-12-23T00:30:00+09:00', { scheduled: [2026, 12, 22] }),
+			showtime('2026-12-23T09:00:00+09:00'),
+			showtime('2026-12-26T19:00:00+09:00', { scheduled: [2026, 12, 26] }),
+			showtime('2026-12-26T19:00:00+09:00', { movie: 'other' }),
+			showtime('2026-12-26T19:00:00+09:00', { auditorium: 'second' }),
+			create(ShowtimeSchema, { theaterId: 'theater' }),
+		];
+		expect(matchingShowtimes(form, preset, showtimes, now)).toBe(2);
+		expect(matchingShowtimes({ ...form, minDaysAhead: 0 }, preset, showtimes, now)).toBe(4);
+		expect(matchingShowtimes({ ...form, weekdays: ['6'] }, preset, showtimes, now)).toBe(1);
+		expect(matchingShowtimes({ ...form, earliestTime: '10:00' }, preset, showtimes, now)).toBe(1);
+		expect(matchingShowtimes({ ...form, latestTime: '10:00' }, preset, showtimes, now)).toBe(1);
+	});
+
+	it('does not count a theater whose schedule is not here', () => {
+		expect(matchingShowtimes(form, preset, [showtime('2026-12-26T19:00:00+09:00', { theater: 'other' })], now)).toBeUndefined();
+		expect(matchingShowtimes(form, undefined, [showtime('2026-12-26T19:00:00+09:00')], now)).toBeUndefined();
+	});
+
+	it('warns about a missing login and a missing notification target', () => {
+		expect(monitorSavedNotice(false, {})).toEqual({ message: '예매 찾기를 시작했습니다.', warning: false });
+		expect(monitorSavedNotice(true, { account: accountIn('authenticated'), announced: true, matching: 3 }))
+			.toEqual({ message: '예매 찾기를 수정했습니다. 지금 조건에 맞는 회차는 3개입니다.', warning: false });
+		expect(monitorSavedNotice(false, { account: accountIn('checking'), matching: 0 }))
+			.toEqual({ message: '예매 찾기를 시작했습니다. 지금 열린 회차 중에는 조건에 맞는 회차가 없습니다.', warning: false });
+		for (const state of ['unauthenticated', 'error'] as const) {
+			expect(monitorSavedNotice(false, { account: accountIn(state) }))
+				.toEqual({ message: '예매 찾기를 시작했습니다. CGV 로그인이 확인되지 않아 로그인할 때까지 예매하지 못합니다.', warning: true });
+		}
+		expect(monitorSavedNotice(false, { announced: false }))
+			.toEqual({ message: '예매 찾기를 시작했습니다. 좌석을 잡아도 알려 줄 외부 알림이 없습니다. 설정에서 추가하세요.', warning: true });
+	});
+});
+
 describe('hook settings model', () => {
+	it('knows whether some target is told about held seats', () => {
+		expect(announcesHeldSeats([])).toBe(false);
+		expect(announcesHeldSeats([targetWith(false, []), targetWith(true, ['monitor.failed'])])).toBe(false);
+		expect(announcesHeldSeats([targetWith(true, [])])).toBe(true);
+		expect(announcesHeldSeats([targetWith(true, ['monitor.completed'])])).toBe(true);
+	});
+
 	it('maps hook secrets and filters without exposing stored values', () => {
 		const forms = hookForms([create(WebhookTargetSchema, {
 			id: 'one', name: 'Discord', url: 'https://discord.com/api/webhooks/1/token', secret: '', hasSecret: true, eventKinds: ['monitor.completed'], enabled: true,
@@ -236,7 +298,7 @@ describe('hook settings model', () => {
 		const targets = hookSettingsInput([{ ...forms[0], name: ' Discord ', url: ' https://discord.com/api/webhooks/1/token ', eventKinds: ['monitor.completed', 'reservation.cancelled', 'monitor.completed'] }]);
 		expect(targets[0]).toMatchObject({ name: 'Discord', url: 'https://discord.com/api/webhooks/1/token', eventKinds: ['monitor.completed', 'reservation.cancelled'], secret: '' });
 		expect(selectAllHookEvents(true)).toEqual([]);
-		expect(selectAllHookEvents(false)).toEqual(['monitor.completed', 'monitor.failed', 'payment.expired', 'payment.browser_failed', 'reservation.cancelled']);
+		expect(selectAllHookEvents(false)).toEqual(['monitor.completed', 'monitor.failed', 'payment.completed', 'payment.expired', 'payment.browser_failed', 'reservation.cancelled']);
 		expect(toggleHookEvent(['monitor.completed'], 'monitor.failed', true)).toEqual(['monitor.completed', 'monitor.failed']);
 		expect(toggleHookEvent(['monitor.completed', 'monitor.failed'], 'monitor.completed', false)).toEqual(['monitor.failed']);
 	});
@@ -256,6 +318,7 @@ describe('reservation model', () => {
 		expect(['awaitingPayment', 'paymentUnknown', 'unpaid', 'booked', 'cancelled', 'cancellationCommitting', 'cancellationUnknown', 'custom'].map(reservationStatusLabel))
 			.toEqual(['결제 대기', '결제 결과 확인 필요', '결제 없이 종료', '예약 완료', '취소 완료', '취소 처리 중', '취소 결과 확인 필요', 'custom']);
 		expect(reservationReference('booked', '1234-5678')).toBe('1234-5678');
+		expect(reservationReference('booked', '')).toBe('예매 번호와 취소는 CGV 예매 내역에서 확인하세요.');
 		expect(reservationReference('awaitingPayment', '')).toBe('CGV가 좌석을 약 5분만 잡아 둡니다. 결제 화면에서 결제를 마치세요.');
 		expect(reservationReference('paymentUnknown', '')).toBe('CGV 예매 내역에서 결제 여부를 확인하세요.');
 		expect(reservationReference('unpaid', '')).toBe('좌석 선점이 풀렸습니다.');

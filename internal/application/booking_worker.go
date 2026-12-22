@@ -282,8 +282,7 @@ func (worker *BookingWorker) openAndPrepareShowtime(
 	if err != nil {
 		return nil, nil, err
 	}
-	reservation, err := worker.prepareSeatSelection(ctx, job, preset, showtime, observation)
-	return reservation, observation, err
+	return worker.prepareSeatSelection(ctx, job, preset, task, observation)
 }
 
 func (worker *BookingWorker) attemptClaimedShowtime(
@@ -318,15 +317,15 @@ func (worker *BookingWorker) attemptClaimedShowtime(
 		if refreshErr != nil {
 			return nil, refreshErr
 		}
-		reservation, refreshErr = worker.prepareSeatSelection(ctx, job, preset, showtime, observation)
-		if !errors.Is(refreshErr, ErrSeatUnavailable) {
-			return reservation, refreshErr
+		reservation, observation, unavailable = worker.prepareSeatSelection(ctx, job, preset, task, observation)
+		if !errors.Is(unavailable, ErrSeatUnavailable) {
+			return reservation, unavailable
 		}
 		if reportErr := worker.submitLiveSeatObservation(ctx, observation); reportErr != nil {
-			return nil, errors.Join(ErrSeatUnavailable, fmt.Errorf("report refreshed no-seat observation: %w", reportErr))
+			return nil, errors.Join(unavailable, fmt.Errorf("report refreshed no-seat observation: %w", reportErr))
 		}
 	}
-	return nil, ErrSeatUnavailable
+	return nil, unavailable
 }
 
 func (worker *BookingWorker) claimedSeatWatchContinues(
@@ -355,13 +354,47 @@ func bookingSeatTask(
 	}.Build()
 }
 
+// prepareSeatSelection has seats held and stores the reservation. It returns
+// the newest seats it saw as well: a refused hold brings newer ones than those
+// it was called with.
 func (worker *BookingWorker) prepareSeatSelection(
 	ctx context.Context,
 	job *clientpb.Monitor,
 	preset *clientpb.Preset,
-	showtime *catalogpb.Showtime,
+	task *observationpb.SeatAvailabilityTask,
 	observation *seatmappb.LiveSeatObservation,
-) (*clientpb.Resource, error) {
+) (*clientpb.Resource, *seatmappb.LiveSeatObservation, error) {
+	draft, observation, err := worker.claimSeats(ctx, job, preset, task, observation)
+	if err != nil {
+		return nil, observation, err
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, observation, err
+	}
+	reservationID, userID, monitorID := worker.ids.NewID(), job.GetUserId(), job.GetId()
+	reservation := clientpb.Reservation_builder{
+		Id: &reservationID, UserId: &userID, MonitorId: &monitorID,
+		SeatLabels: append([]string(nil), draft.GetSeatLabels()...), TotalPrice: stringPointer(draft.GetTotalPrice()),
+		Prepared: clientpb.ReservationPrepared_builder{}.Build(), Showtime: draft.GetShowtime(),
+	}.Build()
+	resource := resourceForReservation(reservation, 0)
+	if err := worker.reservations.PutReservation(ctx, resource); err != nil {
+		return nil, observation, err
+	}
+	// The provider seat hold is the latency-critical boundary. Report its exact
+	// observation only after payment preparation and durable local handoff; a
+	// observation write failure must never discard the successful hold.
+	_ = worker.submitLiveSeatObservation(ctx, observation)
+	return resource, observation, nil
+}
+
+// rankSeatGroups returns the free groups of an observation, best first, or why
+// there are none.
+func (worker *BookingWorker) rankSeatGroups(
+	job *clientpb.Monitor,
+	preset *clientpb.Preset,
+	observation *seatmappb.LiveSeatObservation,
+) ([]domain.SeatGroup, error) {
 	if err := protovalidate.Validate(observation); err != nil {
 		return nil, fmt.Errorf("validate live seat observation: %w", err)
 	}
@@ -374,56 +407,7 @@ func (worker *BookingWorker) prepareSeatSelection(
 	if err != nil || len(ranked) == 0 {
 		return nil, noSeatGroup(selection, preference)
 	}
-	draft, err := worker.prepareRankedSeats(ctx, showtime, ranked)
-	if err != nil {
-		return nil, err
-	}
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	reservationID, userID, monitorID := worker.ids.NewID(), job.GetUserId(), job.GetId()
-	reservation := clientpb.Reservation_builder{
-		Id: &reservationID, UserId: &userID, MonitorId: &monitorID,
-		SeatLabels: append([]string(nil), draft.GetSeatLabels()...), TotalPrice: stringPointer(draft.GetTotalPrice()),
-		Prepared: clientpb.ReservationPrepared_builder{}.Build(), Showtime: draft.GetShowtime(),
-	}.Build()
-	resource := resourceForReservation(reservation, 0)
-	if err := worker.reservations.PutReservation(ctx, resource); err != nil {
-		return nil, err
-	}
-	// The provider seat hold is the latency-critical boundary. Report its exact
-	// observation only after payment preparation and durable local handoff; a
-	// observation write failure must never discard the successful hold.
-	_ = worker.submitLiveSeatObservation(ctx, observation)
-	return resource, nil
-}
-
-// maxSeatGroupAttempts bounds how many ranked seat groups one observation is
-// tried with. The provider can refuse a group that looked free, either because
-// someone else took a seat or because its own rules forbid that combination,
-// while a lower-ranked group is still there to take.
-const maxSeatGroupAttempts = 4
-
-func (worker *BookingWorker) prepareRankedSeats(
-	ctx context.Context,
-	showtime *catalogpb.Showtime,
-	ranked []domain.SeatGroup,
-) (*clientpb.Reservation, error) {
-	var refused error
-	for _, group := range ranked[:min(len(ranked), maxSeatGroupAttempts)] {
-		draft, err := worker.booking.PreparePayment(ctx, showtime, seatLabels(group.Seats))
-		if err == nil {
-			return draft, nil
-		}
-		if !strings.Contains(strings.ToLower(err.Error()), "no longer selectable") {
-			return nil, err
-		}
-		refused = err
-		if err := ctx.Err(); err != nil {
-			return nil, err
-		}
-	}
-	return nil, fmt.Errorf("%w: a free group was refused: %w", ErrSeatUnavailable, refused)
+	return ranked, nil
 }
 
 // noSeatGroup says how close the seat page came to a group, so the log tells

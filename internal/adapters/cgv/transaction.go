@@ -21,6 +21,7 @@ var (
 )
 
 const (
+	stageSelectSeats    = "select_seats"
 	seatConfirmTimeout  = 3 * time.Second
 	paymentTotalTimeout = 3 * time.Second
 )
@@ -40,12 +41,14 @@ func (adapter *Adapter) PreparePayment(
 		showtimeID = showtime.GetId()
 	}
 	fail := func(stage string, err error) (*clientpb.Reservation, error) {
+		if errors.Is(err, errNotSelectable) {
+			// The caller may try other seats on this page next.
+			err = adapter.refuseSeats(ctx, stage, err)
+		}
 		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 			return nil, err
 		}
-		if strings.Contains(strings.ToLower(err.Error()), "no longer selectable") {
-			// The caller may try other seats on this page next.
-			adapter.clearSeatChoice()
+		if errors.Is(err, errNotSelectable) {
 			logging.Info(ctx, "cgv.booking.round.unavailable",
 				"event", "cgv.booking.round.unavailable", "scenario", "seat_selection",
 				"operation", stage, "outcome", "unavailable", "showtime_id", showtimeID,
@@ -63,17 +66,12 @@ func (adapter *Adapter) PreparePayment(
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	if stage, err := adapter.holdSeats(ctx, showtimeID, seatLabels); err != nil {
+	held, stage, err := adapter.holdSeats(ctx, showtimeID, seatLabels)
+	if err != nil {
 		return fail(stage, err)
 	}
-	total, err := adapter.paymentTotal()
+	total, err := adapter.amountToPay(ctx, held, showtimeID, seatLabels)
 	if err != nil {
-		// Without an amount CGV did not take the seats. An alert on the page
-		// says why, typically that someone else was faster.
-		if answer := adapter.seatDialogText(); answer != "" {
-			adapter.dismissSeatDialog()
-			err = fmt.Errorf("seats %s are no longer selectable: CGV answered %q", strings.Join(seatLabels, ","), answer)
-		}
 		return fail("read_payment_total", err)
 	}
 	if err := adapter.checkRequiredAgreements(); err != nil {
@@ -106,27 +104,55 @@ func (adapter *Adapter) PreparePayment(
 	}.Build(), nil
 }
 
-// holdSeats presses the seats and has CGV hold them. On failure it names the
-// step that failed.
-func (adapter *Adapter) holdSeats(ctx context.Context, showtimeID string, seatLabels []string) (stage string, err error) {
+// holdSeats presses the seats and has CGV hold them. held is set once CGV said
+// that it does. On failure it names the step that failed.
+func (adapter *Adapter) holdSeats(ctx context.Context, showtimeID string, seatLabels []string) (held bool, stage string, err error) {
 	for _, step := range []struct {
 		stage string
 		run   func() error
 	}{
 		{"verify_authentication", adapter.sessionAuthenticationError},
 		{"ready_seat_page", func() error { return adapter.readySeatPage(showtimeID, seatLabels) }},
-		{"select_seats", func() error { return adapter.selectBookingSeats(seatLabels) }},
+		{stageSelectSeats, func() error { return adapter.selectBookingSeats(seatLabels) }},
 		{"confirm_seat_selection", func() error {
 			adapter.resetSeatHoldResponses()
+			// From here on seats that arrive are newer than those pressed.
+			adapter.forgetSeatResponses()
 			return adapter.confirmSeatSelection()
 		}},
-		{"hold_seats", func() error { return adapter.verifySeatHold(ctx, showtimeID, seatLabels) }},
+		{"hold_seats", func() (err error) {
+			held, err = adapter.verifySeatHold(ctx, showtimeID, seatLabels)
+			return err
+		}},
 	} {
 		if err := step.run(); err != nil {
-			return step.stage, err
+			return false, step.stage, err
 		}
 	}
-	return "", nil
+	return held, "", nil
+}
+
+// amountToPay reads the amount for the pressed seats. Seats that CGV holds are
+// handed over without one: whoever pays sees it on the page, with any alert
+// there, and no other seats must be held beside them.
+func (adapter *Adapter) amountToPay(ctx context.Context, held bool, showtimeID string, seatLabels []string) (string, error) {
+	total, err := adapter.paymentTotal()
+	if err == nil {
+		return total, nil
+	}
+	if held && adapter.ctx.Err() == nil {
+		adapter.recordFailureEvidence(ctx, "prepare_payment.read_payment_total", err)
+		logging.WarnUnexpected(ctx, "cgv.booking.total.missing", "seat_selection", "read_payment_total",
+			"the page shows the amount to pay for held seats", "the held seats are handed over without an amount",
+			"showtime_id", showtimeID, "error", fmt.Sprintf("%+v", err))
+		return "", nil
+	}
+	// Nothing says that CGV took the seats. An alert on the page says why.
+	if answer := adapter.seatDialogText(); answer != "" {
+		adapter.dismissSeatDialog()
+		err = seatAlertError(strings.Join(seatLabels, ","), answer)
+	}
+	return "", err
 }
 
 // holdSentMs is the part of a claim that decides whether someone else is
@@ -143,17 +169,17 @@ func holdSentMs(started, sent time.Time) int64 {
 // A missing answer is reported and left to the payment amount to settle. A
 // refused browser is told apart from seats someone else took: pressing other
 // seats would only repeat the refusal.
-func (adapter *Adapter) verifySeatHold(ctx context.Context, showtimeID string, seatLabels []string) error {
+func (adapter *Adapter) verifySeatHold(ctx context.Context, showtimeID string, seatLabels []string) (held bool, err error) {
 	response, answered, alert := adapter.awaitSeatHoldResponse()
 	if alert != "" {
 		adapter.dismissSeatDialog()
-		return fmt.Errorf("seats %s are no longer selectable: CGV answered %q", strings.Join(seatLabels, ","), alert)
+		return false, seatAlertError(strings.Join(seatLabels, ","), alert)
 	}
 	if !answered {
 		logging.WarnUnexpected(ctx, "cgv.booking.hold.unanswered", "seat_selection", "hold_seats",
 			"CGV answers the seat hold request", "no hold response was seen",
 			"showtime_id", showtimeID, "seat_labels", strings.Join(seatLabels, ","))
-		return nil
+		return false, nil
 	}
 	logging.Info(ctx, "cgv.booking.hold.answered",
 		"event", "cgv.booking.hold.answered", "scenario", "seat_selection",
@@ -161,26 +187,28 @@ func (adapter *Adapter) verifySeatHold(ctx context.Context, showtimeID string, s
 		"seat_labels", strings.Join(seatLabels, ","), "status", response.httpStatus,
 		"provider_code", response.code, "provider_message", response.message)
 	if response.challenged {
-		return fmt.Errorf("%w: CGV asked for a security check before holding seats", ErrCaptchaRequired)
+		return false, fmt.Errorf("%w: CGV asked for a security check before holding seats", ErrCaptchaRequired)
 	}
 	switch response.httpStatus {
 	case http.StatusUnauthorized, http.StatusForbidden, http.StatusTooManyRequests:
-		return providerHTTPError(response.httpStatus)
+		return false, providerHTTPError(response.httpStatus)
 	}
 	if response.httpStatus < 200 || response.httpStatus > 299 {
-		return fmt.Errorf("seats %s are no longer selectable: %w with HTTP %d",
-			strings.Join(seatLabels, ","), ErrSeatHoldRefused, response.httpStatus)
+		adapter.closeRefusalAlert(response)
+		return false, fmt.Errorf("seats %s are %w: %w with HTTP %d",
+			strings.Join(seatLabels, ","), errNotSelectable, ErrSeatHoldRefused, response.httpStatus)
 	}
 	// An accepted hold answers with status code 0, like CGV's other booking
 	// requests. -1001 is their code for a session that is no longer logged in.
 	switch {
 	case !response.known || response.code == "0":
-		return nil
+		return response.known, nil
 	case response.code == "-1001":
-		return ErrAuthenticationRequired
+		return false, ErrAuthenticationRequired
 	default:
-		return fmt.Errorf("seats %s are no longer selectable: %w with code %s %q",
-			strings.Join(seatLabels, ","), ErrSeatHoldRefused, response.code, response.message)
+		adapter.closeRefusalAlert(response)
+		return false, fmt.Errorf("seats %s are %w: %w with code %s %q",
+			strings.Join(seatLabels, ","), errNotSelectable, ErrSeatHoldRefused, response.code, response.message)
 	}
 }
 

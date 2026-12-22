@@ -17,7 +17,9 @@ const (
 
 type bookingPageState struct {
 	// Queued means CGV holds the page in its waiting line.
-	Queued bool          `json:"queued"`
+	Queued bool `json:"queued"`
+	// Guest means CGV offers to book without a login, so the login is gone.
+	Guest  bool          `json:"guest"`
 	Ready  bool          `json:"ready"`
 	Path   string        `json:"path"`
 	Dialog bookingDialog `json:"dialog"`
@@ -210,8 +212,14 @@ func waitForBookingPagePoll(ctx context.Context) error {
 func (adapter *Adapter) inspectPastSiteQueue(ctx context.Context, deadline *time.Time) (bookingPageState, error) {
 	for {
 		state, err := adapter.inspectSeatSelectionPage()
-		if err != nil || !state.Queued {
+		if err != nil {
 			return state, err
+		}
+		if state.Guest {
+			return state, fmt.Errorf("%w: CGV offers a booking without login", ErrAuthenticationRequired)
+		}
+		if !state.Queued {
+			return state, nil
 		}
 		if _, err := adapter.awaitSiteQueue(ctx); err != nil {
 			return state, err
@@ -221,7 +229,7 @@ func (adapter *Adapter) inspectPastSiteQueue(ctx context.Context, deadline *time
 }
 
 func (adapter *Adapter) inspectSeatSelectionPage() (bookingPageState, error) {
-	const expression = `(() => {
+	expression := `(() => {
 		if (` + siteQueueVisible + `) return {queued: true, ready: false, path: location.pathname, dialog: {visible: false, text: '', buttons: []}};
 		const normalize = value => (value || '').replace(/\s+/g, ' ').trim();
 		const queryAll = window.__cinekoQueryAll || ((selector, root = document) => Array.from(root.querySelectorAll(selector)));
@@ -248,6 +256,10 @@ func (adapter *Adapter) inspectSeatSelectionPage() (bookingPageState, error) {
 			};
 		}
 		const buttons = queryAll('button').filter(visible);
+		// The cinema page is left alone: it stays up until the press on the
+		// showtime takes effect.
+		const guest = location.pathname !== ` + jsString(bookingCinemaPath) + ` &&
+			buttons.some(button => !button.disabled && normalize(button.innerText || button.textContent) === '비회원 예매');
 		const hasRefresh = buttons.some(button => {
 			const label = normalize(button.getAttribute('aria-label') || button.title || button.innerText || button.textContent);
 			return !button.disabled && (label === '새로고침' || label === 'Refresh');
@@ -255,6 +267,7 @@ func (adapter *Adapter) inspectSeatSelectionPage() (bookingPageState, error) {
 		const hasPartySize = buttons.some(button => !button.disabled && /^[1-8]$/.test(normalize(button.innerText || button.textContent)));
 		return {
 			ready: location.pathname === '/cnm/selectVisitorCnt' && hasRefresh && hasPartySize,
+			guest,
 			path: location.pathname,
 			dialog: {visible: false, text: '', buttons: []}
 		};
@@ -283,7 +296,9 @@ func classifyBookingDialog(dialog bookingDialog) bookingDialogAction {
 		strings.Contains(text, "보안 인증"), strings.Contains(text, "보안 확인"):
 		return bookingDialogAction{Kind: "captcha", Err: ErrCaptchaRequired}
 	case hasButton("비회원 예매"):
-		return bookingDialogAction{Kind: "non-member-booking", Button: "비회원 예매"}
+		// A guest can look at seats but cannot hold them for the account, so
+		// going on would only lose them at the last step.
+		return bookingDialogAction{Kind: "non-member-booking", Err: fmt.Errorf("%w: CGV offers a booking without login", ErrAuthenticationRequired)}
 	case strings.Contains(text, "4면 SCREENX"):
 		if hasButton("확인") {
 			return bookingDialogAction{Kind: "screenx-four-side-notice", Button: "확인"}

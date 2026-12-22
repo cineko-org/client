@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"errors"
+	"slices"
 	"sync"
 	"time"
 
@@ -33,10 +34,15 @@ type bookingAutomationHost struct {
 	// keepLimit of them.
 	kept      []*keptSeatPage
 	keepLimit int
+	// loads is shared by everyone's hosts; nil means no limit.
+	loads *siteLoadBudget
 
 	attemptMu    sync.Mutex
 	refusedHolds refusedHolds
-	queryPacer   bookingQueryPacer
+	// loggedOutLooks counts the looks in a row that met a browser without a
+	// login.
+	loggedOutLooks int
+	queryPacer     bookingQueryPacer
 }
 
 type bookingTabAutomation struct {
@@ -49,6 +55,8 @@ type bookingTabAutomation struct {
 	closed   bool
 	// answered is set while the latest look on the tab read its seats.
 	answered bool
+	// refused is set once the latest look had a hold refused.
+	refused bool
 	// release detaches the tab from its look. It reports false when the look
 	// was canceled first.
 	release func() bool
@@ -169,6 +177,8 @@ const (
 	bookingHoldClosed  = "host_closed"
 	bookingHoldPayment = "payment_open"
 	bookingHoldQueries = "queries_paused"
+	// bookingHoldRefused is a query pause because CGV turned the browser away.
+	bookingHoldRefused = "browser_refused"
 	bookingHoldBrowser = "browser_not_ready"
 )
 
@@ -181,12 +191,15 @@ func (host *bookingAutomationHost) Hold() string {
 	closed, paying := host.closed, host.winner != nil
 	available := host.parent != nil || host.opening != nil
 	host.mu.Unlock()
+	paused := host.queryPacer.pauseError()
 	switch {
 	case closed:
 		return bookingHoldClosed
 	case paying:
 		return bookingHoldPayment
-	case host.queryPacer.pauseError() != nil:
+	case providerRefused(paused):
+		return bookingHoldRefused
+	case paused != nil:
 		return bookingHoldQueries
 	case available || host.pool != nil && host.pool.Stats().Ready > 0:
 		return ""
@@ -225,19 +238,22 @@ func (host *bookingAutomationHost) PreparePayment(
 		return nil, application.ErrSeatUnavailable
 	}
 	host.mu.Unlock()
-	// A page seats were pressed on is not used for another showtime.
+	if err := host.queryPacer.pauseError(); providerRefused(err) {
+		return nil, err
+	}
+	// A page seats were pressed on is not used for another look, unless the
+	// refusal left it clean.
 	automation.looked(errTabBusy)
 	started := time.Now()
 	reservation, err := automation.Adapter.PreparePayment(ctx, showtime, labels)
 	if err != nil {
-		if errors.Is(err, cgv.ErrSeatHoldRefused) {
-			err = host.refusedHolds.add(time.Now(), err)
-		}
+		err = automation.claimFailed(refusedHold{at: time.Now(), showtimeID: showtime.GetId(), labels: labels}, err)
 		if providerRefused(err) {
-			host.queryPacer.settle(ctx, started, err)
+			host.queryPacer.settle(ctx, showtime.GetId(), started, err)
 		}
 		return nil, err
 	}
+	host.refusedHolds.clear()
 	host.mu.Lock()
 	if !host.closed && host.parent == automation.parent {
 		host.winner = automation
@@ -246,12 +262,44 @@ func (host *bookingAutomationHost) PreparePayment(
 	return reservation, nil
 }
 
+// claimFailed notes what a failed claim says about its page and the account.
+func (automation *bookingTabAutomation) claimFailed(hold refusedHold, err error) error {
+	var refusal interface{ PageCleared() bool }
+	if errors.As(err, &refusal) && refusal.PageCleared() {
+		automation.looked(nil)
+	}
+	// An alert about the seats themselves, such as a place for wheelchairs,
+	// says nothing about the account. Only a limit does.
+	ofAccount := errors.Is(err, cgv.ErrSeatHoldRefused) || errors.Is(err, cgv.ErrSeatAlert) && cgv.NamesLimit(err.Error())
+	if ofAccount && !someoneGotSeats(err, hold.labels) && automation.firstRefusal() {
+		return automation.host.refusedHolds.add(hold, err)
+	}
+	return err
+}
+
+// someoneGotSeats reports whether the seats CGV sent after a refusal show that
+// one of the refused ones is gone, so that the race was lost and the account is
+// not at fault. An answer that names a limit is about the account all the same.
+func someoneGotSeats(err error, labels []string) bool {
+	var refusal application.SeatRefusal
+	if !errors.As(err, &refusal) || refusal.FreshSeats() == nil || cgv.NamesLimit(err.Error()) {
+		return false
+	}
+	free := freeSeatLabels(refusal.FreshSeats())
+	return slices.ContainsFunc(labels, func(label string) bool { return !free[label] })
+}
+
 func (automation *bookingTabAutomation) PreparePayment(
 	ctx context.Context,
 	showtime *catalogpb.Showtime,
 	labels []string,
 ) (*clientpb.Reservation, error) {
-	return automation.host.PreparePayment(automation, ctx, showtime, labels)
+	reservation, err := automation.host.PreparePayment(automation, ctx, showtime, labels)
+	if errors.Is(err, cgv.ErrAuthenticationRequired) {
+		// Its looks may go on well while CGV holds no seats for it.
+		automation.host.Reset()
+	}
+	return reservation, err
 }
 
 func (automation *bookingTabAutomation) RetainPayment() error {
@@ -294,11 +342,14 @@ func (automation *bookingTabAutomation) Close() {
 	retained := automation.retained
 	automation.mu.Unlock()
 	automation.host.removeTab(automation)
+	if retained {
+		// The whole browser goes, which the pool enforces. The tab alone may
+		// not close while a payment pop-up asks something.
+		automation.host.releasePayment(automation.parent)
+		return
+	}
 	if !automation.keep() {
 		automation.Adapter.Close()
-	}
-	if retained {
-		automation.host.releasePayment(automation.parent)
 	}
 }
 
@@ -349,8 +400,8 @@ func (host *bookingAutomationHost) releasePayment(parent *browserfactory.WarmAut
 	host.winner = nil
 	dropped := host.dropSeatPages()
 	host.mu.Unlock()
-	closeSeatPages(dropped)
 	parent.Close()
+	closeSeatPages(dropped)
 	logging.Info(context.Background(), "cgv.booking.host.released",
 		"event", "cgv.booking.host.released", "scenario", "booking_monitoring",
 		"operation", "release_payment_browser", "outcome", "completed")
@@ -370,11 +421,39 @@ func (host *bookingAutomationHost) invalidate(parent *browserfactory.WarmAutomat
 	}
 	dropped := host.dropSeatPages()
 	host.mu.Unlock()
+	// The browser goes first, so that no tab of a hung one is waited for.
+	parent.Close()
 	closeSeatPages(dropped)
 	for _, tab := range tabs {
 		tab.discard()
 	}
-	parent.Close()
+}
+
+// loggedOutLookLimit is how many looks in a row may find the browser without
+// its login before a fresh browser, which checks the login first, replaces it.
+const loggedOutLookLimit = 2
+
+// noteLogin replaces the browser once looks keep finding it logged out. The
+// account check may see a valid login all the while, so nothing else would.
+func (host *bookingAutomationHost) noteLogin(err error) {
+	if paused := (*bookingQueryPausedError)(nil); errors.As(err, &paused) {
+		return // The look did not happen.
+	}
+	host.mu.Lock()
+	switch {
+	case err == nil:
+		host.loggedOutLooks = 0
+	case errors.Is(err, cgv.ErrAuthenticationRequired):
+		host.loggedOutLooks++
+	}
+	replace := host.loggedOutLooks >= loggedOutLookLimit
+	if replace {
+		host.loggedOutLooks = 0
+	}
+	host.mu.Unlock()
+	if replace {
+		host.Reset() // Leaves a browser with an open payment alone.
+	}
 }
 
 func (host *bookingAutomationHost) Reset() {
@@ -399,12 +478,10 @@ func (host *bookingAutomationHost) Reset() {
 	}
 	dropped := host.dropSeatPages()
 	host.mu.Unlock()
+	parent.Close()
 	closeSeatPages(dropped)
 	for _, tab := range tabs {
 		tab.discard()
-	}
-	if parent != nil {
-		parent.Close()
 	}
 }
 

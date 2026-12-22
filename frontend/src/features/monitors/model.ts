@@ -2,9 +2,9 @@ import { create } from '@bufbuild/protobuf';
 import {
 	LocalTimeSchema, MonitorSchema, MonitorStateSchema,
 	MutationIdentitySchema, WebUIResourceMutationSchema,
-	type Monitor, type Movie, type WebUIResourceMutation,
+	type Monitor, type Movie, type Preset, type Showtime, type WebUIAccountState, type WebUIResourceMutation,
 } from '../../api/proto';
-import { localTimeText } from '../../api/resources';
+import { localDateText, localTimeText } from '../../api/resources';
 
 export type MonitorStatus = 'pending' | 'running' | 'triggered' | 'booked' | 'failed' | 'stopped';
 
@@ -98,6 +98,52 @@ export function monitorSaveRequest(form: MonitorForm, userId: string, commandId 
 	return create(WebUIResourceMutationSchema, {
 		mutation, resource: { case: 'monitor', value: monitor },
 	});
+}
+
+const koreaOffsetMs = 9 * 60 * 60 * 1000;
+const dayMs = 24 * 60 * 60 * 1000;
+
+/**
+ * Counts the listed showtimes that a monitor looks at, by the rules of the
+ * server. Undefined means that no showtime of the theater is known here.
+ */
+export function matchingShowtimes(form: MonitorForm, preset: Preset | undefined, showtimes: Showtime[], now: number): number | undefined {
+  const listed = showtimes.filter((showtime) => showtime.theaterId === preset?.theaterId);
+  if (listed.length === 0) return undefined;
+  const firstDate = new Date(now + koreaOffsetMs + form.minDaysAhead * dayMs).toISOString().slice(0, 10);
+  return listed.filter((showtime) => {
+    const startsAt = Number(showtime.startsAt?.seconds ?? 0n) * 1000;
+    if (startsAt <= now || showtime.movie?.id !== form.movieId || showtime.auditorium?.id !== preset?.auditoriumId) return false;
+    const korea = new Date(startsAt + koreaOffsetMs).toISOString();
+    const time = korea.slice(11, 16);
+    // CGV lists a showtime after midnight with the day before.
+    const scheduled = showtime.identity?.provider.value?.scheduleDate;
+    const date = scheduled ? localDateText(scheduled) : korea.slice(0, 10);
+    return (form.minDaysAhead <= 0 || date >= firstDate)
+      && (form.weekdays.length === 0 || form.weekdays.includes(String(new Date(korea).getUTCDay())))
+      && (!form.earliestTime || time >= form.earliestTime)
+      && (!form.latestTime || time <= form.latestTime);
+  }).length;
+}
+
+export interface MonitorReadiness {
+  account?: WebUIAccountState;
+  /** Whether some external target is told about held seats; undefined when unknown. */
+  announced?: boolean;
+  /** Listed showtimes that match now; undefined when unknown. */
+  matching?: number;
+}
+
+/** The notice after saving a monitor, with what would keep it from succeeding. */
+export function monitorSavedNotice(editing: boolean, readiness: MonitorReadiness): { message: string; warning: boolean } {
+  const lines = [editing ? '예매 찾기를 수정했습니다.' : '예매 찾기를 시작했습니다.'];
+  if (readiness.matching === 0) lines.push('지금 열린 회차 중에는 조건에 맞는 회차가 없습니다.');
+  if (readiness.matching) lines.push(`지금 조건에 맞는 회차는 ${readiness.matching}개입니다.`);
+  const known = lines.length;
+  const login = readiness.account?.state.case;
+  if (login === 'unauthenticated' || login === 'error') lines.push('CGV 로그인이 확인되지 않아 로그인할 때까지 예매하지 못합니다.');
+  if (readiness.announced === false) lines.push('좌석을 잡아도 알려 줄 외부 알림이 없습니다. 설정에서 추가하세요.');
+  return { message: lines.join(' '), warning: lines.length > known };
 }
 
 export function monitorScheduleLabel(monitor: Partial<Monitor>): string {

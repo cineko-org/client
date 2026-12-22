@@ -85,6 +85,7 @@ func runClientRuntime(deps clientRuntime) error {
 	}
 	deps.scanner.startup(ctx, func(string, ...any) {}, quit)
 	runtimes.startActive(ctx)
+	deps.probe.silence.tellTo(runtimes.announceScannerSilence)
 	go superviseEmbeddedProbe(ctx, deps.probe, func(error) {
 		runtimes.recordForEveryone("probe.runtime_failed", "일정 스캐너가 중지되었습니다. 앱을 다시 시작하세요.")
 		quit()

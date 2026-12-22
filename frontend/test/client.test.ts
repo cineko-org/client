@@ -18,6 +18,17 @@ describe('client error messages', () => {
 	});
 });
 
+describe('answers of a newer server', () => {
+	it('are read without the fields this page does not know', async () => {
+		consoleLog('info');
+		vi.stubGlobal('fetch', vi.fn<typeof fetch>().mockResolvedValue(new Response(JSON.stringify({
+			addedLater: true, preset: { id: 'preset', name: '명당', addedLater: { nested: 1 } },
+		}))));
+		const resource = await api('/api/presets', ResourceSchema);
+		expect(resource.resource).toMatchObject({ case: 'preset', value: { id: 'preset', name: '명당' } });
+	});
+});
+
 describe('client HTTP logging', () => {
 	it('propagates a request ID and logs raw fetch failures to the console', async () => {
 		const logInfo = consoleLog('info');

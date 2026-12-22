@@ -31,7 +31,7 @@ export function ReservationListView(props: ReservationListViewProps) {
               <Stack key={reservation.id} gap="xs" bg="dark.6" p="md">
                 <Group justify="space-between"><Text fw={600}>{reservation.bookingNumber || '예약'}</Text><StatusIndicator label={reservationStatusLabel(phase)} color={reservationStatusColor(phase)} /></Group>
                 <Stack gap={2}><Text size="sm" c="dimmed">{reservation.seatLabels.join(' · ') || '좌석 준비 중'}</Text><Text size="sm" c="dimmed">{reservationReference(phase, reservation.bookingNumber)}</Text></Stack>
-                {phase === 'booked' ? <Group gap="xs"><SecondaryButton size="xs" disabled={cancelling} onClick={() => onReviewCancellation(reservation.id)}>취소 검토</SecondaryButton><DangerButton size="xs" disabled={cancelling} onClick={() => onCancelRequest(reservation.id)}>실제 취소</DangerButton></Group> : null}
+                {phase === 'booked' && reservation.bookingNumber ? <Group gap="xs"><SecondaryButton size="xs" disabled={cancelling} onClick={() => onReviewCancellation(reservation.id)}>취소 검토</SecondaryButton><DangerButton size="xs" disabled={cancelling} onClick={() => onCancelRequest(reservation.id)}>실제 취소</DangerButton></Group> : null}
                 {phase === 'awaitingPayment' && onOpenPayment ? <Group gap="xs"><PrimaryButton size="xs" onClick={onOpenPayment}>결제 화면 열기</PrimaryButton></Group> : null}
                 {phase === 'unpaid' ? <Group gap="xs"><SecondaryButton size="xs" disabled={cancelling} onClick={() => onRemove(reservation.id)}>기록 삭제</SecondaryButton></Group> : null}
               </Stack>

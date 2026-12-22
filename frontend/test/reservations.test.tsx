@@ -22,6 +22,8 @@ const prepared = { case: 'prepared' as const, value: create(ReservationPreparedS
 const held = create(ReservationSchema, { id: 'held', monitorId: 'm', seatLabels: ['E10', 'E11'], state: prepared });
 const ended = create(ReservationSchema, { id: 'ended', monitorId: 'gone', seatLabels: ['F1'], state: prepared });
 const booked = create(ReservationSchema, { id: 'booked', bookingNumber: '1234-5678', state: { case: 'booked', value: create(ReservationBookedSchema) } });
+// Paid in the payment window, where Cineko sees no booking number.
+const unnumbered = create(ReservationSchema, { id: 'unnumbered', state: { case: 'booked', value: create(ReservationBookedSchema) } });
 const holder = create(MonitorSchema, {
   id: 'm', reservationId: 'held',
   state: create(MonitorStateSchema, { state: { case: 'triggered', value: create(MonitorTriggeredSchema) } }),
@@ -33,7 +35,7 @@ describe('reservation list', () => {
     const onOpenPayment = vi.fn<() => void>();
     const onRemove = vi.fn<(id: string) => void>();
     render(<MantineProvider><ReservationListView
-      reservations={[held, ended, booked]} monitors={[holder]} cancelId={null} cancelling={false}
+      reservations={[held, ended, booked, unnumbered]} monitors={[holder]} cancelId={null} cancelling={false}
       onReviewCancellation={noop} onCancelRequest={noop} onConfirmCancellation={noop}
       onOpenPayment={onOpenPayment} onRemove={onRemove}
     /></MantineProvider>);
@@ -47,6 +49,7 @@ describe('reservation list', () => {
     expect(onRemove).toHaveBeenCalledWith('ended');
 
     expect(screen.getAllByRole('button', { name: '취소 검토' })).toHaveLength(1);
+    expect(screen.getByText('예매 번호와 취소는 CGV 예매 내역에서 확인하세요.')).toBeTruthy();
   });
 
   it('shows no payment button where there is no payment window to open', () => {

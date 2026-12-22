@@ -16,10 +16,6 @@ type appEventRepository interface {
 	DeleteAppEventsBefore(context.Context, time.Time) error
 }
 
-type startupRecoveryRepository interface {
-	RecoverInterruptedWork(context.Context, time.Time) ([]*clientpb.Resource, error)
-}
-
 func (server *Server) addEvent(event *clientpb.AppEvent) {
 	root := server.rootContext
 	if root == nil {

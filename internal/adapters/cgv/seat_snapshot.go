@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -92,6 +93,14 @@ type seatDataSeat struct {
 	RightAisle string `json:"rghtPwayYn"`
 }
 
+// forSale reports whether CGV lets the page's visitors choose the seat. Its
+// seat page keeps the sale forms 03, 17 and 18 disabled whatever their status,
+// and answers a press on a wheelchair place (04) with an alert.
+func (seat seatDataSeat) forSale() bool {
+	return seat.SaleYN == "Y" && seat.StatusCode == "00" &&
+		!slices.Contains([]string{"03", "04", "17", "18"}, seat.SaleForm)
+}
+
 type parsedSeatSnapshot struct {
 	Seats    []domain.Seat
 	Zones    []domain.LayoutZone
@@ -169,7 +178,7 @@ func appendSeatDataItem(
 			SourceSeatKindCode: source.KindCode, SourceSeatKindName: source.KindName,
 		})
 		snapshot.Live = append(snapshot.Live, domain.LiveSeat{
-			Label: label, Available: source.SaleYN == "Y" && source.StatusCode == "00",
+			Label: label, Available: source.forSale(),
 			StatusCode: source.StatusCode, StatusName: source.StatusName,
 			SaleFormCode: source.SaleForm, ObservedAt: now, Source: "cgv-seat-snapshot",
 		})

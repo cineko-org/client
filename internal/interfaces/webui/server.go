@@ -12,6 +12,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -123,6 +124,11 @@ func (automation *lifetimeAutomation) PaymentPresentationError() error {
 	return nil
 }
 
+func (automation *lifetimeAutomation) PaymentEvidence() (paid, lapsed, leftBooking bool) {
+	evidence := readPaymentEvidence(automation.Automation)
+	return evidence.paid, evidence.lapsed, evidence.leftBooking
+}
+
 type Dependencies struct {
 	ScannerStatus         func() string
 	MonitoringBlockReason func() string
@@ -181,13 +187,24 @@ type Server struct {
 	observabilityStartedAt   time.Time
 	executionReady           chan struct{}
 
-	rootContext     context.Context
-	allowedHost     string
-	tasksMu         sync.RWMutex
-	tasks           map[string]*clientpb.WebUITaskState
-	taskCancels     map[string]context.CancelFunc
-	accountMu       sync.RWMutex
-	account         *clientpb.WebUIAccountState
+	rootContext context.Context
+	allowedHost string
+	tasksMu     sync.RWMutex
+	tasks       map[string]*clientpb.WebUITaskState
+	taskCancels map[string]context.CancelFunc
+	accountMu   sync.RWMutex
+	account     *clientpb.WebUIAccountState
+	// accountSettledAt is when the last check ended, and accountFailures how
+	// many checks in a row ended in an error.
+	accountSettledAt time.Time // protected by accountMu
+	accountFailures  int       // protected by accountMu
+	// loginLostAt is when the person was last told to log in again. It is
+	// forgotten once a login has held for loginHeldAfter.
+	loginLostAt time.Time // protected by accountMu
+	// loggedInSince is when the present login was confirmed, zero without one.
+	loggedInSince time.Time // protected by accountMu
+	// loginDoubtedAt is when a look's report last had the account checked.
+	loginDoubtedAt  time.Time // protected by accountMu
 	paymentMu       sync.Mutex
 	paymentSessions map[string]*paymentSession
 	appLink         string // protected by paymentMu
@@ -333,33 +350,19 @@ func (server *Server) Start(ctx context.Context) {
 		}()
 	}
 	now := server.clock.Now()
-	if recovery, ok := server.repository.(startupRecoveryRepository); ok {
-		events, err := recovery.RecoverInterruptedWork(ctx, now)
-		if err != nil {
-			server.recordMaintenanceFailure("startup-recovery", err)
-		} else {
-			for _, resource := range events {
-				if event := resource.GetAppEvent(); event != nil {
-					_ = server.persistEvent(ctx, event)
-				}
-			}
-		}
-	}
 	if events, ok := server.repository.(appEventRepository); ok {
 		if err := events.DeleteAppEventsBefore(ctx, now.AddDate(0, -6, 0)); err != nil {
 			server.recordMaintenanceFailure("event-retention", err)
 		}
 	}
+	server.recoverPaymentHolds(ctx)
 	server.refreshBookingDemand(ctx)
 	// Monitors wait for the account check before booking. A server nobody
-	// has opened a page on must still run it, and run it again after a
-	// check that could not finish.
+	// has opened a page on must still run it, and run it again while the
+	// login is not confirmed.
 	server.startAccountCheck()
-	go server.retryFailedAccountChecks(ctx, accountRecheckInterval)
+	go server.watchAccount(ctx, accountWatchInterval)
 }
-
-// accountRecheckInterval spaces checks after one that could not finish.
-const accountRecheckInterval = 5 * time.Minute
 
 // startAccountCheck starts the first account check unless one has started.
 func (server *Server) startAccountCheck() {
@@ -370,27 +373,6 @@ func (server *Server) startAccountCheck() {
 	}
 	server.account = accountStateMessage("checking", "", server.clock.Now())
 	go func() { _, _ = server.checkAuthentication() }()
-}
-
-// retryFailedAccountChecks checks the account again while the last check
-// ended in an error. A check that found the account logged out waits for a
-// login instead.
-func (server *Server) retryFailedAccountChecks(ctx context.Context, interval time.Duration) {
-	ticker := time.NewTicker(interval)
-	defer ticker.Stop()
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case <-ticker.C:
-			server.accountMu.RLock()
-			failed := server.account.GetError() != nil
-			server.accountMu.RUnlock()
-			if failed {
-				_, _ = server.checkAuthentication()
-			}
-		}
-	}
 }
 
 // NotifyBookingCapacityChanged wakes the desktop execution worker after a
@@ -409,9 +391,10 @@ func (server *Server) NotifyBookingCapacityChanged() {
 	server.signalExecutionAvailable()
 }
 
-// NotifyBookingPreparationFailed makes startup failures visible without
-// changing the monitor's pending intent or retrying invalid credentials.
-func (server *Server) NotifyBookingPreparationFailed(err error, authenticationFailure bool) {
+// NotifyBookingBrowserFailed makes startup failures of the booking browser
+// visible without changing the monitor's pending intent or retrying invalid
+// credentials.
+func (server *Server) NotifyBookingBrowserFailed(err error, authenticationFailure bool) {
 	if err == nil {
 		return
 	}
@@ -431,6 +414,7 @@ func (server *Server) NotifyBookingPreparationFailed(err error, authenticationFa
 		server.accountMu.RUnlock()
 		if authenticated {
 			server.setAccountState(false, err)
+			server.skipQuickAccountRetry()
 		}
 	}
 	if previous != err.Error() {
@@ -439,8 +423,7 @@ func (server *Server) NotifyBookingPreparationFailed(err error, authenticationFa
 		if authenticationFailure {
 			// Monitoring cannot continue until someone signs in again, so
 			// this one also goes to the external notification targets.
-			appLink, _ := server.remoteLinks()
-			server.addEvent(appErrorEvent(server.userID, loginLostEventKind, loginLostMessage(appLink)))
+			server.sendLoginLost()
 		} else {
 			server.RecordLocalSystemEvent(appErrorEvent(server.userID, "booking.browser.prepare.failed", "예매 브라우저를 준비하지 못했습니다. "+publicErrorMessage(err)))
 		}
@@ -485,23 +468,24 @@ func (server *Server) refreshBookingDemand(ctx context.Context) {
 	server.accountMu.RLock()
 	authenticated := server.account != nil && server.account.GetAuthenticated() != nil
 	server.accountMu.RUnlock()
-	active := false
-	if authenticated && strings.TrimSpace(server.userID) != "" {
-		monitors, err := server.repository.ListMonitorsByUser(ctx, server.userID)
-		if err != nil {
-			server.recordMaintenanceFailure("booking-demand", err)
-		} else {
-			for _, resource := range monitors {
-				state := resource.GetMonitor().GetState()
-				if state.GetPending() != nil || state.GetRunning() != nil {
-					active = true
-					break
-				}
-			}
-		}
-	}
-	server.bookingDemandChanged(active)
+	server.bookingDemandChanged(authenticated && server.HasActiveMonitors(ctx))
 	server.signalExecutionAvailable()
+}
+
+// HasActiveMonitors reports whether the person has a monitor that waits for
+// or watches a showtime.
+func (server *Server) HasActiveMonitors(ctx context.Context) bool {
+	if strings.TrimSpace(server.userID) == "" {
+		return false
+	}
+	monitors, err := server.repository.ListMonitorsByUser(ctx, server.userID)
+	if err != nil {
+		server.recordMaintenanceFailure("booking-demand", err)
+		return false
+	}
+	return slices.ContainsFunc(monitors, func(resource *clientpb.Resource) bool {
+		return !monitorExecutionUnavailable(resource.GetMonitor())
+	})
 }
 
 func (server *Server) recordMaintenanceFailure(id string, err error) {
@@ -685,16 +669,21 @@ func (server *Server) checkAuthentication() (bool, error) {
 	server.accountMu.Lock()
 	server.account = accountStateMessage("checking", "", server.clock.Now())
 	server.accountMu.Unlock()
+	authenticated, err := server.readLogin()
+	server.setAccountState(authenticated, err)
+	return authenticated, err
+}
+
+// readLogin asks CGV in a browser of its own whether the account is logged in.
+func (server *Server) readLogin() (bool, error) {
 	ctx, cancel := context.WithTimeout(server.rootContext, 45*time.Second)
 	defer cancel()
 	automation, err := server.factory(ctx, true, AutomationSession, "account")
-	authenticated := false
-	if err == nil {
-		defer automation.Close()
-		authenticated, err = automation.IsAuthenticated(ctx)
+	if err != nil {
+		return false, err
 	}
-	server.setAccountState(authenticated, err)
-	return authenticated, err
+	defer automation.Close()
+	return automation.IsAuthenticated(ctx)
 }
 
 func (server *Server) setAccountState(authenticated bool, err error) {
@@ -708,7 +697,23 @@ func (server *Server) setAccountState(authenticated bool, err error) {
 		status = "authenticated"
 	}
 	server.accountMu.Lock()
-	server.account = accountStateMessage(status, message, server.clock.Now())
+	now := server.clock.Now()
+	server.account = accountStateMessage(status, message, now)
+	server.accountSettledAt = now
+	if status == "error" {
+		server.accountFailures++
+	} else {
+		server.accountFailures = 0
+	}
+	switch held := !server.loggedInSince.IsZero(); {
+	case status == "authenticated" && !held:
+		server.loggedInSince = now
+	case status != "authenticated" && held:
+		if now.Sub(server.loggedInSince) >= loginHeldAfter {
+			server.loginLostAt = time.Time{}
+		}
+		server.loggedInSince = time.Time{}
+	}
 	server.accountMu.Unlock()
 	if err != nil {
 		logging.Error(server.lifetimeContext(), "account.state.changed", "state", status, "authenticated", false, "error", fmt.Sprintf("%+v", err))
@@ -719,6 +724,7 @@ func (server *Server) setAccountState(authenticated bool, err error) {
 		server.accountStateChanged(authenticated && err == nil)
 	}
 	server.refreshBookingDemand(server.lifetimeContext())
+	server.alertLoginLost(server.lifetimeContext())
 }
 
 func (server *Server) lifetimeContext() context.Context {
@@ -994,6 +1000,11 @@ func (server *Server) cancelReservation(writer http.ResponseWriter, request *htt
 		return
 	}
 	reservation := input.GetReservation()
+	if !server.bookingIdentified(request.Context(), reservation.GetId()) {
+		server.writeAPIError(writer, request, http.StatusConflict, "booking_number_missing",
+			"예매 번호를 몰라 Cineko에서 취소할 수 없습니다. CGV 예매 내역에서 취소하세요.", false)
+		return
+	}
 	server.withAutomationKey(writer, request.Context(), !input.GetHeadful(), AutomationCancellation, reservation.GetId(), func(automation Automation) (*clientpb.WebUICancellationResult, error) {
 		result, err := application.NewCancellationService(
 			server.repository, automation, server.clock, server.repository,

@@ -1,6 +1,8 @@
 package main
 
 import (
+	"context"
+	"errors"
 	"testing"
 	"time"
 
@@ -130,10 +132,85 @@ func TestUrgentQueryDoesNotWaitForTheInterval(t *testing.T) {
 
 func TestRefusedClaimPausesEveryQuery(t *testing.T) {
 	var pacer bookingQueryPacer
-	pacer.settle(t.Context(), time.Now(), cgv.ErrCaptchaRequired)
+	pacer.settle(t.Context(), "showtime", time.Now(), cgv.ErrCaptchaRequired)
 	// A query that was already on its way answers after the refusal.
-	pacer.settle(t.Context(), time.Now().Add(-time.Second), nil)
+	pacer.settle(t.Context(), "showtime", time.Now().Add(-time.Second), nil)
 	if err := pacer.wait(webui.WithUrgentLook(t.Context())); err == nil {
 		t.Fatal("an urgent look went out while CGV refuses the browser")
+	}
+}
+
+func checkedPageHost(t *testing.T, key string) (*bookingAutomationHost, *keptSeatPage) {
+	t.Helper()
+	host := newBookingAutomationHost(nil, nil)
+	host.parent = &browserfactory.WarmAutomation{}
+	page := &keptSeatPage{
+		adapter: &cgv.Adapter{}, parent: host.parent, key: key, openedAt: time.Now(), usedAt: time.Now(),
+		check: &seatPageCheck{done: make(chan struct{})},
+	}
+	if !host.keepSeatPage(page) {
+		t.Fatal("the page was not kept")
+	}
+	return host, page
+}
+
+func TestAPageUnderCheckIsOfferedAndWaitedFor(t *testing.T) {
+	key := cgv.SeatPageKey(testSeatPageShowtime(24))
+	look := webui.BookingLook{Showtime: testSeatPageShowtime(24)}
+	host, page := checkedPageHost(t, key)
+	if !host.canLook(look.Showtime, false, false) {
+		t.Fatal("the page is not offered while it is checked")
+	}
+	compare := make(chan error)
+	go host.checkSeatPage(page, func() error { return <-compare })
+	taken := make(chan *keptSeatPage, 1)
+	go func() { taken <- host.usableSeatPage(t.Context(), host.parent, look) }()
+	select {
+	case <-taken:
+		t.Fatal("the look did not wait for the check")
+	case <-time.After(20 * time.Millisecond):
+	}
+	compare <- nil
+	if got := <-taken; got != page {
+		t.Fatalf("took %v, want the checked page", got)
+	}
+	if !page.usable(t.Context()) || !(&keptSeatPage{}).usable(t.Context()) {
+		t.Fatal("a checked page is not usable")
+	}
+}
+
+func TestAPageThatFailsItsCheckIsGivenUp(t *testing.T) {
+	look := webui.BookingLook{Showtime: testSeatPageShowtime(24)}
+	failure := errors.New("the seat map changed")
+	host, page := checkedPageHost(t, cgv.SeatPageKey(look.Showtime))
+	host.checkSeatPage(page, func() error { return failure })
+	if len(host.kept) != 0 || page.usable(t.Context()) {
+		t.Fatal("a page that failed its check is still offered")
+	}
+	// The look took the page before the check failed.
+	host, page = checkedPageHost(t, cgv.SeatPageKey(look.Showtime))
+	page.check.err = failure
+	close(page.check.done)
+	if got := host.usableSeatPage(t.Context(), host.parent, look); got != nil || len(host.kept) != 0 {
+		t.Fatalf("the look got %v although the page failed its check", got)
+	}
+}
+
+func TestAnUrgentLookDoesNotWaitLongForACheck(t *testing.T) {
+	look := webui.BookingLook{Showtime: testSeatPageShowtime(24), Urgent: true}
+	host, page := checkedPageHost(t, cgv.SeatPageKey(look.Showtime))
+	started := time.Now()
+	if got := host.usableSeatPage(t.Context(), host.parent, look); got != nil {
+		t.Fatal("the urgent look got a page that was never checked")
+	}
+	if waited := time.Since(started); waited < urgentSeatPageWait || waited > urgentSeatPageWait+time.Second {
+		t.Fatalf("the urgent look waited %s, want %s", waited, urgentSeatPageWait)
+	}
+	// A canceled look takes no other page down with its own.
+	host.kept = []*keptSeatPage{page, {adapter: page.adapter, parent: host.parent, key: "other", openedAt: time.Now(), check: page.check}}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if got := host.usableSeatPage(ctx, host.parent, look); got != page || len(host.kept) != 1 {
+		t.Fatalf("a canceled look took %v and left %d pages", got, len(host.kept))
 	}
 }

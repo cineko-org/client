@@ -98,6 +98,7 @@ func TestDispatcherReportsFailuresAndAdapters(t *testing.T) {
 	}))
 	defer server.Close()
 	dispatcher := New(&http.Client{})
+	dispatcher.retryDelays = []time.Duration{time.Millisecond}
 	failures := make(chan Failure, 1)
 	dispatcher.SetFailureHandler(func(failure Failure) { failures <- failure })
 	if err := dispatcher.Configure([]*clientpb.WebhookTarget{targetForTest("bad", "Bad", server.URL, "", nil)}); err != nil {

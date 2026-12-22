@@ -54,8 +54,10 @@ type sharedRuntime struct {
 	// tabs bounds everyone's showtime tabs together.
 	tabs        *bookingTabBudget
 	tabsPerUser int
-	config      localserver.Config
-	dataDir     string
+	// loads counts everyone's loads of CGV's site together.
+	loads   *siteLoadBudget
+	config  localserver.Config
+	dataDir string
 
 	networkCapture *networkcapture.Store
 	logJournal     interface{ Clear() error }
@@ -187,6 +189,7 @@ func (runtimes *userRuntimes) start(runtime *userRuntime) error {
 	}
 	runtime.warmPool = warmPool
 	runtime.host = newBookingAutomationHost(warmPool, shared.probe)
+	runtime.host.loads = shared.loads
 	runtime.hooks = eventhook.New(nil)
 	server, err := webui.New(webui.Dependencies{
 		ScannerStatus: shared.probe.ScanStatus,
@@ -221,7 +224,7 @@ func (runtimes *userRuntimes) start(runtime *userRuntime) error {
 	server.SetRemoteLinks(shared.config.AppLink(), shared.config.PaymentLink())
 	warmPool.SetReadyNotifier(server.NotifyBookingCapacityChanged)
 	warmPool.SetStartupFailureNotifier(func(err error) {
-		server.NotifyBookingPreparationFailed(err, errors.Is(err, cgv.ErrAuthenticationRequired) || errors.Is(err, cgv.ErrAuthenticationUnverified))
+		server.NotifyBookingBrowserFailed(err, errors.Is(err, cgv.ErrAuthenticationRequired) || errors.Is(err, cgv.ErrAuthenticationUnverified))
 	})
 	runtime.hooks.SetFailureHandler(func(failure eventhook.Failure) {
 		server.RecordLocalSystemEvent(desktopErrorEvent(

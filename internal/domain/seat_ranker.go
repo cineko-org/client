@@ -14,6 +14,28 @@ type SeatGroup struct {
 	// seat beside it, although its run of free seats has a place for the party
 	// that leaves none. CGV refuses such a choice, so these groups rank last.
 	LeavesLoneSeat bool
+	// SplitsPairs reports that CGV's paired presses cannot form the group. It
+	// is refused like one that leaves a lone seat and ranks last as well.
+	SplitsPairs bool
+}
+
+// LikelyRefused reports whether CGV's own rules are expected to refuse the
+// group although its seats are free.
+func (group SeatGroup) LikelyRefused() bool { return group.LeavesLoneSeat || group.SplitsPairs }
+
+// Overlaps reports whether two groups share a seat.
+func (group SeatGroup) Overlaps(other SeatGroup) bool { return group.within(other, 0) }
+
+// Touches reports whether two groups share a seat or lie side by side.
+func (group SeatGroup) Touches(other SeatGroup) bool { return group.within(other, 1) }
+
+// within reports whether two groups lie in one row at most distance numbers
+// apart. The seats of a group are in number order.
+func (group SeatGroup) within(other SeatGroup, distance int) bool {
+	first, last := group.Seats[0], group.Seats[len(group.Seats)-1]
+	otherFirst, otherLast := other.Seats[0], other.Seats[len(other.Seats)-1]
+	return first.Row == otherFirst.Row &&
+		first.Number <= otherLast.Number+distance && otherFirst.Number <= last.Number+distance
 }
 
 type SeatRanker struct{}
@@ -47,6 +69,7 @@ func (SeatRanker) Rank(
 				Seats:          append([]Seat(nil), candidate...),
 				Score:          scoreGroup(candidate, preference),
 				LeavesLoneSeat: leavesLoneSeat(left, right),
+				SplitsPairs:    splitsPairs(left, right, count),
 			})
 		}
 	}
@@ -105,8 +128,8 @@ func sortByNumber(seats []Seat) {
 
 func sortGroups(groups []SeatGroup) {
 	sort.Slice(groups, func(i, j int) bool {
-		if groups[i].LeavesLoneSeat != groups[j].LeavesLoneSeat {
-			return groups[j].LeavesLoneSeat
+		if groups[i].LikelyRefused() != groups[j].LikelyRefused() {
+			return groups[j].LikelyRefused()
 		}
 		if groups[i].Score == groups[j].Score {
 			return groups[i].Seats[0].Label < groups[j].Seats[0].Label
@@ -150,6 +173,16 @@ func freeSeatsBeside(row []Seat, available map[string]bool, group []Seat) (left,
 // longer than the party has no such choice, so every group in it is allowed.
 func leavesLoneSeat(left, right int) bool {
 	return (left == 1 || right == 1) && left+right != 1
+}
+
+// splitsPairs applies how CGV's seat page takes seats: two at a time, paired
+// by their position in the run of free seats. In a run of even length the
+// pairs are fixed from its start, so an even party that starts on the second
+// seat of a pair is never what the presses choose. A run of odd length has no
+// such fixed pairs, and an odd party takes its last seat alone. Checked
+// against the page's script for runs of up to 20 free seats.
+func splitsPairs(left, right, count int) bool {
+	return count%2 == 0 && left%2 == 1 && right%2 == 1
 }
 
 func scoreGroup(seats []Seat, preference SeatPreference) float64 {

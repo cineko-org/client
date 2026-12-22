@@ -99,6 +99,31 @@ describe('monitor editor controller', () => {
 	});
 });
 
+describe('monitor save warnings', () => {
+	it('warns after saving without holding the save back', async () => {
+		vi.stubGlobal('fetch', vi.fn<typeof fetch>().mockResolvedValue(protoResponse(ResourceSchema, create(ResourceSchema))));
+		const notify = vi.fn<(message: string, options?: { tone?: string }) => void>();
+		const onSaved = vi.fn<() => void>();
+		const account = create(WebUIAccountStateSchema, { state: { case: 'unauthenticated', value: {} } });
+		const { result } = renderHook(() => useMonitorEditor(
+			emptyAppState, 'user', async () => emptyAppState, notify, onSaved, async () => ({ account, announced: false }),
+		));
+		act(() => result.current.setForm({ ...result.current.form, movieId: 'movie', movie: 'Movie', presetId: 'preset' }));
+		await act(async () => result.current.requestCreate());
+		expect(onSaved).toHaveBeenCalledOnce();
+		expect(notify).toHaveBeenCalledWith(expect.stringMatching(/시작했습니다\..*CGV 로그인.*외부 알림이 없습니다/), { tone: 'warning', important: true });
+	});
+
+	it('reads the saved notification targets, and nothing when they cannot be read', async () => {
+		const bridge = settingsBridge();
+		const read = vi.spyOn(bridge, 'GetHookSettings').mockResolvedValue(encodeDesktopProto(SettingsSchema, create(SettingsSchema)));
+		const { result } = renderHook(() => useHookSettings(false, () => undefined));
+		await expect(result.current.readAnnouncesHeldSeats()).resolves.toBe(false);
+		read.mockRejectedValue(new Error('offline'));
+		await expect(result.current.readAnnouncesHeldSeats()).resolves.toBeUndefined();
+	});
+});
+
 describe('application connection controller', () => {
 	it('distinguishes unavailable from stale data and recovers on retry', async () => {
 		const fetchMock = vi.fn<typeof fetch>().mockRejectedValue(new Error('local service unavailable'));
