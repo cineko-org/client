@@ -1,6 +1,7 @@
 package main
 
 import (
+	"errors"
 	"testing"
 	"time"
 
@@ -74,12 +75,16 @@ func TestSeatsTakenAndGivenBackCountAsFreed(t *testing.T) {
 
 func TestFreedSeatsDoNotStarveTheRotation(t *testing.T) {
 	server, runtime, targets := freeSeatRuntime(4)
+	runtime.capacity = 2
 	seats := int32(40)
-	for range 24 {
+	for range 12 {
 		seats++
 		targets[0].showtime.SetAvailableSeats(seats)
 		runtime.worker.trackFreeSeats(targets, time.Now())
-		openNext(t, server, runtime, targets)
+		runtime.startExecutions(t.Context(), targets)
+		for len(runtime.active) > 0 {
+			runtime.handleResult(t.Context(), <-runtime.done)
+		}
 		runtime.worker.trackFreeSeats(targets, time.Now())
 	}
 	rounds := make(map[string]int)
@@ -90,5 +95,28 @@ func TestFreedSeatsDoNotStarveTheRotation(t *testing.T) {
 		if rounds[target.showtime.GetId()] < 2 {
 			t.Fatalf("%s hardly got a turn: %v", target.showtime.GetId(), rounds)
 		}
+	}
+}
+
+func TestABrokenLookKeepsTheFreedSeatsInFront(t *testing.T) {
+	server, runtime, targets := freeSeatRuntime(6)
+	server.result = errors.New("the seat page did not load")
+	targets[4].showtime.SetAvailableSeats(43)
+	runtime.worker.trackFreeSeats(targets, time.Now())
+	if got := openNext(t, server, runtime, targets); got != targets[4].showtime.GetId() {
+		t.Fatalf("opened %s first, want the showtime that freed seats", got)
+	}
+	runtime.worker.trackFreeSeats(targets, time.Now())
+	if got := runtime.worker.freedSeats(targets[4]); got != 3 {
+		t.Fatalf("freed seats after a broken look = %d, want the 3 nobody read", got)
+	}
+	// Its own backoff still applies before the next try.
+	if got := openNext(t, server, runtime, targets); got == targets[4].showtime.GetId() {
+		t.Fatal("a broken showtime was opened again without a pause")
+	}
+	server.result = application.ErrSeatUnavailable
+	clear(runtime.retries)
+	if got := openNext(t, server, runtime, targets); got != targets[4].showtime.GetId() {
+		t.Fatalf("opened %s, want the showtime whose freed seats were never read", got)
 	}
 }

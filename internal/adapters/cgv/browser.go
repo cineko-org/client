@@ -21,9 +21,10 @@ import (
 )
 
 const (
-	homeURL          = "https://cgv.co.kr/"
-	loginURL         = "https://cgv.co.kr/mem/login?returnUrl=%2F"
-	bookingCinemaURL = "https://cgv.co.kr/cnm/movieBook/cinema"
+	homeURL           = "https://cgv.co.kr/"
+	loginURL          = "https://cgv.co.kr/mem/login?returnUrl=%2F"
+	bookingCinemaPath = "/cnm/movieBook/cinema"
+	bookingCinemaURL  = "https://cgv.co.kr" + bookingCinemaPath
 )
 
 var (
@@ -135,7 +136,12 @@ type Adapter struct {
 	selectedRegion        string
 	selectedTheater       string
 	// partySize is the number of seats chosen on the open seat page.
-	partySize          int
+	partySize int
+	// seatPage is the seat page the tab is on, nil when it is on none, and
+	// seatCount the number of seats its data lists.
+	seatPage           *seatPage
+	seatCount          int
+	seatPath           string
 	preparedPayment    bool
 	preparedCancel     bool
 	blockedRequests    atomic.Uint64
@@ -146,6 +152,8 @@ type Adapter struct {
 	providerResponses  []capturedProviderResponse
 	seatHoldMu         sync.Mutex
 	seatHoldResponses  []seatHoldResponse
+	// seatHoldSentAt is when the page asked CGV to hold the pressed seats.
+	seatHoldSentAt     time.Time
 	networkStarts      sync.Map
 	networkCompleted   sync.Map
 	networkCapture     *networkcapture.Store
@@ -631,6 +639,7 @@ func (adapter *Adapter) installPageHooks() {
 	adapter.page.OnResponse(adapter.captureProviderResponse)
 	adapter.page.OnResponse(adapter.handleSeatResponse)
 	adapter.page.OnResponse(adapter.captureSeatHoldResponse)
+	adapter.page.OnRequest(adapter.noteSeatHoldRequest)
 	root := adapter.rootAdapter()
 	if root != nil && root.hideUntilPayment {
 		adapter.page.OnFrameNavigated(func(frame playwright.Frame) {
@@ -666,13 +675,18 @@ func (adapter *Adapter) handleSeatResponse(response playwright.Response) {
 	if response == nil || !strings.Contains(response.URL(), seatDataPath) {
 		return
 	}
+	sourceKey := seatRequestKey(response.URL())
 	if response.Status() < 200 || response.Status() > 299 {
-		adapter.publishSeatResponse(seatNetworkResponse{err: providerHTTPError(response.Status())})
+		err := providerHTTPError(response.Status())
+		if challengedResponse(response) {
+			err = fmt.Errorf("%w: CGV asked for a security check before showing seats", ErrCaptchaRequired)
+		}
+		adapter.publishSeatResponse(seatNetworkResponse{sourceKey: sourceKey, err: err})
 		return
 	}
 	go func() {
 		body, err := response.Body()
-		adapter.publishSeatResponse(seatNetworkResponse{body: body, err: err})
+		adapter.publishSeatResponse(seatNetworkResponse{sourceKey: sourceKey, body: body, err: err})
 	}()
 }
 
@@ -904,6 +918,10 @@ func (adapter *Adapter) handleResponse(response playwright.Response) {
 	)
 	if response.Status() >= http.StatusBadRequest {
 		fields = append(fields, "error", http.StatusText(response.Status()))
+		if response.Status() == http.StatusForbidden || response.Status() == http.StatusTooManyRequests {
+			// Tells a security check from an outright refusal, and who refused.
+			fields = append(fields, "security_check", challengedResponse(response), "answered_by", response.Headers()["server"])
+		}
 	}
 	if request != nil {
 		if sizes, err := request.Sizes(); err == nil && sizes != nil {
@@ -1175,6 +1193,12 @@ func providerHTTPError(status int) error {
 	}
 }
 
+// challengedResponse reports whether a refused request asks for a security
+// check that a person has to pass. CGV's seat page reads the same header.
+func challengedResponse(response playwright.Response) bool {
+	return strings.EqualFold(strings.TrimSpace(response.Headers()["cf-mitigated"]), "challenge")
+}
+
 func (adapter *Adapter) publishSeatResponse(response seatNetworkResponse) {
 	select {
 	case adapter.seatResponses <- response:
@@ -1349,10 +1373,19 @@ func (adapter *Adapter) navigate(url string) error {
 	if err := adapter.ctx.Err(); err != nil {
 		return err
 	}
-	if _, err := adapter.page.Goto(url, playwright.PageGotoOptions{
+	response, err := adapter.page.Goto(url, playwright.PageGotoOptions{
 		WaitUntil: playwright.WaitUntilStateDomcontentloaded,
-	}); err != nil {
+	})
+	if err != nil {
 		return err
+	}
+	// A refused page has none of the site's controls. Without this it would
+	// be reported as a changed page and tried again as one.
+	if response != nil && (response.Status() == 403 || response.Status() == 429) {
+		if challengedResponse(response) {
+			return fmt.Errorf("%w: CGV asked for a security check before opening the site", ErrCaptchaRequired)
+		}
+		return providerHTTPError(response.Status())
 	}
 	if err := adapter.page.Locator("body").WaitFor(playwright.LocatorWaitForOptions{
 		State: playwright.WaitForSelectorStateAttached,

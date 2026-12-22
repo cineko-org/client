@@ -14,8 +14,10 @@ import (
 const seatDataPath = "/api/v1/booking/searchIfSeatData"
 
 type seatNetworkResponse struct {
-	body []byte
-	err  error
+	// sourceKey is the showtime the request asked for.
+	sourceKey string
+	body      []byte
+	err       error
 }
 
 type seatDataEnvelope struct {

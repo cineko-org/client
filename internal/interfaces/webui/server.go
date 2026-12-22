@@ -897,7 +897,8 @@ func (server *Server) executeAvailability(
 	if browserContext == nil {
 		browserContext = context.Background()
 	}
-	browserLifetimeContext, cancelBrowserLifetime := context.WithCancel(browserContext)
+	browserLifetimeContext, cancelBrowserLifetime := context.WithCancel(
+		withBookingLook(browserContext, BookingLook{Showtime: showtime, Urgent: UrgentLook(ctx)}))
 	stopBrowserFenceWatch := context.AfterFunc(ctx, cancelBrowserLifetime)
 	openedAutomation, err := server.factory(browserLifetimeContext, false, AutomationSession, monitorID)
 	if err != nil {
@@ -912,8 +913,10 @@ func (server *Server) executeAvailability(
 		if !retained {
 			_ = stopBrowserFenceWatch()
 			_ = stopAutomationFenceWatch()
-			cancelBrowserLifetime()
+			// Closing comes first: an unfinished lifetime is what tells the
+			// tab that its look ended normally and the page can be kept.
 			automation.Close()
+			cancelBrowserLifetime()
 		}
 	}()
 	worker := application.NewBookingWorker(application.BookingWorkerDependencies{

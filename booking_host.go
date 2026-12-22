@@ -28,6 +28,10 @@ type bookingAutomationHost struct {
 	tabs    map[*bookingTabAutomation]struct{}
 	winner  *bookingTabAutomation
 	closed  bool
+	// kept holds the seat pages that wait for their next look, at most
+	// keepLimit of them.
+	kept      []*keptSeatPage
+	keepLimit int
 
 	attemptMu  sync.Mutex
 	queryPacer bookingQueryPacer
@@ -41,11 +45,17 @@ type bookingTabAutomation struct {
 	mu       sync.Mutex
 	retained bool
 	closed   bool
+	// answered is set while the latest look on the tab read its seats.
+	answered bool
+	// release detaches the tab from its look. It reports false when the look
+	// was canceled first.
+	release func() bool
 }
 
 func newBookingAutomationHost(pool *booking.Pool, probe *embeddedProbe) *bookingAutomationHost {
 	return &bookingAutomationHost{
 		pool: pool, probe: probe, tabs: make(map[*bookingTabAutomation]struct{}),
+		keepLimit: keptSeatPages(),
 	}
 }
 
@@ -61,7 +71,7 @@ func (host *bookingAutomationHost) Open(ctx context.Context) (webui.Automation, 
 		if err != nil {
 			return nil, err
 		}
-		tab, err := parent.OpenTab(ctx)
+		tab, release, err := host.tabFor(ctx, parent)
 		if err != nil {
 			// Canceling one queued tab must not recycle the shared browser and
 			// interrupt other watchers (or a tab being handed off for payment).
@@ -70,7 +80,7 @@ func (host *bookingAutomationHost) Open(ctx context.Context) (webui.Automation, 
 			}
 			return nil, err
 		}
-		automation := &bookingTabAutomation{Adapter: tab, host: host, parent: parent}
+		automation := &bookingTabAutomation{Adapter: tab, host: host, parent: parent, release: release}
 		host.mu.Lock()
 		if host.closed || host.parent != parent || host.winner != nil {
 			host.mu.Unlock()
@@ -213,8 +223,13 @@ func (host *bookingAutomationHost) PreparePayment(
 		return nil, application.ErrSeatUnavailable
 	}
 	host.mu.Unlock()
+	// A page seats were pressed on is not used for another showtime.
+	automation.looked(errTabBusy)
 	reservation, err := automation.Adapter.PreparePayment(ctx, showtime, labels)
 	if err != nil {
+		if providerRefused(err) {
+			host.queryPacer.settle(ctx, err)
+		}
 		return nil, err
 	}
 	host.mu.Lock()
@@ -272,12 +287,26 @@ func (automation *bookingTabAutomation) Close() {
 	automation.closed = true
 	retained := automation.retained
 	automation.mu.Unlock()
-	automation.Adapter.Close()
 	automation.host.removeTab(automation)
+	if !automation.keep(context.Background()) {
+		automation.Adapter.Close()
+	}
 	if retained {
 		automation.host.releasePayment(automation.parent)
 	}
 }
+
+// discard closes the tab for good, whatever its latest look found.
+func (automation *bookingTabAutomation) discard() {
+	automation.looked(errTabDiscarded)
+	automation.Close()
+}
+
+// Reasons a tab is not kept although its latest look answered.
+var (
+	errTabDiscarded = errors.New("booking tab discarded")
+	errTabBusy      = errors.New("booking tab is in use")
+)
 
 func (host *bookingAutomationHost) closeLosers(winner *bookingTabAutomation) {
 	host.mu.Lock()
@@ -287,9 +316,11 @@ func (host *bookingAutomationHost) closeLosers(winner *bookingTabAutomation) {
 			losers = append(losers, tab)
 		}
 	}
+	dropped := host.dropSeatPages()
 	host.mu.Unlock()
+	closeSeatPages(dropped)
 	for _, tab := range losers {
-		tab.Close()
+		tab.discard()
 	}
 }
 
@@ -310,7 +341,9 @@ func (host *bookingAutomationHost) releasePayment(parent *browserfactory.WarmAut
 	}
 	host.parent = nil
 	host.winner = nil
+	dropped := host.dropSeatPages()
 	host.mu.Unlock()
+	closeSeatPages(dropped)
 	parent.Close()
 	logging.Info(context.Background(), "cgv.booking.host.released",
 		"event", "cgv.booking.host.released", "scenario", "booking_monitoring",
@@ -329,9 +362,11 @@ func (host *bookingAutomationHost) invalidate(parent *browserfactory.WarmAutomat
 	for tab := range host.tabs {
 		tabs = append(tabs, tab)
 	}
+	dropped := host.dropSeatPages()
 	host.mu.Unlock()
+	closeSeatPages(dropped)
 	for _, tab := range tabs {
-		tab.Close()
+		tab.discard()
 	}
 	parent.Close()
 }
@@ -356,9 +391,11 @@ func (host *bookingAutomationHost) Reset() {
 	for tab := range host.tabs {
 		tabs = append(tabs, tab)
 	}
+	dropped := host.dropSeatPages()
 	host.mu.Unlock()
+	closeSeatPages(dropped)
 	for _, tab := range tabs {
-		tab.Close()
+		tab.discard()
 	}
 	if parent != nil {
 		parent.Close()

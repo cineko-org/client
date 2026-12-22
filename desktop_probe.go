@@ -25,10 +25,16 @@ import (
 
 const (
 	localCatalogInterval = 6 * time.Hour
-	// Opening detection is a low-frequency schedule scan. Cancellation-seat
-	// watching has its own browser-tab loop and must never amplify this into a
-	// complete multi-date theater scan every second.
-	localScheduleInterval = 30 * time.Second
+	// The schedule scan is the first to see an opening or a freed seat: one
+	// request a date tells the free seats of all its showtimes. It is not to
+	// be amplified further by the booking tabs, which have a loop of their own.
+	localScheduleInterval = 15 * time.Second
+	// slowScheduleInterval replaces it for scheduleSlowdown after CGV refused
+	// or throttled the scanner.
+	slowScheduleInterval = 30 * time.Second
+	scheduleSlowdown     = time.Hour
+	// surveyEvery is the number of cycles from one survey to the next.
+	surveyEvery = 2
 	// localScheduleRest separates a late cycle from the next one; it is
 	// about the spacing between two requests inside a cycle.
 	localScheduleRest = 2 * time.Second
@@ -41,8 +47,8 @@ const (
 	// full every four visits.
 	surveyDatesPerCycle = 5
 	// surveyFreshness leaves out of the survey the dates a monitor read in
-	// the last two cycles; the monitor keeps reading them.
-	surveyFreshness = 2 * localScheduleInterval
+	// the last minute; the monitor keeps reading them.
+	surveyFreshness = time.Minute
 )
 
 type localScannerStore interface {
@@ -88,9 +94,13 @@ type embeddedProbe struct {
 	monitorScanCancel  context.CancelFunc
 	// openings records when each showtime is first listed. Nil records nothing.
 	openings *application.ShowtimeOpenings
-	// surveyTurn picks the surveyed theater of the next cycle. Only the
-	// scanner loop touches it.
-	surveyTurn int
+	// surveyTurn picks the surveyed theater of the next cycle that has one,
+	// and scheduleCycles counts the cycles. Only the scanner loop touches them.
+	surveyTurn     int
+	scheduleCycles int
+	// slowUntil ends the slower scan after a refusal. Only the scanner loop
+	// touches it.
+	slowUntil time.Time
 }
 
 func startEmbeddedProbe(
@@ -152,7 +162,7 @@ func (embedded *embeddedProbe) run(ctx context.Context) {
 	}()
 	catalogTimer := time.NewTimer(embedded.initialCatalogDelay(ctx))
 	defer catalogTimer.Stop()
-	scheduleTimer := time.NewTimer(localScheduleInterval)
+	scheduleTimer := time.NewTimer(embedded.scheduleInterval())
 	defer scheduleTimer.Stop()
 	for {
 		select {
@@ -176,7 +186,7 @@ func (embedded *embeddedProbe) run(ctx context.Context) {
 		case <-scheduleTimer.C:
 			started := time.Now()
 			embedded.captureActiveSchedules(ctx)
-			resetTimer(scheduleTimer, nextScheduleCycleDelay(time.Since(started)))
+			resetTimer(scheduleTimer, nextScheduleCycleDelay(embedded.scheduleInterval(), time.Since(started)))
 		case theaterID := <-embedded.store.ScheduleRequests():
 			embedded.captureTheaterSchedules(ctx, theaterID)
 		case auditoriumID := <-embedded.store.SeatMapRequests():
@@ -185,16 +195,35 @@ func (embedded *embeddedProbe) run(ctx context.Context) {
 	}
 }
 
+func (embedded *embeddedProbe) scheduleInterval() time.Duration {
+	if time.Now().Before(embedded.slowUntil) {
+		return slowScheduleInterval
+	}
+	return localScheduleInterval
+}
+
+// slowDownAfter lowers the scan rate once CGV refuses or throttles the
+// scanner. The probe does not export its error for a refusal.
+func (embedded *embeddedProbe) slowDownAfter(ctx context.Context, err error) {
+	if !errors.Is(err, probe.ErrProviderThrottled) && !strings.Contains(err.Error(), "CGV blocked the current network identity") {
+		return
+	}
+	embedded.slowUntil = time.Now().Add(scheduleSlowdown)
+	logging.WarnUnexpected(ctx, "scanner.schedule.slowed", "schedule_collection", "capture_schedule_cycle",
+		"CGV answers the schedule scan", "the scan runs at half its rate for a while",
+		"until", embedded.slowUntil, "interval_ms", slowScheduleInterval.Milliseconds(), "error", err.Error())
+}
+
 // Keep the start-to-start target without replaying missed cycles after slow
 // responses, catalog work, machine sleep, or a provider cooldown. A cycle
 // that ran long is followed by one cycle after a short rest, not by a full
 // interval, so running two seconds late does not leave the dates unchecked
 // for a minute.
-func nextScheduleCycleDelay(elapsed time.Duration) time.Duration {
+func nextScheduleCycleDelay(interval, elapsed time.Duration) time.Duration {
 	if elapsed < 0 {
-		return localScheduleInterval
+		return interval
 	}
-	return max(localScheduleInterval-elapsed, localScheduleRest)
+	return max(interval-elapsed, localScheduleRest)
 }
 
 func (embedded *embeddedProbe) initialCatalogDelay(ctx context.Context) time.Duration {
@@ -393,10 +422,12 @@ func (embedded *embeddedProbe) captureActiveSchedules(ctx context.Context) {
 	embedded.captureScheduleTargets(ctx, targets, embedded.nextSurveyTheater())
 }
 
-// nextSurveyTheater takes the surveyed theaters in turn, one per cycle, and
-// returns "" when none is chosen.
+// nextSurveyTheater takes the surveyed theaters in turn, one every surveyEvery
+// cycles, and returns "" for the cycles between and when none is chosen.
 func (embedded *embeddedProbe) nextSurveyTheater() string {
-	if embedded.openings == nil {
+	turn := embedded.scheduleCycles%surveyEvery == 0
+	embedded.scheduleCycles++
+	if embedded.openings == nil || !turn {
 		return ""
 	}
 	theaters := embedded.openings.SurveyTheaters()
@@ -412,9 +443,9 @@ func (embedded *embeddedProbe) nextSurveyTheater() string {
 // captureScheduleTargets reads the monitored dates of every target theater
 // and then, when survey is set, a few of that theater's dates for the
 // opening statistics. The survey shares the cycle window but not the
-// 30-second target of the monitored dates.
+// target of the monitored dates.
 func (embedded *embeddedProbe) captureScheduleTargets(ctx context.Context, targets map[string]*scheduleScanTarget, survey string) {
-	started := time.Now()
+	started, interval := time.Now(), embedded.scheduleInterval()
 	theaterIDs := make([]string, 0, len(targets))
 	for theaterID := range targets {
 		theaterIDs = append(theaterIDs, theaterID)
@@ -434,31 +465,31 @@ func (embedded *embeddedProbe) captureScheduleTargets(ctx context.Context, targe
 			weekdays = append(weekdays, weekday)
 		}
 		sort.Slice(weekdays, func(i, j int) bool { return weekdays[i] < weekdays[j] })
-		cycle := &probe.ScheduleCycle{Window: localScheduleInterval / time.Duration(jobs), MovieNo: singleScheduleMovie(target.movies)}
+		cycle := &probe.ScheduleCycle{Window: interval / time.Duration(jobs), MovieNo: singleScheduleMovie(target.movies)}
 		embedded.captureTheaterSchedulesFor(ctx, theaterID, weekdays, cycle)
 	}
 	if ctx.Err() != nil {
 		return
 	}
-	embedded.noteScheduleCycle(ctx, time.Since(started), len(targets))
+	embedded.noteScheduleCycle(ctx, interval, time.Since(started), len(targets))
 	if survey == "" {
 		return
 	}
 	embedded.captureTheaterSchedulesFor(ctx, survey, nil, &probe.ScheduleCycle{
-		Window: localScheduleInterval / time.Duration(jobs),
+		Window: interval / time.Duration(jobs),
 		SelectDates: func(listed []string) []string {
 			return embedded.openings.StalestDates(survey, listed, surveyDatesPerCycle, time.Now().Add(-surveyFreshness))
 		},
 	})
 }
 
-// noteScheduleCycle reports cycles that miss the 30-second target. A cycle
+// noteScheduleCycle reports cycles that take longer than the interval. A cycle
 // that has to open the theater page first, as the one after a start does,
 // runs a little long and the next one follows without a lost interval, so a
 // single late cycle is only recorded. Late cycles in a row mean the target is
 // not being met and are reported once until a cycle is on time again.
-func (embedded *embeddedProbe) noteScheduleCycle(ctx context.Context, elapsed time.Duration, theaterCount int) {
-	if elapsed <= localScheduleInterval {
+func (embedded *embeddedProbe) noteScheduleCycle(ctx context.Context, interval, elapsed time.Duration, theaterCount int) {
+	if elapsed <= interval {
 		if embedded.lateScheduleCycles >= lateScheduleCyclesBeforeWarning {
 			logging.Info(ctx, "scanner.schedule.cycle.recovered", "event", "scanner.schedule.cycle.recovered",
 				"scenario", "schedule_collection", "operation", "capture_schedule_cycle", "outcome", "on_time",
@@ -470,7 +501,7 @@ func (embedded *embeddedProbe) noteScheduleCycle(ctx context.Context, elapsed ti
 	embedded.lateScheduleCycles++
 	if embedded.lateScheduleCycles == lateScheduleCyclesBeforeWarning {
 		logging.WarnUnexpected(ctx, "scanner.schedule.cycle.overdue", "schedule_collection", "capture_schedule_cycle",
-			"all target dates checked within 30 seconds", "consecutive cycles exceeded the target duration",
+			fmt.Sprintf("all target dates checked within %s", interval), "consecutive cycles exceeded the target duration",
 			"duration_ms", elapsed.Milliseconds(), "theater_count", theaterCount, "late_cycles", embedded.lateScheduleCycles)
 		return
 	}
@@ -585,6 +616,9 @@ func (embedded *embeddedProbe) captureTheaterSchedulesFor(ctx context.Context, t
 		}
 		return embedded.publishScheduleCaptures(scanContext, theater, scan, captures)
 	})
+	if err != nil {
+		embedded.slowDownAfter(ctx, err)
+	}
 	if err != nil && !errors.Is(err, context.Canceled) && !errors.Is(err, probe.ErrProviderThrottled) {
 		embedded.logFailure(ctx, "schedule", err)
 	}

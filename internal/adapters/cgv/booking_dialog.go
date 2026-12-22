@@ -260,7 +260,8 @@ func classifyBookingDialog(dialog bookingDialog) bookingDialogAction {
 	switch {
 	case strings.Contains(text, "CGV 회원 로그인이 필요한 서비스") || strings.Contains(text, "로그인이 필요"):
 		return bookingDialogAction{Kind: "authentication", Err: ErrAuthenticationRequired}
-	case strings.Contains(strings.ToLower(text), "captcha") || strings.Contains(text, "자동입력 방지"):
+	case strings.Contains(strings.ToLower(text), "captcha") || strings.Contains(text, "자동입력 방지"),
+		strings.Contains(text, "보안 인증"), strings.Contains(text, "보안 확인"):
 		return bookingDialogAction{Kind: "captcha", Err: ErrCaptchaRequired}
 	case hasButton("비회원 예매"):
 		return bookingDialogAction{Kind: "non-member-booking", Button: "비회원 예매"}

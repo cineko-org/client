@@ -12,11 +12,11 @@ import (
 
 func TestScheduleCycleDoesNotReplayMissedTicks(t *testing.T) {
 	for _, test := range []struct{ elapsed, want time.Duration }{
-		{0, 30 * time.Second}, {24 * time.Second, 6 * time.Second},
-		{29 * time.Second, 2 * time.Second}, {30 * time.Second, 2 * time.Second},
-		{time.Hour, 2 * time.Second}, {-time.Second, 30 * time.Second},
+		{0, 15 * time.Second}, {9 * time.Second, 6 * time.Second},
+		{14 * time.Second, 2 * time.Second}, {15 * time.Second, 2 * time.Second},
+		{time.Hour, 2 * time.Second}, {-time.Second, 15 * time.Second},
 	} {
-		if got := nextScheduleCycleDelay(test.elapsed); got != test.want {
+		if got := nextScheduleCycleDelay(localScheduleInterval, test.elapsed); got != test.want {
 			t.Fatalf("elapsed %v: got %v, want %v", test.elapsed, got, test.want)
 		}
 	}
@@ -28,8 +28,8 @@ func TestScheduleCycleWarnsOnlyWhenLateCyclesRepeat(t *testing.T) {
 	defer restore()
 	embedded := &embeddedProbe{}
 	late, onTime := localScheduleInterval+time.Second, localScheduleInterval
-	embedded.noteScheduleCycle(context.Background(), late, 1)
-	embedded.noteScheduleCycle(context.Background(), onTime, 1)
+	embedded.noteScheduleCycle(context.Background(), localScheduleInterval, late, 1)
+	embedded.noteScheduleCycle(context.Background(), localScheduleInterval, onTime, 1)
 	if strings.Contains(output.String(), `"level":"WARN"`) || strings.Count(output.String(), `"msg":"scanner.schedule.cycle.late"`) != 1 {
 		t.Fatalf("one late cycle is recorded, not warned about: %s", output.String())
 	}
@@ -37,12 +37,12 @@ func TestScheduleCycleWarnsOnlyWhenLateCyclesRepeat(t *testing.T) {
 		t.Fatalf("nothing to recover from after one late cycle: %s", output.String())
 	}
 	for range 4 {
-		embedded.noteScheduleCycle(context.Background(), late, 2)
+		embedded.noteScheduleCycle(context.Background(), localScheduleInterval, late, 2)
 	}
 	if strings.Count(output.String(), `"level":"WARN"`) != 1 || !strings.Contains(output.String(), `"late_cycles":2`) {
 		t.Fatalf("repeated late cycles must be reported once: %s", output.String())
 	}
-	embedded.noteScheduleCycle(context.Background(), onTime, 2)
+	embedded.noteScheduleCycle(context.Background(), localScheduleInterval, onTime, 2)
 	if strings.Count(output.String(), `"msg":"scanner.schedule.cycle.recovered"`) != 1 || embedded.lateScheduleCycles != 0 {
 		t.Fatalf("recovery not recorded: %s", output.String())
 	}

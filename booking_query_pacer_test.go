@@ -75,7 +75,7 @@ func TestCanceledQueryDoesNotConsumeFutureSlot(t *testing.T) {
 }
 
 func TestSharedCinemaFailureStopsOtherShowtimeQueries(t *testing.T) {
-	for _, cause := range []error{cgv.ErrUIContractChanged, cgv.ErrAuthenticationRequired, cgv.ErrCaptchaRequired} {
+	for _, cause := range []error{cgv.ErrUIContractChanged, cgv.ErrAuthenticationRequired, cgv.ErrCaptchaRequired, cgv.ErrProviderAccessBlocked} {
 		t.Run(cause.Error(), func(t *testing.T) {
 			// Compare query invocations only: the previous gate paced starts
 			// but did not share failures between different showtime tabs.
@@ -110,8 +110,12 @@ func TestSharedCinemaFailureStopsOtherShowtimeQueries(t *testing.T) {
 			if err := pacer.run(t.Context(), func() error { calls.Add(1); return cause }); !errors.Is(err, cause) {
 				t.Fatal(err)
 			}
-			if calls.Load() != 2 || time.Until(pacer.paused.after) < 59*time.Second {
-				t.Fatal("shared retry did not back off to 60 seconds")
+			want := time.Minute
+			if providerRefused(cause) {
+				want = 2 * bookingRefusedPause
+			}
+			if remaining := time.Until(pacer.paused.after); calls.Load() != 2 || remaining < want-time.Second || remaining > want {
+				t.Fatalf("shared retry waits %s after the second failure, want %s", remaining, want)
 			}
 			pacer.paused.after = time.Now().Add(-time.Second)
 			pacer.next = time.Now().Add(-time.Second)

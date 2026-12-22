@@ -160,7 +160,7 @@ export function OpeningStatsView({ report, loading, error, theaters, presetAudit
       <Group justify="space-between" align="flex-start" wrap="wrap" gap="sm">
         <Text size="sm" c="dimmed" maw={720}>
           새 회차가 처음 보인 시각과 그 직전 확인 시각을 모아, 극장의 관마다 예매가 보통 언제 열리는지 보여 줍니다. 수집 극장은 모든 날짜를 몇 분 간격으로,
-          감시 중인 날짜는 30초 간격으로 읽고, 열린 시각을 15분 안으로 좁힐 수 있는 오픈만 셉니다.{since ? ` 기록 시작: ${since}.` : ''}
+          감시 중인 날짜는 15~30초 간격으로 읽고, 열린 시각을 15분 안으로 좁힐 수 있는 오픈만 셉니다.{since ? ` 기록 시작: ${since}.` : ''}
         </Text>
         <SecondaryButton size="xs" onClick={onReload} loading={loading}>새로고침</SecondaryButton>
       </Group>

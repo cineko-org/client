@@ -48,6 +48,28 @@ func (worker *desktopMonitorWorker) freedSeats(target *localMonitorTarget) int {
 	return 0
 }
 
+// restoreFreedSeats gives a showtime its freed seats back after a look that
+// broke before it read them, so that it keeps its place in front.
+func (worker *desktopMonitorWorker) restoreFreedSeats(target *localMonitorTarget, freed int, grewAt time.Time) {
+	key := localMonitorTargetKey(target)
+	if freed <= 0 || key == "" {
+		return
+	}
+	if worker.freeSeats == nil {
+		worker.freeSeats = make(map[string]*freeSeatTrend)
+	}
+	trend := worker.freeSeats[key]
+	if trend == nil {
+		seats := int(target.showtime.GetAvailableSeats())
+		trend = &freeSeatTrend{lowest: seats, latest: seats}
+		worker.freeSeats[key] = trend
+	}
+	trend.lowest = max(min(trend.lowest, trend.latest-freed), 0)
+	if trend.grewAt.IsZero() {
+		trend.grewAt = grewAt
+	}
+}
+
 // mostFreedSeats returns the candidate to open for its freed seats, or -1
 // when none has any. A showtime that freed enough seats for the whole party
 // goes first, and among equals the latest one, because freed seats are taken

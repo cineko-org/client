@@ -62,6 +62,7 @@ func (adapter *Adapter) OpenSeatSelection(
 		"event", "cgv.seat_selection.open.completed", "scenario", "seat_selection",
 		"operation", "open_seat_selection", "outcome", "succeeded",
 		"showtime_id", showtime.ID, "auditorium_id", showtime.AuditoriumID,
+		"seat_path", adapter.seatPath,
 		"seat_count", len(selection.snapshot.Seats), "available_count", availableLiveSeatCount(selection.live))
 	return liveSeatObservationProto(snapshot, showtime.ID, selection.live), nil
 }
@@ -99,10 +100,13 @@ func (adapter *Adapter) refreshSeatSelectionLocked(
 	if adapter.selectedRegion != showtime.TheaterRegion || adapter.selectedTheater != showtime.TheaterName {
 		return nil, fmt.Errorf("%w: active theater does not match the seat task", ErrUIContractChanged)
 	}
-	if err := adapter.verifySeatPageShowtime(showtime); err != nil {
+	if adapter.seatPage == nil || adapter.seatPage.showtime.SourceKey != showtime.SourceKey {
+		return nil, fmt.Errorf("%w: the seat page is not open for the seat task", ErrUIContractChanged)
+	}
+	if err := adapter.verifySeatPageShowtime(adapter.seatPage.showtime); err != nil {
 		return nil, err
 	}
-	snapshot, err := adapter.refreshSeatSnapshot(ctx, showtime.AuditoriumID)
+	snapshot, err := adapter.refreshSeatSnapshot(ctx, adapter.seatPage.showtime)
 	if err != nil {
 		if !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
 			logging.ErrorUnexpected(ctx, "cgv.seat_selection.refresh.failed", "seat_selection", "refresh_seat_selection",
@@ -111,7 +115,7 @@ func (adapter *Adapter) refreshSeatSelectionLocked(
 		}
 		return nil, err
 	}
-	raw, err := adapter.validatedSeatNodes(snapshot)
+	live, err := adapter.selectableSeats(snapshot)
 	if err != nil {
 		return nil, err
 	}
@@ -121,7 +125,7 @@ func (adapter *Adapter) refreshSeatSelectionLocked(
 		"operation", "refresh_seat_selection", "outcome", "succeeded",
 		"showtime_id", showtime.ID, "auditorium_id", showtime.AuditoriumID,
 		"seat_count", len(snapshot.Seats), "available_count", availableLiveSeatCount(snapshot.Live))
-	return liveSeatObservationProto(protoSnapshot, showtime.ID, intersectAvailability(snapshot.Live, raw, adapter.partySize)), nil
+	return liveSeatObservationProto(protoSnapshot, showtime.ID, live), nil
 }
 
 func availableLiveSeatCount(seats []domain.LiveSeat) int {
@@ -154,9 +158,8 @@ func seatAvailabilityTaskDomain(task *observationpb.SeatAvailabilityTask) (domai
 }
 
 type seatSelection struct {
-	live         []domain.LiveSeat
-	snapshot     parsedSeatSnapshot
-	domSeatCount int
+	live     []domain.LiveSeat
+	snapshot parsedSeatSnapshot
 }
 
 func (adapter *Adapter) openSeats(
@@ -169,8 +172,7 @@ func (adapter *Adapter) openSeats(
 	selection, err := adapter.openSeatsLocked(ctx, showtime, seatCount)
 	if err != nil {
 		adapter.recordUIEvidence(ctx, "open_seat_selection", err)
-	} else {
-		adapter.logSeatPageControlsOnce(ctx)
+		adapter.seatPage = nil
 	}
 	return selection, err
 }
@@ -186,28 +188,103 @@ func (adapter *Adapter) openSeatsLocked(
 	if showtime.TheaterRegion == "" || showtime.TheaterName == "" {
 		return seatSelection{}, fmt.Errorf("%w: theater context is unavailable", ErrUIContractChanged)
 	}
-	selectedShowtime, err := adapter.openShowtime(showtime)
-	if err != nil {
-		return seatSelection{}, err
-	}
-	snapshot, err := adapter.refreshSeatSnapshot(ctx, showtime.AuditoriumID)
-	if err != nil {
-		return seatSelection{}, err
-	}
-	if err := adapter.configureSeatSelection(selectedShowtime, seatCount); err != nil {
-		return seatSelection{}, err
-	}
-	raw, err := adapter.validatedSeatNodes(snapshot)
-	if err != nil {
-		return seatSelection{}, err
-	}
 	adapter.partySize = seatCount
-	return seatSelection{
-		live: intersectAvailability(snapshot.Live, raw, seatCount), snapshot: snapshot, domSeatCount: len(raw),
-	}, nil
+	snapshot, err := adapter.seatsOf(ctx, showtime)
+	if err != nil {
+		return seatSelection{}, err
+	}
+	adapter.seatCount = len(snapshot.Seats)
+	live, err := adapter.selectableSeats(snapshot)
+	if err != nil {
+		return seatSelection{}, err
+	}
+	return seatSelection{live: live, snapshot: snapshot}, nil
 }
 
-func (adapter *Adapter) openShowtime(showtime domain.Showtime) (domain.Showtime, error) {
+// Ways a look reached the seats of its showtime, fastest first.
+const (
+	seatPathSamePage = "same_page"
+	seatPathSameSite = "same_site"
+	seatPathNewLoad  = "new_load"
+)
+
+// seatsOf reads the seats of a showtime by the shortest way the tab allows: a
+// press on the open seat page, another date through the cinema page behind it,
+// or loading the site. The first two take two to about 25 requests, a load
+// more than a hundred, and CGV has refused the site after hours of loads.
+func (adapter *Adapter) seatsOf(ctx context.Context, showtime domain.Showtime) (parsedSeatSnapshot, error) {
+	open := adapter.seatPage
+	if open != nil && open.showtime.TheaterRegion == showtime.TheaterRegion && open.showtime.TheaterName == showtime.TheaterName {
+		started := time.Now()
+		shown, listed := adapter.listedOnSeatPage(showtime)
+		var snapshot parsedSeatSnapshot
+		var err error
+		if listed {
+			adapter.seatPath = seatPathSamePage
+			snapshot, err = adapter.changeSeatPage(ctx, shown)
+		} else {
+			adapter.seatPath = seatPathSameSite
+			snapshot, err = adapter.openSeatPage(ctx, showtime, true)
+		}
+		if err == nil || !seatPageLost(err) {
+			return snapshot, err
+		}
+		logging.Info(ctx, "cgv.seat_page.reopened",
+			"event", "cgv.seat_page.reopened", "scenario", "seat_selection",
+			"operation", "reuse_seat_page", "outcome", "site_loaded_again",
+			"showtime_id", showtime.ID, "seat_path", adapter.seatPath,
+			"page_age_ms", time.Since(open.openedAt).Milliseconds(),
+			"duration_ms", browserDurationMs(started), "error", err.Error())
+	}
+	adapter.seatPath = seatPathNewLoad
+	return adapter.openSeatPage(ctx, showtime, false)
+}
+
+// openSeatPage opens the showtime's seat page through the cinema page and
+// returns its seats. siteLoaded goes back to the cinema page of the site the
+// tab already shows instead of loading it.
+func (adapter *Adapter) openSeatPage(ctx context.Context, showtime domain.Showtime, siteLoaded bool) (parsedSeatSnapshot, error) {
+	openedAt := time.Now()
+	if siteLoaded {
+		// The age is that of the loaded site: its memory grows with use.
+		openedAt = adapter.seatPage.openedAt
+	}
+	adapter.seatPage = nil
+	adapter.forgetSeatResponses()
+	shown, err := adapter.openShowtime(showtime, siteLoaded)
+	if err != nil {
+		return parsedSeatSnapshot{}, err
+	}
+	shown = displayedShowtime(shown, showtime)
+	adapter.seatPage = &seatPage{showtime: shown, openedAt: openedAt}
+	// The page asks for its seats while it opens. Only when that answer does
+	// not come is it asked for again.
+	snapshot, err := adapter.awaitSeatSnapshot(ctx, shown, firstSeatResponseTimeout)
+	if errors.Is(err, errSeatResponseMissing) {
+		return adapter.refreshSeatSnapshot(ctx, shown)
+	}
+	return snapshot, err
+}
+
+// selectableSeats narrows the seat data to the seats the party can choose.
+// From firstPressPartySize on, the page's disabled seats say nothing about
+// that, so the data alone decides and the page is not read: the party size is
+// chosen only when there are seats to press. Smaller parties need the page.
+func (adapter *Adapter) selectableSeats(snapshot parsedSeatSnapshot) ([]domain.LiveSeat, error) {
+	if adapter.partySize >= firstPressPartySize {
+		return snapshot.Live, nil
+	}
+	if err := adapter.configureSeatSelection(adapter.seatPage.showtime, adapter.partySize); err != nil {
+		return nil, err
+	}
+	raw, err := adapter.validatedSeatNodes(len(snapshot.Seats))
+	if err != nil {
+		return nil, err
+	}
+	return intersectAvailability(snapshot.Live, raw, adapter.partySize), nil
+}
+
+func (adapter *Adapter) openShowtime(showtime domain.Showtime, siteLoaded bool) (domain.Showtime, error) {
 	region := showtime.TheaterRegion
 	if region == "" {
 		region = adapter.selectedRegion
@@ -215,7 +292,11 @@ func (adapter *Adapter) openShowtime(showtime domain.Showtime) (domain.Showtime,
 	if region == "" {
 		return domain.Showtime{}, fmt.Errorf("%w: theater region is unavailable", ErrUIContractChanged)
 	}
-	if err := adapter.selectCinemaTheater(region, showtime.TheaterName); err != nil {
+	if siteLoaded {
+		if err := adapter.returnToCinema(showtime.TheaterName); err != nil {
+			return domain.Showtime{}, err
+		}
+	} else if err := adapter.selectCinemaTheater(region, showtime.TheaterName); err != nil {
 		return domain.Showtime{}, err
 	}
 	if err := adapter.selectDate(showtime.Date); err != nil {
@@ -407,7 +488,7 @@ func (adapter *Adapter) configureSeatSelection(showtime domain.Showtime, seatCou
 // provider snapshot. CGV draws several hundred buttons after the party size
 // is chosen, which takes longer than a fixed pause on a slow or busy host, so
 // an incomplete map is read again until seatRenderTimeout.
-func (adapter *Adapter) validatedSeatNodes(snapshot parsedSeatSnapshot) ([]rawSeat, error) {
+func (adapter *Adapter) validatedSeatNodes(seatCount int) ([]rawSeat, error) {
 	deadline := time.Now().Add(seatRenderTimeout)
 	var raw []rawSeat
 	for {
@@ -415,7 +496,7 @@ func (adapter *Adapter) validatedSeatNodes(snapshot parsedSeatSnapshot) ([]rawSe
 		if raw, err = adapter.extractSeatNodes(); err != nil {
 			return nil, err
 		}
-		if len(raw) == len(snapshot.Seats) && len(raw) > 0 || !time.Now().Before(deadline) {
+		if len(raw) == seatCount && len(raw) > 0 || !time.Now().Before(deadline) {
 			break
 		}
 		if err := adapter.wait(showtimePollInterval); err != nil {
@@ -425,34 +506,21 @@ func (adapter *Adapter) validatedSeatNodes(snapshot parsedSeatSnapshot) ([]rawSe
 	if len(raw) == 0 {
 		return nil, fmt.Errorf("%w: no seat nodes found (%s)", ErrUIContractChanged, adapter.seatNodeDiagnosis())
 	}
-	if len(raw) != len(snapshot.Seats) {
+	if len(raw) != seatCount {
 		return nil, fmt.Errorf(
 			"%w: DOM has %d seats but refreshed snapshot has %d",
-			ErrUIContractChanged, len(raw), len(snapshot.Seats),
+			ErrUIContractChanged, len(raw), seatCount,
 		)
 	}
 	return raw, nil
 }
 
-func (adapter *Adapter) refreshSeatSnapshot(
-	ctx context.Context,
-	auditoriumID string,
-) (parsedSeatSnapshot, error) {
-	for {
-		select {
-		case <-adapter.seatResponses:
-		default:
-			goto drained
-		}
-	}
-
-drained:
-	captchaVisible, err := adapter.captchaVisible()
-	if err != nil {
+// refreshSeatSnapshot presses the seat page's Refresh button and returns the
+// seats CGV sends for the showtime the page shows.
+func (adapter *Adapter) refreshSeatSnapshot(ctx context.Context, showtime domain.Showtime) (parsedSeatSnapshot, error) {
+	adapter.forgetSeatResponses()
+	if err := adapter.refuseCaptcha(); err != nil {
 		return parsedSeatSnapshot{}, err
-	}
-	if captchaVisible {
-		return parsedSeatSnapshot{}, ErrCaptchaRequired
 	}
 	clicked, err := adapter.clickRefresh()
 	if err != nil {
@@ -461,26 +529,13 @@ drained:
 	if !clicked {
 		return parsedSeatSnapshot{}, fmt.Errorf("%w: seat Refresh button not found", ErrUIContractChanged)
 	}
-	timer := time.NewTimer(8 * time.Second)
-	defer timer.Stop()
-	select {
-	case <-ctx.Done():
-		return parsedSeatSnapshot{}, ctx.Err()
-	case <-timer.C:
-		captchaVisible, captchaErr := adapter.captchaVisible()
-		if captchaErr != nil {
-			return parsedSeatSnapshot{}, captchaErr
+	snapshot, err := adapter.awaitSeatSnapshot(ctx, showtime, seatResponseTimeout)
+	if errors.Is(err, errSeatResponseMissing) {
+		if captcha := adapter.refuseCaptcha(); captcha != nil {
+			return parsedSeatSnapshot{}, captcha
 		}
-		if captchaVisible {
-			return parsedSeatSnapshot{}, ErrCaptchaRequired
-		}
-		return parsedSeatSnapshot{}, errors.New("timed out waiting for refreshed CGV seat data")
-	case response := <-adapter.seatResponses:
-		if response.err != nil {
-			return parsedSeatSnapshot{}, fmt.Errorf("read refreshed CGV seat data: %w", response.err)
-		}
-		return parseSeatSnapshot(response.body, auditoriumID, time.Now())
 	}
+	return snapshot, err
 }
 
 func (adapter *Adapter) clickRefresh() (bool, error) {
@@ -619,7 +674,8 @@ func (adapter *Adapter) selectPartySize(count int) error {
 			}
 		}
 		if (!button) return false;
-		button.click();
+		// Pressing the chosen size again could take it back.
+		if (button.getAttribute('aria-pressed') !== 'true') button.click();
 		return true;
 	})()`, count)
 	var selected bool
