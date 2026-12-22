@@ -22,6 +22,6 @@ refuse grep -Fq 'github.com/wailsapp/wails' go.mod
 refuse grep -Fq 'replace github.com/cineko-org/contracts/v3' go.mod
 refuse grep -Fq 'replace github.com/cineko-org/probe/v2' go.mod
 grep -Fq 'github.com/cineko-org/contracts/v3 v3.8.0' go.mod
-grep -Fq 'github.com/cineko-org/probe/v2 v2.9.0' go.mod
+grep -Fq 'github.com/cineko-org/probe/v2 v2.9.1' go.mod
 
 printf 'Client-only behavior boundary checks passed\n'
