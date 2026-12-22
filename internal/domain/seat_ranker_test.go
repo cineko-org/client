@@ -252,6 +252,72 @@ func TestSeatRankerPutsGroupsThatStrandASeatLast(t *testing.T) {
 	}
 }
 
+func TestSeatRankerPutsGroupsCGVsPairsCannotFormLast(t *testing.T) {
+	t.Parallel()
+	for name, test := range map[string]struct {
+		row   string
+		count int
+		last  []string
+	}{
+		"a pair in a run of eight":  {"--------", 2, []string{"A2A3", "A4A5", "A6A7"}},
+		"a pair in a run of seven":  {"-------", 2, []string{"A2A3", "A5A6"}},
+		"a pair in a run of three":  {"---", 2, nil},
+		"four in a run of eight":    {"--------", 4, []string{"A2A3A4A5", "A4A5A6A7"}},
+		"four in a run of six":      {"x------x", 4, []string{"A3A4A5A6"}},
+		"three in a run of six":     {"------", 3, []string{"A2A3A4", "A3A4A5"}},
+		"pairs counted in each run": {"----x----", 2, []string{"A2A3", "A7A8"}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			seatMap, live := seatRow(test.row)
+			groups, err := (SeatRanker{}).Rank(seatMap, live, test.count, SeatPreference{Adjacency: SeatAdjacencyRequired})
+			if err != nil {
+				t.Fatal(err)
+			}
+			var last []string
+			for index, group := range groups {
+				if group.LikelyRefused() {
+					last = append(last, groupLabels(group))
+				} else if len(last) > 0 {
+					t.Errorf("group %d, %s, ranks behind %v", index, groupLabels(group), last)
+				}
+			}
+			slices.Sort(last)
+			if !slices.Equal(last, test.last) {
+				t.Errorf("last groups = %v, want %v", last, test.last)
+			}
+		})
+	}
+}
+
+func TestSeatGroupsTouchWhenTheyShareASeatOrLieSideBySide(t *testing.T) {
+	t.Parallel()
+	group := func(row string, first, last int) SeatGroup {
+		var seats []Seat
+		for number := first; number <= last; number++ {
+			seats = append(seats, Seat{Row: row, Number: number})
+		}
+		return SeatGroup{Seats: seats}
+	}
+	taken := group("J", 10, 12)
+	for _, test := range []struct {
+		other SeatGroup
+		want  bool
+		share bool
+	}{
+		{group("J", 10, 12), true, true}, {group("J", 12, 14), true, true},
+		{group("J", 13, 15), true, false}, {group("J", 7, 9), true, false},
+		{group("J", 14, 16), false, false}, {group("J", 6, 8), false, false}, {group("K", 10, 12), false, false},
+	} {
+		if got := taken.Overlaps(test.other); got != test.share || test.other.Overlaps(taken) != got {
+			t.Errorf("Overlaps(%+v) = %t, want %t both ways", test.other.Seats, got, test.share)
+		}
+		if got := taken.Touches(test.other); got != test.want || test.other.Touches(taken) != got {
+			t.Errorf("Touches(%+v) = %t, want %t both ways", test.other.Seats, got, test.want)
+		}
+	}
+}
+
 func TestFreeChosenSeatsCountsSeatsAndTheLongestRun(t *testing.T) {
 	seatMap := SeatMap{Seats: []Seat{
 		{Label: "J9", Row: "J", Number: 9}, {Label: "J7", Row: "J", Number: 7}, {Label: "J8", Row: "J", Number: 8, RightAisle: true},

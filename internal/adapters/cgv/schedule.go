@@ -317,24 +317,20 @@ func (adapter *Adapter) selectDate(isoDate string) error {
 	if err != nil {
 		return err
 	}
-	// The strip is rendered by CGV's SPA after the theater is chosen, so an
-	// empty first read is retried before the date is declared missing.
+	// The strip is rendered by CGV's SPA after the theater is chosen. A first
+	// read can meet it empty, without the date or with the date disabled, so
+	// only the deadline decides that the date is not offered.
 	deadline := time.Now().Add(showtimeRenderTimeout)
 	for {
 		state, err := adapter.clickDateStripButton(target, time.Now().In(domain.KoreaLocation))
 		if err != nil {
 			return err
 		}
-		switch {
-		case state.clicked:
+		if state.clicked {
 			return adapter.wait(500 * time.Millisecond)
-		case state.disabled:
-			return fmt.Errorf("%w: CGV lists %s without a bookable schedule", ErrShowtimeClosed, isoDate)
-		case state.dates > 0 || !time.Now().Before(deadline):
-			if state.dates > 0 {
-				return fmt.Errorf("%w: %s is outside the dates CGV offers", ErrShowtimeClosed, isoDate)
-			}
-			return fmt.Errorf("%w: target date %s is not selectable", ErrUIContractChanged, isoDate)
+		}
+		if !time.Now().Before(deadline) {
+			return state.missingDate(isoDate)
 		}
 		if err := adapter.wait(showtimePollInterval); err != nil {
 			return err
@@ -347,6 +343,18 @@ type dateStripState struct {
 	dates    int
 	clicked  bool
 	disabled bool
+}
+
+// missingDate says why the date could not be chosen.
+func (state dateStripState) missingDate(isoDate string) error {
+	switch {
+	case state.disabled:
+		return fmt.Errorf("%w: CGV lists %s without a bookable schedule", ErrShowtimeClosed, isoDate)
+	case state.dates > 0:
+		return fmt.Errorf("%w: %s is outside the dates CGV offers", ErrShowtimeClosed, isoDate)
+	default:
+		return fmt.Errorf("%w: target date %s is not selectable", ErrUIContractChanged, isoDate)
+	}
 }
 
 func (adapter *Adapter) clickDateStripButton(target, now time.Time) (dateStripState, error) {

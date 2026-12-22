@@ -28,14 +28,26 @@ type fakeCGV struct {
 	// queue holds the cinema page back when it loads, and queuePress when a
 	// showtime is pressed on it, as CGV's waiting line does.
 	queue, queuePress time.Duration
+	// holds answers the hold requests in order; further ones are accepted.
+	holds []fakeHoldAnswer
+}
+
+// fakeHoldAnswer answers one hold request. seats, when set, is what the
+// showtime's seat requests are answered with from then on.
+type fakeHoldAnswer struct {
+	status  int
+	body    string
+	showing string
+	seats   fakeSeatAnswer
 }
 
 type fakeSeatAnswer struct {
 	status  int
 	headers map[string]string
 	delay   time.Duration
-	// free adds a free seat to A19.
-	free string
+	// free adds a free seat to A19, and taken is set once A19 is sold.
+	free  string
+	taken bool
 }
 
 const fakeCGVPage = `<!doctype html><meta charset="utf-8"><body><div id="root"></div><script>
@@ -65,21 +77,56 @@ const pickDate = async value => {
 	const answer = await fetch('/api/v1/booking/searchMovScnInfo?siteNo=0013&scnYmd=' + value);
 	cinema((await answer.json()).data);
 };
-const seats = async sequence => {
+// Like CGV's page, this one keeps the party size, the pressed seats and the
+// free seats apart and draws them on every change. New seats leave the party
+// size alone; a change of showtime, the refresh button and a refused hold
+// clear it. A second press on the chosen size takes it back.
+let shownSequence = '', party = 0, free = [], pressed = [], paid = false;
+const draw = () => {
 	const shown = date.slice(0, 4) + '-' + date.slice(4, 6) + '-' + date.slice(6);
-	const draw = free => { root.innerHTML = '<main>오디세이 용산아이파크몰 IMAX관 ' + shown +
-		Object.entries(clocks).filter(([key]) => key !== window.unlisted).map(([key, value]) => '<button aria-pressed="' + (key === sequence) +
+	root.innerHTML = '<main>오디세이 용산아이파크몰 IMAX관 ' + shown +
+		Object.entries(clocks).filter(([key]) => key !== window.unlisted).map(([key, value]) => '<button aria-pressed="' + (key === shownSequence) +
 			'" onclick="change(\'' + key + '\')">' + label(value[0]) + '~' + label(value[1]) + ' 3석/3석</button>').join('') +
-		'<button aria-label="새로고침" onclick="ask(\'' + sequence + '\')">R</button>' +
+		'<button aria-label="새로고침" onclick="clearChoice(); reload()">R</button>' +
 		'<div role="group" aria-label="일반">' + [1, 2, 3].map(count =>
-			'<button aria-pressed="false" onclick="this.setAttribute(\'aria-pressed\', \'true\'); offer()">' + count + '</button>').join('') + '</div>' +
-		['A19', 'A22', 'B1'].map(seat => '<button data-seatlocno="1" title="' + seat + '" disabled data-free="' + free.includes(seat) + '">s</button>').join('') + '</main>'; };
-	draw([]);
-	const free = await ask(sequence);
-	draw(free);
+			'<button aria-pressed="' + (count === party) + '" onclick="pickParty(' + count + ')">' + count + '</button>').join('') + '</div>' +
+		['A19', 'A22', 'B1'].map(seat => '<button data-seatlocno="1" aria-label="' + seat + '" class="' + (pressed.includes(seat) ? 'active' : '') +
+			'" onclick="pickSeat(\'' + seat + '\')"' + (party && free.includes(seat) ? '' : ' disabled') + '>s</button>').join('') +
+		'<button onclick="confirmSeats()"' + (party && pressed.length === party ? '' : ' disabled') + '>선택완료</button>' +
+		'<button>' + (paid ? '15,000' : '0') + '원 결제하기</button></main>'; };
+const clearChoice = () => { party = 0; pressed = []; draw(); };
+const reload = async () => { free = await ask(shownSequence); draw(); };
+const seats = async sequence => { shownSequence = sequence; free = []; clearChoice(); await reload(); };
+const pickParty = count => { window.partyPresses = (window.partyPresses || 0) + 1; party = party === count ? 0 : count; draw(); };
+const pickSeat = seat => {
+	pressed = pressed.includes(seat) ? pressed.filter(value => value !== seat) : pressed.concat(seat).slice(-party);
+	draw();
 };
-const offer = () => { window.partyPresses = (window.partyPresses || 0) + 1;
-	document.querySelectorAll('[data-free="true"]').forEach(seat => { seat.disabled = false; }); };
+const raiseAlert = (text, confirmed) => {
+	document.body.insertAdjacentHTML('beforeend', '<div role="dialog" aria-modal="true" class="cgv-modal modal-alert active"><p></p><button>확인</button></div>');
+	const alert = document.body.lastElementChild;
+	alert.firstElementChild.textContent = text;
+	alert.lastElementChild.onclick = () => { alert.remove(); confirmed(); };
+};
+// CGV asks for the price, then for the hold. A refused price query raises an
+// alert whose button clears the choice and reads the seats again. A refused
+// hold with a message does that by itself, together with the alert, a render
+// after the answer; one without a message changes nothing.
+const confirmSeats = async () => {
+	if (window.priceRefusal) {
+		const text = window.priceRefusal;
+		window.priceRefusal = '';
+		raiseAlert(text, () => { clearChoice(); reload(); });
+		return;
+	}
+	const answer = await (await fetch('/api/v1/content/seatTemp/seatTempPrmp', {method: 'POST'})).json();
+	if (answer.statusCode === 0) { paid = true; draw(); return; }
+	if (!answer.statusMessage) return;
+	await new Promise(done => setTimeout(done, 150));
+	reload();
+	clearChoice();
+	raiseAlert(answer.statusMessage, () => {});
+};
 const ask = async sequence => {
 	const answer = await fetch('/api/v1/booking/searchIfSeatData?siteNo=0013&scnYmd=' + date + '&scnsNo=018&scnSseq=' + sequence);
 	const body = await answer.json();
@@ -161,8 +208,21 @@ func (fake *fakeCGV) answer(route playwright.Route) {
 		if answer.free == "B1" {
 			body = strings.Replace(body, `"seatStusCd":"01","seatStusNm":"판매","seatSaleYn":"N"`, `"seatStusCd":"00","seatStusNm":"미정","seatSaleYn":"Y"`, 1)
 		}
+		if answer.taken {
+			body = strings.Replace(body, `"seatStusCd":"00","seatStusNm":"미정"`, `"seatStusCd":"01","seatStusNm":"판매"`, 1)
+		}
 		_ = route.Fulfill(playwright.RouteFulfillOptions{Status: playwright.Int(answer.status), Headers: answer.headers,
 			ContentType: playwright.String("application/json"), Body: body})
+	case seatHoldPath:
+		hold := fakeHoldAnswer{status: 200, body: `{"statusCode":0,"statusMessage":"조회 되었습니다."}`}
+		fake.mu.Lock()
+		if len(fake.holds) > 0 {
+			hold, fake.holds = fake.holds[0], fake.holds[1:]
+			fake.answers[hold.showing] = hold.seats
+		}
+		fake.mu.Unlock()
+		_ = route.Fulfill(playwright.RouteFulfillOptions{Status: playwright.Int(hold.status),
+			ContentType: playwright.String("application/json"), Body: hold.body})
 	default:
 		_ = route.Abort()
 	}

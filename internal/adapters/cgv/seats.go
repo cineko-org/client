@@ -117,17 +117,13 @@ func (adapter *Adapter) refreshSeatSelectionLocked(
 		}
 		return nil, err
 	}
-	live, err := adapter.selectableSeats(snapshot)
-	if err != nil {
-		return nil, err
-	}
 	protoSnapshot := seatSnapshotProto(snapshot, showtime.AuditoriumID)
 	logging.Debug(ctx, "cgv.seat_selection.refresh.completed",
 		"event", "cgv.seat_selection.refresh.completed", "scenario", "seat_selection",
 		"operation", "refresh_seat_selection", "outcome", "succeeded",
 		"showtime_id", showtime.ID, "auditorium_id", showtime.AuditoriumID,
 		"seat_count", len(snapshot.Seats), "available_count", availableLiveSeatCount(snapshot.Live))
-	return liveSeatObservationProto(protoSnapshot, showtime.ID, live), nil
+	return liveSeatObservationProto(protoSnapshot, showtime.ID, snapshot.Live), nil
 }
 
 func availableLiveSeatCount(seats []domain.LiveSeat) int {
@@ -196,11 +192,10 @@ func (adapter *Adapter) openSeatsLocked(
 		return seatSelection{}, err
 	}
 	adapter.seatCount = len(snapshot.Seats)
-	live, err := adapter.selectableSeats(snapshot)
-	if err != nil {
-		return seatSelection{}, err
-	}
-	return seatSelection{live: live, snapshot: snapshot}, nil
+	// The data alone decides, for every party size. CGV derives the seats its
+	// page disables from the same answer, by rules the ranking follows, so the
+	// page is neither waited for nor read before there are seats to press.
+	return seatSelection{live: snapshot.Live, snapshot: snapshot}, nil
 }
 
 // Ways a look reached the seats of its showtime, fastest first.
@@ -276,24 +271,6 @@ func (adapter *Adapter) openSeatPage(ctx context.Context, showtime domain.Showti
 	return snapshot, err
 }
 
-// selectableSeats narrows the seat data to the seats the party can choose.
-// From firstPressPartySize on, the page's disabled seats say nothing about
-// that, so the data alone decides and the page is not read: the party size is
-// chosen only when there are seats to press. Smaller parties need the page.
-func (adapter *Adapter) selectableSeats(snapshot parsedSeatSnapshot) ([]domain.LiveSeat, error) {
-	if adapter.partySize >= firstPressPartySize {
-		return snapshot.Live, nil
-	}
-	if err := adapter.configureSeatSelection(adapter.seatPage.showtime, adapter.partySize); err != nil {
-		return nil, err
-	}
-	raw, err := adapter.validatedSeatNodes(len(snapshot.Seats))
-	if err != nil {
-		return nil, err
-	}
-	return intersectAvailability(snapshot.Live, raw, adapter.partySize), nil
-}
-
 // chooseTheater shows the cinema page with the showtime's theater chosen.
 func (adapter *Adapter) chooseTheater(ctx context.Context, showtime domain.Showtime, siteLoaded bool) error {
 	region := showtime.TheaterRegion
@@ -338,15 +315,6 @@ func (adapter *Adapter) openShowtime(ctx context.Context, showtime domain.Showti
 	}
 	if err := adapter.waitForSeatSelectionPage(ctx); err != nil {
 		return domain.Showtime{}, err
-	}
-	nonMember, err := adapter.clickButtonExact("비회원 예매")
-	if err != nil {
-		return domain.Showtime{}, err
-	}
-	if nonMember {
-		if err := adapter.wait(500 * time.Millisecond); err != nil {
-			return domain.Showtime{}, err
-		}
 	}
 	loginRequired, err := adapter.bodyContains("CGV 회원 로그인이 필요한 서비스")
 	if err != nil {
@@ -491,16 +459,6 @@ func (adapter *Adapter) clickExactShowtime(showtime domain.Showtime) (bool, erro
 			return false, err
 		}
 	}
-}
-
-func (adapter *Adapter) configureSeatSelection(showtime domain.Showtime, seatCount int) error {
-	if err := adapter.selectPartySize(seatCount); err != nil {
-		return err
-	}
-	if err := adapter.verifySeatPageShowtime(showtime); err != nil {
-		return err
-	}
-	return adapter.wait(500 * time.Millisecond)
 }
 
 // validatedSeatNodes reads the rendered seat buttons once they match the
@@ -675,38 +633,6 @@ func showtimeDateDisplayVariants(isoDate string) ([]string, error) {
 	}, nil
 }
 
-func (adapter *Adapter) selectPartySize(count int) error {
-	expression := fmt.Sprintf(`(() => {
-		const target = %d;
-		const normalize = value => (value || '').replace(/\s+/g, ' ').trim();
-		const groups = window.__cinekoQueryAll('[role="group"]');
-		let group = groups.find(item => normalize(item.getAttribute('aria-label')) === '일반');
-		let button = group && window.__cinekoQueryAll('button', group)
-			.find(item => !item.disabled && normalize(item.innerText || item.textContent) === String(target));
-		if (!button) {
-			const sections = window.__cinekoQueryAll('section,div,li')
-				.filter(element => /^(일반|성인)(\s|$)/.test(normalize(element.innerText || '')));
-			for (const section of sections) {
-				button = window.__cinekoQueryAll('button', section)
-					.find(item => !item.disabled && normalize(item.innerText || item.textContent) === String(target));
-				if (button) break;
-			}
-		}
-		if (!button) return false;
-		// Pressing the chosen size again could take it back.
-		if (button.getAttribute('aria-pressed') !== 'true') button.click();
-		return true;
-	})()`, count)
-	var selected bool
-	if err := adapter.evaluate(expression, &selected); err != nil {
-		return err
-	}
-	if !selected {
-		return fmt.Errorf("%w: party size %d control not found", ErrUIContractChanged, count)
-	}
-	return nil
-}
-
 // seatControlsScript declares seatControls(), one control per seat. CGV
 // renders every seat twice, in the seat map and in a miniature of it, and
 // marks both with data-seatlocno, a numeric position code. The seat name is
@@ -819,33 +745,6 @@ func (adapter *Adapter) seatNodeDiagnosis() string {
 		return "diagnosis failed: " + err.Error()
 	}
 	return diagnosis
-}
-
-// firstPressPartySize is the party size from which CGV's disabled seats stop
-// meaning "cannot be chosen". CGV takes seats two at a time and disables a
-// seat when neither pair it could form is allowed. For one or two seats that
-// is every seat the request cannot contain. From three seats on it is only
-// what the first press cannot take: the middle of five free seats is disabled
-// until one end pair is chosen, and then completes that end's group of three.
-const firstPressPartySize = 3
-
-// intersectAvailability keeps a seat available when CGV's snapshot offers it
-// and the seat map has a control that can still become part of the choice.
-func intersectAvailability(live []domain.LiveSeat, raw []rawSeat, partySize int) []domain.LiveSeat {
-	usable := make(map[string]bool, len(raw))
-	for _, seat := range raw {
-		usable[seat.Label] = !seat.Disabled || partySize >= firstPressPartySize
-	}
-	source := "cgv-seat-snapshot+enabled-button"
-	if partySize >= firstPressPartySize {
-		source = "cgv-seat-snapshot+seat-button"
-	}
-	result := append([]domain.LiveSeat(nil), live...)
-	for index := range result {
-		result[index].Available = result[index].Available && usable[result[index].Label]
-		result[index].Source = source
-	}
-	return result
 }
 
 func normalizeAxis(value, minimum, maximum float64) float64 {

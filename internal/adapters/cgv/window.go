@@ -9,6 +9,11 @@ import (
 	"github.com/cineko-org/client/internal/logging"
 )
 
+const (
+	windowRestoreTimeout      = time.Second
+	windowRestorePollInterval = 50 * time.Millisecond
+)
+
 type browserWindowTarget struct {
 	WindowID int `json:"windowId"`
 }
@@ -248,8 +253,8 @@ func (adapter *Adapter) presentPaymentWindowLocked() error {
 	}
 	var lastErr error
 	for attempt := 0; attempt < 3; attempt++ {
-		if err := adapter.restorePaymentWindow(windowID, pid, placement); err != nil {
-			return err
+		if lastErr = adapter.restorePaymentWindow(windowID, pid, placement); lastErr != nil {
+			continue
 		}
 		// Native restore is asynchronous. Require stable on-screen bounds and
 		// an unhidden application before reporting presentation as successful.
@@ -287,10 +292,8 @@ func (adapter *Adapter) presentPaymentWindowLocked() error {
 }
 
 func (adapter *Adapter) restorePaymentWindow(windowID, pid int, placement windowRectangle) error {
-	if _, err := adapter.identitySession.Send("Browser.setWindowBounds", map[string]any{
-		"windowId": windowID, "bounds": map[string]any{"windowState": "normal"},
-	}); err != nil {
-		return fmt.Errorf("restore payment browser window: %w", err)
+	if err := adapter.restoreNormalWindow(windowID); err != nil {
+		return err
 	}
 	if _, err := adapter.identitySession.Send("Browser.setWindowBounds", map[string]any{
 		"windowId": windowID, "bounds": paymentWindowBounds(placement, adapter.rootAdapter().fillScreenAtPayment),
@@ -304,6 +307,32 @@ func (adapter *Adapter) restorePaymentWindow(windowID, pid int, placement window
 		return fmt.Errorf("show payment Chrome application: %w", err)
 	}
 	return nil
+}
+
+// restoreNormalWindow takes the window out of the minimized state. Chrome
+// answers before the window manager has done it and refuses to maximize or
+// place the window until then, so the state is asked for and read until it
+// holds. A window that never reports it is still tried: the next step fails
+// with Chrome's own reason, if any.
+func (adapter *Adapter) restoreNormalWindow(windowID int) error {
+	deadline := time.Now().Add(windowRestoreTimeout)
+	for {
+		if _, err := adapter.identitySession.Send("Browser.setWindowBounds", map[string]any{
+			"windowId": windowID, "bounds": map[string]any{"windowState": "normal"},
+		}); err != nil {
+			return fmt.Errorf("restore payment browser window: %w", err)
+		}
+		bounds, err := adapter.readBrowserWindowBounds(windowID)
+		if err != nil {
+			return err
+		}
+		if bounds.Bounds.WindowState == "normal" || !time.Now().Before(deadline) {
+			return nil
+		}
+		if err := adapter.wait(windowRestorePollInterval); err != nil {
+			return err
+		}
+	}
 }
 
 type windowRectangle struct {
