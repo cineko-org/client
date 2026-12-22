@@ -126,7 +126,11 @@ func (adapter *Adapter) awaitSeatSnapshot(ctx context.Context, showtime domain.S
 			if response.err != nil {
 				return parsedSeatSnapshot{}, fmt.Errorf("read CGV seat data: %w", response.err)
 			}
-			return parseSeatSnapshot(response.body, showtime.AuditoriumID, time.Now())
+			snapshot, err := parseSeatSnapshot(response.body, showtime.AuditoriumID, time.Now())
+			if err == nil && adapter.observeSeats != nil {
+				adapter.observeSeats(showtime, snapshot.Live, snapshot.Captured)
+			}
+			return snapshot, err
 		}
 	}
 }
