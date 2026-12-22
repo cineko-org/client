@@ -25,6 +25,9 @@ type fakeCGV struct {
 	answers  map[string]fakeSeatAnswer
 	dates    []string
 	loadCode int
+	// queue holds the cinema page back when it loads, and queuePress when a
+	// showtime is pressed on it, as CGV's waiting line does.
+	queue, queuePress time.Duration
 }
 
 type fakeSeatAnswer struct {
@@ -37,6 +40,16 @@ type fakeSeatAnswer struct {
 
 const fakeCGVPage = `<!doctype html><meta charset="utf-8"><body><div id="root"></div><script>
 const dates = [%s], clocks = {1: ['1000', '1252'], 2: ['1310', '1602'], 3: ['1620', '1912']};
+const queued = async wait => {
+	if (!wait) return;
+	const screen = document.createElement('div');
+	screen.id = 'NetFunnel_Loading_Popup';
+	screen.innerHTML = '동시 접속량이 많아 대기중입니다. <span id="NetFunnel_Loading_Popup_Count">383</span>명 <b id="NetFunnel_timer">32초</b>';
+	document.body.append(screen);
+	await new Promise(done => setTimeout(done, wait));
+	screen.style.display = 'none';
+	screen.id += '_old';
+};
 const root = document.querySelector('#root'), label = clock => clock.slice(0, 2) + ':' + clock.slice(2);
 let date = dates[0];
 const days = '일월화수목금토';
@@ -79,9 +92,9 @@ const change = sequence => {
 	const dialog = document.body.lastElementChild;
 	dialog.lastElementChild['__reactProps$fixture'] = {onClick() { dialog.remove(); seats(sequence); }};
 };
-const openSeats = sequence => { history.pushState({}, '', '/cnm/selectVisitorCnt'); seats(sequence); };
+const openSeats = async sequence => { await queued(%d); history.pushState({}, '', '/cnm/selectVisitorCnt'); seats(sequence); };
 addEventListener('popstate', () => { cinema(); pickDate(date); });
-cinema(); pickDate(date);
+queued(%d).then(() => { cinema(); pickDate(date); });
 </script></body>`
 
 func newFakeCGV(t *testing.T) (*fakeCGV, *Adapter) {
@@ -117,13 +130,14 @@ func (fake *fakeCGV) answer(route playwright.Route) {
 		fake.mu.Lock()
 		fake.loads++
 		status, dates := fake.loadCode, fake.dates
+		queue, queuePress := fake.queue, fake.queuePress
 		fake.mu.Unlock()
 		quoted := make([]string, len(dates))
 		for index, date := range dates {
 			quoted[index] = fmt.Sprintf("'%s'", date)
 		}
 		_ = route.Fulfill(playwright.RouteFulfillOptions{Status: playwright.Int(status),
-			ContentType: playwright.String("text/html; charset=utf-8"), Body: fmt.Sprintf(fakeCGVPage, strings.Join(quoted, ","))})
+			ContentType: playwright.String("text/html; charset=utf-8"), Body: fmt.Sprintf(fakeCGVPage, strings.Join(quoted, ","), queuePress.Milliseconds(), queue.Milliseconds())})
 	case scheduleResponsePath:
 		rows := make([]string, 0, 3)
 		for index, clocks := range [][2]string{{"1000", "1252"}, {"1310", "1602"}, {"1620", "1912"}} {

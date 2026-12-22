@@ -10,11 +10,15 @@ import (
 	"testing"
 	"time"
 
+	"github.com/cineko-org/client/internal/adapters/browserfactory"
 	"github.com/cineko-org/client/internal/adapters/cgv"
+	catalogpb "github.com/cineko-org/contracts/v3/gen/go/cineko/catalog"
+	commonpb "github.com/cineko-org/contracts/v3/gen/go/cineko/common"
+	observationpb "github.com/cineko-org/contracts/v3/gen/go/cineko/observation"
 )
 
 func (p *bookingQueryPacer) wait(ctx context.Context) error {
-	return p.run(ctx, refreshQueryInterval, func() error { return nil })
+	return p.run(ctx, refreshQueryInterval, func(context.Context) error { return nil })
 }
 
 func TestConcurrentSeatQueriesShareOneBudget(t *testing.T) {
@@ -90,7 +94,7 @@ func TestSharedCinemaFailureStopsOtherShowtimeQueries(t *testing.T) {
 			var group sync.WaitGroup
 			for range 21 {
 				group.Go(func() {
-					err := pacer.run(t.Context(), sweepQueryInterval, func() error { calls.Add(1); return cause })
+					err := pacer.run(t.Context(), sweepQueryInterval, func(context.Context) error { calls.Add(1); return cause })
 					if !errors.Is(err, cause) {
 						t.Errorf("query error = %v", err)
 					}
@@ -108,7 +112,7 @@ func TestSharedCinemaFailureStopsOtherShowtimeQueries(t *testing.T) {
 			pacer.paused.after = time.Now().Add(-time.Second)
 			pacer.mu.Unlock()
 			pacer.next = time.Now().Add(-time.Second)
-			if err := pacer.run(t.Context(), sweepQueryInterval, func() error { calls.Add(1); return cause }); !errors.Is(err, cause) {
+			if err := pacer.run(t.Context(), sweepQueryInterval, func(context.Context) error { calls.Add(1); return cause }); !errors.Is(err, cause) {
 				t.Fatal(err)
 			}
 			want := time.Minute
@@ -120,7 +124,7 @@ func TestSharedCinemaFailureStopsOtherShowtimeQueries(t *testing.T) {
 			}
 			pacer.paused.after = time.Now().Add(-time.Second)
 			pacer.next = time.Now().Add(-time.Second)
-			if err := pacer.run(t.Context(), sweepQueryInterval, func() error { return nil }); err != nil {
+			if err := pacer.run(t.Context(), sweepQueryInterval, func(context.Context) error { return nil }); err != nil {
 				t.Fatal(err)
 			}
 			if pacer.pauseError() != nil || pacer.failures != 0 {
@@ -173,5 +177,85 @@ func TestRepeatedlyRefusedHoldsStopTheClaims(t *testing.T) {
 	}
 	if !providerRefused(err) || strings.Contains(err.Error(), "seats are no longer selectable") != true {
 		t.Fatalf("%d refused holds = %v, want the claims stopped with the last cause", refusedHoldLimit, err)
+	}
+}
+
+func TestALookInTheWaitingLineLetsOpenSeatPagesGoOn(t *testing.T) {
+	host := newBookingAutomationHost(nil, nil)
+	pacer := &host.queryPacer
+	showtime := func(day int32) *catalogpb.Showtime {
+		return catalogpb.Showtime_builder{Identity: catalogpb.ShowtimeIdentity_builder{Cgv: catalogpb.CgvShowtimeIdentity_builder{
+			SiteNo: new("0013"), ScreenNo: new("018"), Sequence: new("1"),
+			ScheduleDate: commonpb.LocalDate_builder{Year: new(int32(2026)), Month: new(int32(12)), Day: new(day)}.Build(),
+		}.Build()}.Build()}.Build()
+	}
+	open, other := showtime(24), showtime(25)
+	parent := &browserfactory.WarmAutomation{}
+	host.kept = []*keptSeatPage{{
+		adapter: &cgv.Adapter{}, parent: parent, key: cgv.SeatPageKey(open), openedAt: time.Now().Add(-seatPageMaxAge),
+	}}
+	if !host.canLook(other, false) {
+		t.Fatal("without a line every showtime can be looked at")
+	}
+	err := pacer.run(t.Context(), refreshQueryInterval, func(ctx context.Context) error {
+		cgv.NoteSiteQueue(ctx)
+		cgv.NoteSiteQueue(ctx)
+		if !host.canLook(open, false) || host.canLook(other, false) || !host.canLook(other, true) {
+			t.Error("in the line only the open seat page's day and one urgent showtime can be looked at")
+		}
+		// Blocks forever when the waiting look kept the turn.
+		if err := pacer.wait(t.Context()); err != nil {
+			t.Error(err)
+		}
+		if page, outdated := host.takeSeatPage(parent, cgv.SeatPageKey(open), false, time.Now()); page == nil || len(outdated) != 0 {
+			t.Error("the open seat page was given up for its age")
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !host.canLook(other, false) {
+		t.Fatal("the line is over, but looks still wait")
+	}
+	if err := pacer.wait(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if len(pacer.token) != 1 {
+		t.Fatal("the turn was given back twice or not at all")
+	}
+}
+
+func TestOneUrgentLookMayJoinTheWaitingLine(t *testing.T) {
+	var pacer bookingQueryPacer
+	for queued, want := range []struct{ ordinary, urgent bool }{{true, true}, {false, true}, {false, false}} {
+		pacer.inSiteQueue = queued
+		if pacer.mayLeaveSeatPage(false) != want.ordinary || pacer.mayLeaveSeatPage(true) != want.urgent {
+			t.Fatalf("with %d in line: ordinary %t, urgent %t", queued, pacer.mayLeaveSeatPage(false), pacer.mayLeaveSeatPage(true))
+		}
+	}
+	pacer.addSiteQueue(-2)
+	if now := time.Now(); !pacer.siteBusy(now) || pacer.siteBusy(now.Add(siteBusyAfterQueue+time.Second)) {
+		t.Fatal("a line is expected again only for a while after the last one")
+	}
+}
+
+func TestALookBehindTheLineKeepsItsTab(t *testing.T) {
+	host := newBookingAutomationHost(nil, nil)
+	host.queryPacer.inSiteQueue = 1
+	automation := &bookingTabAutomation{Adapter: &cgv.Adapter{}, host: host}
+	task := observationpb.SeatAvailabilityTask_builder{Showtime: catalogpb.Showtime_builder{
+		Identity: catalogpb.ShowtimeIdentity_builder{Cgv: catalogpb.CgvShowtimeIdentity_builder{
+			SiteNo: new("0013"), ScreenNo: new("018"), Sequence: new("1"),
+			ScheduleDate: commonpb.LocalDate_builder{Year: new(int32(2026)), Month: new(int32(12)), Day: new(int32(24))}.Build(),
+		}.Build()}.Build(),
+	}.Build()}.Build()
+	_, err := automation.OpenSeatSelection(t.Context(), task, 3)
+	var paused *bookingQueryPausedError
+	if !errors.As(err, &paused) || !errors.Is(err, errBehindSiteQueue) || !automation.answered {
+		t.Fatalf("error %v, tab kept %t", err, automation.answered)
+	}
+	if err := host.queryPacer.pauseError(); err != nil {
+		t.Fatalf("one look behind the line paused all: %v", err)
 	}
 }

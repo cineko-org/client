@@ -16,6 +16,8 @@ const (
 )
 
 type bookingPageState struct {
+	// Queued means CGV holds the page in its waiting line.
+	Queued bool          `json:"queued"`
 	Ready  bool          `json:"ready"`
 	Path   string        `json:"path"`
 	Dialog bookingDialog `json:"dialog"`
@@ -55,7 +57,7 @@ func (adapter *Adapter) waitForSeatSelectionPage(ctx context.Context) error {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		state, err := adapter.inspectSeatSelectionPage()
+		state, err := adapter.inspectPastSiteQueue(ctx, &deadline)
 		if err != nil {
 			logging.Error(ctx, "cgv.booking.page.failed",
 				"event", "cgv.booking.page.failed",
@@ -202,8 +204,25 @@ func waitForBookingPagePoll(ctx context.Context) error {
 	}
 }
 
+// inspectPastSiteQueue waits out CGV's line, when the page is in it, before it
+// inspects the page. The page opens only when its turn has come, so its
+// deadline starts again then.
+func (adapter *Adapter) inspectPastSiteQueue(ctx context.Context, deadline *time.Time) (bookingPageState, error) {
+	for {
+		state, err := adapter.inspectSeatSelectionPage()
+		if err != nil || !state.Queued {
+			return state, err
+		}
+		if _, err := adapter.awaitSiteQueue(ctx); err != nil {
+			return state, err
+		}
+		*deadline = time.Now().Add(bookingPageReadyTimeout)
+	}
+}
+
 func (adapter *Adapter) inspectSeatSelectionPage() (bookingPageState, error) {
 	const expression = `(() => {
+		if (` + siteQueueVisible + `) return {queued: true, ready: false, path: location.pathname, dialog: {visible: false, text: '', buttons: []}};
 		const normalize = value => (value || '').replace(/\s+/g, ' ').trim();
 		const queryAll = window.__cinekoQueryAll || ((selector, root = document) => Array.from(root.querySelectorAll(selector)));
 		const visible = element => {

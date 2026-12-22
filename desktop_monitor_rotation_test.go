@@ -251,3 +251,34 @@ func TestBookingTabLimitReadsTheEnvironment(t *testing.T) {
 		}
 	}
 }
+
+func TestOpenSeatPagesAreSweptWhileATabWaitsInLine(t *testing.T) {
+	server := &roundServer{holding: true}
+	runtime := newRotationRuntime(server, 2)
+	defer runtime.cancelAll()
+	targets := rotationTargets(30)
+	queued := 0
+	runtime.worker.siteQueued = func() int { return queued }
+	// Only the last two showtimes are on an open seat page.
+	runtime.worker.canLook = func(showtime *catalogpb.Showtime, urgent bool) bool {
+		return queued == 0 || urgent && queued == 1 || showtime.GetId() >= "show-28"
+	}
+	runtime.startExecutions(t.Context(), targets)
+	queued = 1 // The look just started ended up in the line.
+	runtime.startExecutions(t.Context(), targets)
+	runtime.startExecutions(t.Context(), targets)
+	if len(runtime.active) != 2 {
+		t.Fatalf("active looks = %d, want the queued one and one on an open seat page", len(runtime.active))
+	}
+	for key, execution := range runtime.active {
+		if !execution.rotating {
+			t.Fatalf("%s holds its tab, which would close the seat page when the line ends", key)
+		}
+	}
+	// A new schedule may join the line beside the first look.
+	targets[10].signal = localMonitorSignalNewSchedule
+	runtime.startExecutions(t.Context(), targets)
+	if execution := runtime.active[localMonitorTargetKey(targets[10])]; len(runtime.active) != 3 || execution == nil || !execution.urgent {
+		t.Fatalf("active looks = %d, the new schedule has to wait", len(runtime.active))
+	}
+}

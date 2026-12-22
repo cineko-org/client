@@ -192,7 +192,7 @@ func displayedShowtime(shown, asked domain.Showtime) domain.Showtime {
 // returnToCinema leaves the seat page for the cinema page it was opened from,
 // inside the loaded site. The theater stays chosen there, so another date is
 // two presses away instead of a new load of the site.
-func (adapter *Adapter) returnToCinema(theater string) error {
+func (adapter *Adapter) returnToCinema(ctx context.Context, theater string) error {
 	adapter.resetScheduleResponses()
 	if err := adapter.evaluate(`(() => { history.back(); return true; })()`, nil); err != nil {
 		return err
@@ -200,22 +200,24 @@ func (adapter *Adapter) returnToCinema(theater string) error {
 	expression := fmt.Sprintf(`(() => location.pathname === %s && window.__cinekoQueryAll('button')
 		.some(button => (button.innerText || button.textContent || '').replace(/\s+/g, ' ').trim() === %s))()`,
 		jsString(bookingCinemaPath), jsString(theater))
-	deadline := time.Now().Add(showtimeRenderTimeout)
-	for {
-		var ready bool
-		if err := adapter.evaluate(expression, &ready); err != nil {
-			return err
+	return adapter.throughSiteQueue(ctx, func() error {
+		deadline := time.Now().Add(showtimeRenderTimeout)
+		for {
+			var ready bool
+			if err := adapter.evaluate(expression, &ready); err != nil {
+				return err
+			}
+			if ready {
+				return nil
+			}
+			if !time.Now().Before(deadline) {
+				return fmt.Errorf("%w: the cinema page did not return with %s chosen", ErrUIContractChanged, theater)
+			}
+			if err := adapter.wait(seatPagePollInterval); err != nil {
+				return err
+			}
 		}
-		if ready {
-			return nil
-		}
-		if !time.Now().Before(deadline) {
-			return fmt.Errorf("%w: the cinema page did not return with %s chosen", ErrUIContractChanged, theater)
-		}
-		if err := adapter.wait(seatPagePollInterval); err != nil {
-			return err
-		}
-	}
+	})
 }
 
 // clickSeatPageShowtime presses the seat page's button for the showtime,
@@ -257,7 +259,8 @@ func (adapter *Adapter) refuseCaptcha() error {
 // a CAPTCHA or a closed showtime would only be met again.
 func seatPageLost(err error) bool {
 	return err != nil && !providerRefusal(err) && !errors.Is(err, context.Canceled) &&
-		!errors.Is(err, context.DeadlineExceeded) && !errors.Is(err, ErrShowtimeClosed)
+		!errors.Is(err, context.DeadlineExceeded) && !errors.Is(err, ErrShowtimeClosed) &&
+		!errors.Is(err, ErrSiteQueueTooLong)
 }
 
 // providerRefusal reports whether CGV turned the browser or its login away.
