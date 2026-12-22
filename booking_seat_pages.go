@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"slices"
 	"time"
 
 	"github.com/cineko-org/client/internal/adapters/browserfactory"
@@ -65,7 +66,7 @@ func (host *bookingAutomationHost) takeSeatPage(parent *browserfactory.WarmAutom
 		return nil, outdated
 	}
 	page := fresh[chosen]
-	host.kept = append(fresh[:chosen:chosen], fresh[chosen+1:]...)
+	host.kept = slices.Delete(fresh, chosen, chosen+1)
 	return page, outdated
 }
 

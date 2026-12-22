@@ -284,19 +284,23 @@ func (adapter *Adapter) selectableSeats(snapshot parsedSeatSnapshot) ([]domain.L
 	return intersectAvailability(snapshot.Live, raw, adapter.partySize), nil
 }
 
-func (adapter *Adapter) openShowtime(showtime domain.Showtime, siteLoaded bool) (domain.Showtime, error) {
+// chooseTheater shows the cinema page with the showtime's theater chosen.
+func (adapter *Adapter) chooseTheater(showtime domain.Showtime, siteLoaded bool) error {
 	region := showtime.TheaterRegion
 	if region == "" {
 		region = adapter.selectedRegion
 	}
 	if region == "" {
-		return domain.Showtime{}, fmt.Errorf("%w: theater region is unavailable", ErrUIContractChanged)
+		return fmt.Errorf("%w: theater region is unavailable", ErrUIContractChanged)
 	}
 	if siteLoaded {
-		if err := adapter.returnToCinema(showtime.TheaterName); err != nil {
-			return domain.Showtime{}, err
-		}
-	} else if err := adapter.selectCinemaTheater(region, showtime.TheaterName); err != nil {
+		return adapter.returnToCinema(showtime.TheaterName)
+	}
+	return adapter.selectCinemaTheater(region, showtime.TheaterName)
+}
+
+func (adapter *Adapter) openShowtime(showtime domain.Showtime, siteLoaded bool) (domain.Showtime, error) {
+	if err := adapter.chooseTheater(showtime, siteLoaded); err != nil {
 		return domain.Showtime{}, err
 	}
 	if err := adapter.selectDate(showtime.Date); err != nil {

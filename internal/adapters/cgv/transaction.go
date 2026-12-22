@@ -63,21 +63,8 @@ func (adapter *Adapter) PreparePayment(
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	if err := adapter.sessionAuthenticationError(); err != nil {
-		return fail("verify_authentication", err)
-	}
-	if err := adapter.readySeatPage(showtimeID, seatLabels); err != nil {
-		return fail("ready_seat_page", err)
-	}
-	if err := adapter.selectBookingSeats(seatLabels); err != nil {
-		return fail("select_seats", err)
-	}
-	adapter.resetSeatHoldResponses()
-	if err := adapter.confirmSeatSelection(); err != nil {
-		return fail("confirm_seat_selection", err)
-	}
-	if err := adapter.verifySeatHold(ctx, showtimeID, seatLabels); err != nil {
-		return fail("hold_seats", err)
+	if stage, err := adapter.holdSeats(ctx, showtimeID, seatLabels); err != nil {
+		return fail(stage, err)
 	}
 	total, err := adapter.paymentTotal()
 	if err != nil {
@@ -117,6 +104,29 @@ func (adapter *Adapter) PreparePayment(
 		SeatLabels: append([]string(nil), seatLabels...), TotalPrice: &total,
 		Showtime: proto.CloneOf(showtime),
 	}.Build(), nil
+}
+
+// holdSeats presses the seats and has CGV hold them. On failure it names the
+// step that failed.
+func (adapter *Adapter) holdSeats(ctx context.Context, showtimeID string, seatLabels []string) (stage string, err error) {
+	for _, step := range []struct {
+		stage string
+		run   func() error
+	}{
+		{"verify_authentication", adapter.sessionAuthenticationError},
+		{"ready_seat_page", func() error { return adapter.readySeatPage(showtimeID, seatLabels) }},
+		{"select_seats", func() error { return adapter.selectBookingSeats(seatLabels) }},
+		{"confirm_seat_selection", func() error {
+			adapter.resetSeatHoldResponses()
+			return adapter.confirmSeatSelection()
+		}},
+		{"hold_seats", func() error { return adapter.verifySeatHold(ctx, showtimeID, seatLabels) }},
+	} {
+		if err := step.run(); err != nil {
+			return step.stage, err
+		}
+	}
+	return "", nil
 }
 
 // holdSentMs is the part of a claim that decides whether someone else is
