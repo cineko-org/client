@@ -10,9 +10,11 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/cineko-org/client/internal/adapters/cgv"
 	"github.com/cineko-org/client/internal/adapters/egress"
+	"github.com/cineko-org/client/internal/domain"
 	"github.com/cineko-org/probe/v2/networkcapture"
 )
 
@@ -77,6 +79,14 @@ func New(base cgv.BrowserConfig, egressManager *egress.Manager) (*Factory, error
 		factory.slots <- slot
 	}
 	return factory, nil
+}
+
+// ObserveSeats has every seat map that browsers opened from now on receive
+// reported. Call it before the first browser opens.
+func (factory *Factory) ObserveSeats(observe func(domain.Showtime, []domain.LiveSeat, time.Time)) {
+	factory.mu.Lock()
+	defer factory.mu.Unlock()
+	factory.base.ObserveSeats = observe
 }
 
 func NewFromEnvironment(dataDir string, captures ...*networkcapture.Store) (*Factory, error) {

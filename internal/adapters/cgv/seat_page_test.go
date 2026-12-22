@@ -206,6 +206,11 @@ func TestLooksShareOneSeatPageAcrossShowtimesAndDates(t *testing.T) {
 	fake, root := newFakeCGV(t)
 	fake.set(0, "2", fakeSeatAnswer{free: "B1"})
 	fake.set(1, "3", fakeSeatAnswer{free: "B1"})
+	var observed []string
+	root.observeSeats = func(showtime domain.Showtime, seats []domain.LiveSeat, _ time.Time) {
+		observed = append(observed, showtime.SourceKey+" "+liveSeatByLabel(seats, "B1").StatusCode)
+	}
+	looked := make([]string, 0, 5)
 	for _, step := range []struct {
 		date           int
 		sequence, path string
@@ -224,9 +229,13 @@ func TestLooksShareOneSeatPageAcrossShowtimesAndDates(t *testing.T) {
 			t.Fatalf("%s: %v", showtime.SourceKey, err)
 		}
 		t.Logf("%s by %s in %s", showtime.SourceKey, root.seatPath, time.Since(started).Round(time.Millisecond))
+		looked = append(looked, showtime.SourceKey+" "+liveSeatByLabel(selection.live, "B1").StatusCode)
 		if root.seatPath != step.path || freeLabels(selection) != step.free {
 			t.Fatalf("%s: path %s with %s free, want %s with %s", showtime.SourceKey, root.seatPath, freeLabels(selection), step.path, step.free)
 		}
+	}
+	if !slices.Equal(observed, looked) {
+		t.Fatalf("observed %v, want every look once: %v", observed, looked)
 	}
 	loads, asked := fake.counts()
 	want := []string{fake.dates[0] + "/1", fake.dates[0] + "/2", fake.dates[0] + "/2", fake.dates[1] + "/3", fake.dates[1] + "/1"}

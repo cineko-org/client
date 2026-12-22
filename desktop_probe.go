@@ -12,6 +12,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/cineko-org/client/internal/adapters/history"
 	"github.com/cineko-org/client/internal/application"
 	"github.com/cineko-org/client/internal/interfaces/webui"
 	"github.com/cineko-org/client/internal/logging"
@@ -94,6 +95,8 @@ type embeddedProbe struct {
 	monitorScanCancel  context.CancelFunc
 	// openings records when each showtime is first listed. Nil records nothing.
 	openings *application.ShowtimeOpenings
+	// seatHistory keeps every schedule read. Nil records nothing.
+	seatHistory *history.Recorder
 	// surveyTurn picks the surveyed theater of the next cycle that has one,
 	// and scheduleCycles counts the cycles. Only the scanner loop touches them.
 	surveyTurn     int
@@ -115,6 +118,7 @@ func startEmbeddedProbe(
 	networkCapture *networkcapture.Store,
 	summary *monitoringSummary,
 	openings *application.ShowtimeOpenings,
+	seatHistory *history.Recorder,
 ) (*embeddedProbe, error) {
 	if parent == nil || store == nil {
 		return nil, errors.New("embedded scanner dependencies are incomplete")
@@ -138,6 +142,7 @@ func startEmbeddedProbe(
 		catalogRefreshPath: filepath.Join(dataDir, "scanner", catalogRefreshMarker),
 		clock:              time.Now,
 		openings:           openings,
+		seatHistory:        seatHistory,
 	}
 	go embedded.run(ctx)
 	return embedded, nil
@@ -694,6 +699,7 @@ func (embedded *embeddedProbe) publishScheduleCaptures(scanContext context.Conte
 		return err
 	}
 	embedded.notifyScheduleChanged()
+	recordSchedule(embedded.seatHistory, theater, captures)
 	embedded.recordOpenings(scanContext, scan, captures)
 	logging.Debug(scanContext, "scanner.schedule.capture.completed",
 		"event", "scanner.schedule.capture.completed", "scenario", "schedule_collection",
