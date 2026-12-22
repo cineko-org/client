@@ -1,5 +1,5 @@
 import { create, fromJson } from '@bufbuild/protobuf';
-import { createRequestID } from '../../api/client';
+import { createRequestID, readOptions } from '../../api/client';
 import { WebUIAccountStateSchema, WebUITaskStatusResponseSchema } from '../../api/proto';
 import { unknownMonitoringRuntime, type ApplicationRuntime } from '../../shared/application';
 
@@ -26,9 +26,9 @@ export async function readApplicationRuntime(signal: AbortSignal): Promise<Appli
   if (!response.ok) throw new Error(`runtime status ${response.status}`);
   const value = await response.json();
   if (!states.has(value.state) || typeof value.reason !== 'string') throw new Error('invalid application runtime');
-  const account = fromJson(WebUIAccountStateSchema, value.account);
+  const account = fromJson(WebUIAccountStateSchema, value.account, readOptions);
   if (!account.state.case) throw new Error('missing account runtime');
-  const tasks = fromJson(WebUITaskStatusResponseSchema, value.tasks).tasks;
+  const tasks = fromJson(WebUITaskStatusResponseSchema, value.tasks, readOptions).tasks;
   const scanner = ['checking', 'off', 'failed', 'ready'].includes(value.scanner) ? value.scanner : 'failed';
   return { state: value.state, reason: value.reason, account, tasks, scanner };
 }

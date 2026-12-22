@@ -1,6 +1,7 @@
 package webui
 
 import (
+	"context"
 	"fmt"
 	"net/http"
 
@@ -51,4 +52,13 @@ func (server *Server) monitorAwaitsPayment(request *http.Request, reservation *c
 		return false
 	}
 	return monitor.GetState().GetTriggered() != nil || monitor.GetState().GetPaymentUnknown() != nil
+}
+
+// bookingIdentified refuses a booking that a person paid for in the payment
+// window: Cineko knows no booking number for it. CGV's list would then be
+// searched by movie title alone, which may find another booking.
+func (server *Server) bookingIdentified(ctx context.Context, reservationID string) bool {
+	resource, err := server.repository.GetReservation(ctx, reservationID)
+	reservation := resource.GetReservation()
+	return err != nil || reservation.GetBooked() == nil || reservation.GetBookingNumber() != ""
 }

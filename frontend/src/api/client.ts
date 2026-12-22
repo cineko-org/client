@@ -6,6 +6,12 @@ import { serverBridge, watchServerEvents } from './server';
 
 const requestIDHeader = 'X-Request-Id';
 
+/**
+ * How answers of the server are read. A page that stays open across an update
+ * meets fields it does not know yet; the rest of the answer still serves it.
+ */
+export const readOptions = { ignoreUnknownFields: true } as const;
+
 type ClientLogLevel = 'info' | 'warn' | 'error';
 
 function now(): number {
@@ -142,10 +148,10 @@ export async function api<Response extends Message, Request extends Message = ne
 			}
 		}
 		if (!response.ok) {
-			const error = fromJson(APIErrorResponseSchema, value, { ignoreUnknownFields: false });
+			const error = fromJson(APIErrorResponseSchema, value, readOptions);
 			throw new APIError(error.error?.message || `요청 실패 (${response.status})`, response.status);
 		}
-		const result = fromJson(responseSchema, value, { ignoreUnknownFields: false });
+		const result = fromJson(responseSchema, value, readOptions);
 		logClientEvent('info', 'http.client.request.completed', {
 			request_id: response.headers.get(requestIDHeader) || requestID,
 			method, route, path: route, status: response.status,
@@ -205,7 +211,7 @@ export function watchProtoEvent<Response extends Message>(
 		try {
 			responseBytes += byteLength(event.data) ?? 0;
 			const value = JSON.parse(event.data) as JsonValue;
-			onMessage(fromJson(responseSchema, value, { ignoreUnknownFields: false }));
+			onMessage(fromJson(responseSchema, value, readOptions));
 		} catch (error) {
 			source.close();
 			finish(200, error);

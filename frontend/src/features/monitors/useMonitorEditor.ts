@@ -1,11 +1,17 @@
 import { useCallback, useRef, useState } from 'react';
 import { api, createRequestID, errorMessage, isRevisionConflict } from '../../api/client';
 import { ResourceSchema, WebUIResourceMutationSchema, type WebUIState } from '../../api/proto';
-import { monitorResources, resourceRevision } from '../../api/resources';
+import { monitorResources, resourceRevision, statePresets } from '../../api/resources';
 import type { Notify } from '../../components/core/feedback';
 import { useExclusiveOperation } from '../../shared/useExclusiveOperation';
 import { refreshAfterMutation } from '../../shared/refreshAfterMutation';
-import { formFromMonitor, initialMonitorForm, monitorFormError, monitorSaveRequest, type MonitorForm } from './model';
+import {
+	formFromMonitor, initialMonitorForm, matchingShowtimes, monitorFormError, monitorSavedNotice, monitorSaveRequest,
+	type MonitorForm, type MonitorReadiness,
+} from './model';
+
+/** Reads what a monitor needs beside its own settings. It must not fail. */
+export type ReadMonitorReadiness = () => Promise<Pick<MonitorReadiness, 'account' | 'announced'>>;
 
 export function useMonitorEditor(
 	state: WebUIState,
@@ -13,6 +19,7 @@ export function useMonitorEditor(
 	reload: () => Promise<WebUIState>,
   notify: Notify,
   onSaved: () => void,
+  readReadiness?: ReadMonitorReadiness,
 ) {
   const [form, setForm] = useState<MonitorForm>(initialMonitorForm);
   const { active, start, isRunning } = useExclusiveOperation();
@@ -26,7 +33,12 @@ export function useMonitorEditor(
 		await api('/api/monitors', ResourceSchema, {
 			method: form.id ? 'PUT' : 'POST',
 		}, WebUIResourceMutationSchema, mutation);
-		notify(form.id ? '예매 찾기를 수정했습니다.' : '예매 찾기를 시작했습니다.', { important: true });
+		const preset = statePresets(state).find((item) => item.id === form.presetId);
+		const saved = monitorSavedNotice(Boolean(form.id), {
+			...await readReadiness?.(),
+			matching: matchingShowtimes(form, preset, state.catalog?.showtimes ?? [], Date.now()),
+		});
+		notify(saved.message, saved.warning ? { tone: 'warning', important: true } : { important: true });
 		await refreshAfterMutation(reload, notify);
 		onSaved();
 		if (!form.id) createCommandId.current = createRequestID();
@@ -38,7 +50,7 @@ export function useMonitorEditor(
     } finally {
       release();
     }
-  }, [form, notify, onSaved, reload, start, userId]);
+  }, [form, notify, onSaved, readReadiness, reload, start, state, userId]);
 
   const requestCreate = useCallback(async () => {
     const validation = monitorFormError(form);

@@ -38,8 +38,13 @@ function CinekoApplication() {
     application.state, application.userId, application.reload,
     notifications.notify, goToPresets,
   );
+  const { account } = application.runtime;
+  const { readAnnouncesHeldSeats } = hooks;
+  const readMonitorReadiness = useCallback(
+    async () => ({ account, announced: await readAnnouncesHeldSeats() }), [account, readAnnouncesHeldSeats],
+  );
   const monitors = useMonitors(
-    application.state, application.userId, application.reload, notifications.notify, goToMonitors,
+    application.state, application.userId, application.reload, notifications.notify, goToMonitors, readMonitorReadiness,
   );
   const reservations = useReservations(
     application.state, application.userId, application.reload, notifications.notify,

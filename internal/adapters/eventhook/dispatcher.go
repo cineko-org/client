@@ -54,6 +54,10 @@ type Dispatcher struct {
 	adapters map[Kind]Adapter
 	queue    chan *clientpb.AppEvent
 	done     chan struct{}
+	// retryDelays are the waits before each repeated attempt, and
+	// retryWindow is how long all attempts together may take.
+	retryDelays []time.Duration
+	retryWindow time.Duration
 
 	mu        sync.RWMutex
 	targets   []*clientpb.WebhookTarget
@@ -82,8 +86,10 @@ func New(client *http.Client) *Dispatcher {
 			KindSlack:   slackAdapter{},
 			KindWebhook: webhookAdapter{},
 		},
-		queue: make(chan *clientpb.AppEvent, defaultQueueSize),
-		done:  make(chan struct{}),
+		queue:       make(chan *clientpb.AppEvent, defaultQueueSize),
+		done:        make(chan struct{}),
+		retryDelays: []time.Duration{2 * time.Second, 5 * time.Second, 10 * time.Second},
+		retryWindow: 20 * time.Second,
 	}
 	go dispatcher.run()
 	return dispatcher
@@ -147,28 +153,44 @@ func (dispatcher *Dispatcher) deliver(event *clientpb.AppEvent) {
 		if event == nil || target == nil || !target.GetEnabled() || !matches(target.GetEventKinds(), event.GetKind()) {
 			continue
 		}
-		adapter := dispatcher.adapters[targetKind(target.GetUrl())]
-		ctx, cancel := context.WithTimeout(context.Background(), dispatcher.timeout)
-		client, clientErr := dispatcher.clientForTarget(ctx, target.GetUrl())
-		var err error
-		if clientErr != nil {
-			err = clientErr
-		} else {
-			err = adapter.Deliver(ctx, client, target, event)
-			client.CloseIdleConnections()
+		deadline := time.Now().Add(dispatcher.retryWindow)
+		err := dispatcher.attempt(target, event, deadline)
+		if !retryable(err) {
+			dispatcher.finish(handler, target, event, err)
+			continue
 		}
-		cancel()
-		if err == nil {
-			// A delivered notification is otherwise only visible on the
-			// receiving side. The target's URL is a credential and stays out.
-			logging.Info(context.Background(), "hook.delivery.completed",
-				"event", "hook.delivery.completed", "scenario", "notification",
-				"operation", "deliver_hook", "outcome", "succeeded",
-				"target_name", target.GetName(), "event_kind", event.GetKind())
-		}
-		if err != nil && handler != nil {
-			handler(Failure{Target: target, Event: event, Err: err})
-		}
+		// The next event must not wait for this target to recover.
+		go func() {
+			dispatcher.finish(handler, target, event, dispatcher.retry(target, event, deadline, err))
+		}()
+	}
+}
+
+func (dispatcher *Dispatcher) attempt(target *clientpb.WebhookTarget, event *clientpb.AppEvent, deadline time.Time) error {
+	timeout := min(dispatcher.timeout, time.Until(deadline))
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	client, err := dispatcher.clientForTarget(ctx, target.GetUrl())
+	if err != nil {
+		return err
+	}
+	defer client.CloseIdleConnections()
+	return dispatcher.adapters[targetKind(target.GetUrl())].Deliver(ctx, client, target, event)
+}
+
+// finish reports the outcome of a delivery once no attempt is left.
+func (dispatcher *Dispatcher) finish(handler func(Failure), target *clientpb.WebhookTarget, event *clientpb.AppEvent, err error) {
+	if err == nil {
+		// A delivered notification is otherwise only visible on the
+		// receiving side. The target's URL is a credential and stays out.
+		logging.Info(context.Background(), "hook.delivery.completed",
+			"event", "hook.delivery.completed", "scenario", "notification",
+			"operation", "deliver_hook", "outcome", "succeeded",
+			"target_name", target.GetName(), "event_kind", event.GetKind())
+		return
+	}
+	if handler != nil {
+		handler(Failure{Target: target, Event: event, Err: err})
 	}
 }
 
@@ -329,7 +351,7 @@ func (dispatcher *Dispatcher) clientForTarget(ctx context.Context, rawURL string
 	}
 	addresses, err := dispatcher.resolver.LookupIPAddr(ctx, parsed.Hostname())
 	if err != nil || len(addresses) == 0 {
-		return nil, errors.New("webhook destination could not be resolved")
+		return nil, &deliveryError{message: "webhook destination could not be resolved", temporary: true}
 	}
 	for _, address := range addresses {
 		if !isPublicWebhookIP(address.IP) {
@@ -534,12 +556,12 @@ func send(client *http.Client, request *http.Request) error {
 	if err != nil {
 		// url.Error includes the complete webhook URL. Discord, Slack, and
 		// custom webhook paths frequently contain credentials.
-		return errors.New("webhook request failed")
+		return &deliveryError{message: "webhook request failed", temporary: true}
 	}
 	defer func() { _ = response.Body.Close() }()
 	_, _ = io.Copy(io.Discard, io.LimitReader(response.Body, 4096))
 	if response.StatusCode < http.StatusOK || response.StatusCode >= http.StatusMultipleChoices {
-		return fmt.Errorf("webhook returned HTTP %d", response.StatusCode)
+		return responseError(response, time.Now())
 	}
 	return nil
 }

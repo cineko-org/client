@@ -159,19 +159,39 @@ func newWarmBookingPool(
 		ctx,
 		browserfactory.Task{Purpose: egress.PurposeSession, SessionKey: userID, Display: screen},
 		func(ctx context.Context, adapter *cgv.Adapter) error {
-			authenticated, err := adapter.IsAuthenticated(ctx)
-			if err != nil {
-				if errors.Is(err, cgv.ErrAuthenticationUnverified) {
-					return errors.Join(booking.ErrPermanent, err)
-				}
-				return err
-			}
-			if !authenticated {
-				return errors.Join(booking.ErrPermanent, cgv.ErrAuthenticationRequired)
-			}
-			return nil
+			return verifyBookingLogin(ctx, adapter.IsAuthenticated, loginRecheckDelay)
 		},
 	)
+}
+
+// loginRecheckDelay is the pause before a login check that got no answer is
+// repeated.
+const loginRecheckDelay = 30 * time.Second
+
+// verifyBookingLogin accepts a booking browser whose CGV login is confirmed.
+// A check without an answer is often one slow page, so it is repeated once
+// before the pool stops until the login or the demand changes.
+func verifyBookingLogin(ctx context.Context, check func(context.Context) (bool, error), recheckDelay time.Duration) error {
+	authenticated, err := check(ctx)
+	if errors.Is(err, cgv.ErrAuthenticationUnverified) {
+		timer := time.NewTimer(recheckDelay)
+		defer timer.Stop()
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-timer.C:
+		}
+		authenticated, err = check(ctx)
+	}
+	switch {
+	case errors.Is(err, cgv.ErrAuthenticationUnverified):
+		return errors.Join(booking.ErrPermanent, err)
+	case err != nil:
+		return err
+	case !authenticated:
+		return errors.Join(booking.ErrPermanent, cgv.ErrAuthenticationRequired)
+	}
+	return nil
 }
 
 func newAutomationFactory(

@@ -5,7 +5,7 @@ import { decodeDesktopProto, encodeDesktopProto } from '../../api/desktop';
 import { SettingsSchema } from '../../api/proto';
 import type { Notify } from '../../components/core/feedback';
 import { useExclusiveOperation } from '../../shared/useExclusiveOperation';
-import { hookForms, hookSettingsInput, newHookForm, type HookTargetForm } from './hookModel';
+import { announcesHeldSeats, hookForms, hookSettingsInput, newHookForm, type HookTargetForm } from './hookModel';
 import type { SettingsLoadState } from './model';
 
 export function useHookSettings(opened: boolean, notify: Notify) {
@@ -71,6 +71,15 @@ export function useHookSettings(opened: boolean, notify: Notify) {
     }
   }, [bridge, forms, loadState, notify, start]);
 
+  /** Reads the saved targets. Undefined means they could not be read. */
+  const readAnnouncesHeldSeats = useCallback(async () => {
+    try {
+      return announcesHeldSeats(decodeDesktopProto(SettingsSchema, await bridge.GetHookSettings()).webhooks);
+    } catch {
+      return undefined;
+    }
+  }, [bridge]);
+
   const add = useCallback(() => { if (!isRunning()) setForms((current) => [...current, newHookForm()]); }, [isRunning]);
   const change = useCallback((index: number, value: HookTargetForm) => {
     if (isRunning()) return;
@@ -81,5 +90,5 @@ export function useHookSettings(opened: boolean, notify: Notify) {
     setForms((current) => current.filter((_item, itemIndex) => itemIndex !== index));
   }, [isRunning]);
 
-  return { forms, loadState, saving, load, add, change, remove, save };
+  return { forms, loadState, saving, load, add, change, remove, save, readAnnouncesHeldSeats };
 }
