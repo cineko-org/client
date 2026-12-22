@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -132,6 +133,10 @@ type desktopMonitorWorker struct {
 	// hold names why the booking browser cannot take a showtime; nil when
 	// the caller cannot tell.
 	hold func() string
+	// canLook reports whether a look at the showtime can answer now, and
+	// siteQueued how many looks wait in CGV's line; nil means no line.
+	canLook    func(showtime *catalogpb.Showtime, urgent bool) bool
+	siteQueued func() int
 	// tabs is shared by everyone's workers; nil means no shared limit.
 	tabs *bookingTabBudget
 	// tabLimit bounds this worker's own tabs; zero means bookingTabLimit.
@@ -392,6 +397,8 @@ func (runtime *localMonitorRuntime) startExecutions(ctx context.Context, targets
 			continue
 		}
 	}
+	candidates = runtime.lookable(candidates)
+	capacity := runtime.openTabs()
 	waiting, reason := false, ""
 	for len(candidates) > 0 {
 		if !runtime.worker.server.CanAcceptExecution() {
@@ -399,7 +406,7 @@ func (runtime *localMonitorRuntime) startExecutions(ctx context.Context, targets
 			break
 		}
 		index, urgent := runtime.nextCandidate(candidates, rotating)
-		if index < 0 || runtime.capacity > 0 && len(runtime.active) >= runtime.capacity || rotating && !urgent && runtime.sweepFull() {
+		if index < 0 || capacity > 0 && len(runtime.active) >= capacity || rotating && !urgent && runtime.sweepFull(capacity) {
 			break
 		}
 		if !runtime.worker.tabs.tryAcquire() {
@@ -481,6 +488,28 @@ func (runtime *localMonitorRuntime) startable(targets []*localMonitorTarget) []*
 	return candidates
 }
 
+// lookable leaves out the showtimes that would only stand in CGV's line behind
+// another look. They stay candidates for the next time.
+func (runtime *localMonitorRuntime) lookable(candidates []*localMonitorTarget) []*localMonitorTarget {
+	worker := runtime.worker
+	if worker.canLook == nil {
+		return candidates
+	}
+	return slices.DeleteFunc(candidates, func(target *localMonitorTarget) bool {
+		urgent := target.signal == localMonitorSignalNewSchedule || worker.freedSeats(target) > 0
+		return !worker.canLook(target.showtime, urgent)
+	})
+}
+
+// openTabs returns how many tabs may be open. A tab in CGV's line asks for
+// nothing, so the seat pages that still answer get one in its place.
+func (runtime *localMonitorRuntime) openTabs() int {
+	if runtime.capacity > 0 && runtime.worker.siteQueued != nil && runtime.worker.siteQueued() > 0 {
+		return runtime.capacity + 1
+	}
+	return runtime.capacity
+}
+
 // releaseHeldTab ends the longest-running tab that was opened to stay on one
 // showtime, so that waiting targets get a turn once there are more targets
 // than tabs. Rounds that are already rotating end on their own.
@@ -509,8 +538,8 @@ func (runtime *localMonitorRuntime) releaseHeldTab() bool {
 // sweepFull reports whether the showtimes that merely take their turn use all
 // the tabs they may. One tab stays free of them, so that a showtime that just
 // freed seats is opened at once instead of after the looks already under way.
-func (runtime *localMonitorRuntime) sweepFull() bool {
-	if runtime.capacity <= 1 {
+func (runtime *localMonitorRuntime) sweepFull(capacity int) bool {
+	if capacity <= 1 {
 		return false
 	}
 	sweeping := 0
@@ -519,7 +548,7 @@ func (runtime *localMonitorRuntime) sweepFull() bool {
 			sweeping++
 		}
 	}
-	return sweeping >= runtime.capacity-1
+	return sweeping >= capacity-1
 }
 
 // nextCandidate picks the target to open next and reports whether it is

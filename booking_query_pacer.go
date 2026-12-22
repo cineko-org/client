@@ -30,6 +30,12 @@ const (
 	urgentQueryInterval = 3 * time.Second
 )
 
+// siteBusyAfterQueue is how long after a line another one is expected.
+const siteBusyAfterQueue = 5 * time.Minute
+
+// behindSiteQueueRetry is when a look that stayed out of the line asks again.
+const behindSiteQueueRetry = 5 * time.Second
+
 // bookingRefusedPause is the first pause after CGV refused the browser.
 const bookingRefusedPause = 15 * time.Minute
 
@@ -45,6 +51,10 @@ type bookingQueryPacer struct {
 	mu         sync.Mutex
 	failures   int
 	paused     *bookingQueryPausedError
+	// inSiteQueue counts the looks that wait in CGV's line, and siteQueueSeen
+	// is when one last entered or left it.
+	inSiteQueue   int
+	siteQueueSeen time.Time
 }
 
 // One shared failure deadline prevents another showtime from immediately
@@ -120,18 +130,68 @@ func (p *bookingQueryPacer) delay(urgent bool, now time.Time) time.Duration {
 
 // run starts the query in its turn and keeps the next ordinary one spacing
 // behind it.
-func (p *bookingQueryPacer) run(ctx context.Context, spacing time.Duration, query func() error) error {
+func (p *bookingQueryPacer) run(ctx context.Context, spacing time.Duration, query func(context.Context) error) error {
 	if err := p.claimTurn(ctx); err != nil {
 		return err
 	}
-	defer func() { p.token <- struct{}{} }()
+	queued := false
+	defer func() {
+		if !queued {
+			p.token <- struct{}{}
+		}
+	}()
 	started := time.Now()
 	p.next = started.Add(spacing)
 	// Keep the token until the read completes, so queued tabs observe its
 	// failure before issuing requests of their own. Seat claims bypass this.
-	err := query()
+	// A look that has to stand in CGV's line gives the token back: looks on
+	// open seat pages do not stand in it.
+	err := query(cgv.WithSiteQueueNotice(ctx, func() {
+		if queued {
+			return
+		}
+		queued = true
+		p.addSiteQueue(1)
+		p.token <- struct{}{}
+	}))
+	if queued {
+		p.addSiteQueue(-1)
+	}
 	p.settle(ctx, started, err)
 	return err
+}
+
+func (p *bookingQueryPacer) addSiteQueue(looks int) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.inSiteQueue += looks
+	p.siteQueueSeen = time.Now()
+}
+
+// siteQueued returns how many looks wait in CGV's line now. Any other look
+// that leaves its seat page would stand behind them.
+func (p *bookingQueryPacer) siteQueued() int {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.inSiteQueue
+}
+
+// siteBusy reports whether CGV had a line until just now, so that opening a
+// page may take minutes again.
+func (p *bookingQueryPacer) siteBusy(now time.Time) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.inSiteQueue > 0 || !p.siteQueueSeen.IsZero() && now.Sub(p.siteQueueSeen) < siteBusyAfterQueue
+}
+
+// errBehindSiteQueue keeps a look on its seat page while others wait in line.
+var errBehindSiteQueue = errors.New("other looks already wait in CGV's line")
+
+// mayLeaveSeatPage reports whether a look that has no seat page of its day may
+// go and get one. One look waits in line for all, and an urgent one beside it.
+func (p *bookingQueryPacer) mayLeaveSeatPage(urgent bool) bool {
+	queued := p.siteQueued()
+	return queued == 0 || urgent && queued == 1
 }
 
 // settle starts or ends the shared pause after a query or a refused claim.
@@ -176,12 +236,22 @@ func (p *bookingQueryPacer) pauseAfter(err error) (time.Duration, bool) {
 func (automation *bookingTabAutomation) OpenSeatSelection(ctx context.Context, task *observationpb.SeatAvailabilityTask, count int) (*seatmappb.LiveSeatObservation, error) {
 	var observation *seatmappb.LiveSeatObservation
 	automation.looked(errTabBusy)
-	err := automation.host.queryPacer.run(ctx, sweepQueryInterval, func() error {
+	err := automation.host.queryPacer.run(ctx, sweepQueryInterval, func(ctx context.Context) error {
+		// The line may have formed while this look waited for its turn.
+		open, _ := automation.SeatPageOpen()
+		if open != cgv.SeatPageKey(task.GetShowtime()) && !automation.host.queryPacer.mayLeaveSeatPage(webui.UrgentLook(ctx)) {
+			now := time.Now()
+			return &bookingQueryPausedError{since: now, after: now.Add(behindSiteQueueRetry), cause: errBehindSiteQueue}
+		}
 		var err error
 		observation, err = automation.Adapter.OpenSeatSelection(ctx, task, count)
 		return err
 	})
-	automation.looked(err)
+	if errors.Is(err, errBehindSiteQueue) {
+		automation.looked(nil) // The tab was not touched.
+	} else {
+		automation.looked(err)
+	}
 	return observation, closedShowtimeAsNotOpen(err)
 }
 
@@ -198,7 +268,7 @@ func closedShowtimeAsNotOpen(err error) error {
 func (automation *bookingTabAutomation) RefreshSeatSelection(ctx context.Context, task *observationpb.SeatAvailabilityTask) (*seatmappb.LiveSeatObservation, error) {
 	var observation *seatmappb.LiveSeatObservation
 	automation.looked(errTabBusy)
-	err := automation.host.queryPacer.run(ctx, refreshQueryInterval, func() error {
+	err := automation.host.queryPacer.run(ctx, refreshQueryInterval, func(ctx context.Context) error {
 		var err error
 		observation, err = automation.Adapter.RefreshSeatSelection(ctx, task)
 		return err

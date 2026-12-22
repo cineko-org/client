@@ -250,18 +250,22 @@ func (adapter *Adapter) seatsOf(ctx context.Context, showtime domain.Showtime) (
 // returns its seats. siteLoaded goes back to the cinema page of the site the
 // tab already shows instead of loading it.
 func (adapter *Adapter) openSeatPage(ctx context.Context, showtime domain.Showtime, siteLoaded bool) (parsedSeatSnapshot, error) {
-	openedAt := time.Now()
+	var openedAt time.Time
 	if siteLoaded {
 		// The age is that of the loaded site: its memory grows with use.
 		openedAt = adapter.seatPage.openedAt
 	}
 	adapter.seatPage = nil
 	adapter.forgetSeatResponses()
-	shown, err := adapter.openShowtime(showtime, siteLoaded)
+	shown, err := adapter.openShowtime(ctx, showtime, siteLoaded)
 	if err != nil {
 		return parsedSeatSnapshot{}, err
 	}
 	shown = displayedShowtime(shown, showtime)
+	if openedAt.IsZero() {
+		// Not before: a wait in CGV's line does not age the page.
+		openedAt = time.Now()
+	}
 	adapter.seatPage = &seatPage{showtime: shown, openedAt: openedAt}
 	// The page asks for its seats while it opens. Only when that answer does
 	// not come is it asked for again.
@@ -291,7 +295,7 @@ func (adapter *Adapter) selectableSeats(snapshot parsedSeatSnapshot) ([]domain.L
 }
 
 // chooseTheater shows the cinema page with the showtime's theater chosen.
-func (adapter *Adapter) chooseTheater(showtime domain.Showtime, siteLoaded bool) error {
+func (adapter *Adapter) chooseTheater(ctx context.Context, showtime domain.Showtime, siteLoaded bool) error {
 	region := showtime.TheaterRegion
 	if region == "" {
 		region = adapter.selectedRegion
@@ -300,21 +304,26 @@ func (adapter *Adapter) chooseTheater(showtime domain.Showtime, siteLoaded bool)
 		return fmt.Errorf("%w: theater region is unavailable", ErrUIContractChanged)
 	}
 	if siteLoaded {
-		return adapter.returnToCinema(showtime.TheaterName)
+		return adapter.returnToCinema(ctx, showtime.TheaterName)
 	}
-	return adapter.selectCinemaTheater(region, showtime.TheaterName)
+	return adapter.selectCinemaTheater(ctx, region, showtime.TheaterName)
 }
 
-func (adapter *Adapter) openShowtime(showtime domain.Showtime, siteLoaded bool) (domain.Showtime, error) {
-	if err := adapter.chooseTheater(showtime, siteLoaded); err != nil {
+func (adapter *Adapter) openShowtime(ctx context.Context, showtime domain.Showtime, siteLoaded bool) (domain.Showtime, error) {
+	if err := adapter.chooseTheater(ctx, showtime, siteLoaded); err != nil {
 		return domain.Showtime{}, err
 	}
-	if err := adapter.selectDate(showtime.Date); err != nil {
+	var rows []providerScheduleRow
+	if err := adapter.throughSiteQueue(ctx, func() (err error) {
+		if err = adapter.selectDate(showtime.Date); err != nil {
+			return err
+		}
+		if rows, err = adapter.awaitScheduleRows(showtimeSiteNo(showtime.SourceKey), showtime.Date); err != nil {
+			return fmt.Errorf("capture commanded CGV showtime: %w", err)
+		}
+		return nil
+	}); err != nil {
 		return domain.Showtime{}, err
-	}
-	rows, err := adapter.awaitScheduleRows(showtimeSiteNo(showtime.SourceKey), showtime.Date)
-	if err != nil {
-		return domain.Showtime{}, fmt.Errorf("capture commanded CGV showtime: %w", err)
 	}
 	providerShowtime, err := commandedShowtime(rows, showtime)
 	if err != nil {
@@ -327,7 +336,7 @@ func (adapter *Adapter) openShowtime(showtime domain.Showtime, siteLoaded bool) 
 	if !clicked {
 		return domain.Showtime{}, fmt.Errorf("%w: exact showtime %s was not found (tuple=%s, service_date=%s, provider_clock=%s-%s)", ErrUIContractChanged, showtime.ID, providerShowtime.SourceKey, providerShowtime.Date, providerShowtime.ProviderStartsAt, providerShowtime.ProviderEndsAt)
 	}
-	if err := adapter.waitForSeatSelectionPage(adapter.ctx); err != nil {
+	if err := adapter.waitForSeatSelectionPage(ctx); err != nil {
 		return domain.Showtime{}, err
 	}
 	nonMember, err := adapter.clickButtonExact("비회원 예매")

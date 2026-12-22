@@ -8,6 +8,7 @@ import (
 	"github.com/cineko-org/client/internal/adapters/browserfactory"
 	"github.com/cineko-org/client/internal/adapters/cgv"
 	"github.com/cineko-org/client/internal/interfaces/webui"
+	catalogpb "github.com/cineko-org/contracts/v3/gen/go/cineko/catalog"
 )
 
 // A look that finds no seats leaves its tab on the seat page. The host keeps a
@@ -39,13 +40,15 @@ type keptSeatPage struct {
 // takeSeatPage hands out the kept page for a look: one that already shows the
 // day, else the one unused for longest when no more pages may be kept or the
 // look cannot wait for a new page to load. Nil asks for a new tab. The caller
-// closes the outdated pages it gets back.
+// closes the outdated pages it gets back. No page is outdated while a new one
+// could end up in CGV's waiting line.
 func (host *bookingAutomationHost) takeSeatPage(parent *browserfactory.WarmAutomation, key string, urgent bool, now time.Time) (*keptSeatPage, []*keptSeatPage) {
+	busy := host.queryPacer.siteBusy(now)
 	host.mu.Lock()
 	defer host.mu.Unlock()
 	var fresh, outdated []*keptSeatPage
 	for _, page := range host.kept {
-		if page.parent != parent || now.Sub(page.openedAt) >= seatPageMaxAge {
+		if page.parent != parent || !busy && now.Sub(page.openedAt) >= seatPageMaxAge {
 			outdated = append(outdated, page)
 			continue
 		}
@@ -68,6 +71,23 @@ func (host *bookingAutomationHost) takeSeatPage(parent *browserfactory.WarmAutom
 	page := fresh[chosen]
 	host.kept = slices.Delete(fresh, chosen, chosen+1)
 	return page, outdated
+}
+
+// siteQueued returns how many looks wait in CGV's line.
+func (host *bookingAutomationHost) siteQueued() int { return host.queryPacer.siteQueued() }
+
+// canLook reports whether a look at the showtime can answer now. While CGV
+// keeps a tab of this browser in its waiting line, only a kept seat page of the
+// showtime's day can: another tab would stand in the same line, and the tabs
+// that can still see seats would run out. An urgent look may join once.
+func (host *bookingAutomationHost) canLook(showtime *catalogpb.Showtime, urgent bool) bool {
+	if host.queryPacer.mayLeaveSeatPage(urgent) {
+		return true
+	}
+	key := cgv.SeatPageKey(showtime)
+	host.mu.Lock()
+	defer host.mu.Unlock()
+	return slices.ContainsFunc(host.kept, func(page *keptSeatPage) bool { return page.key == key })
 }
 
 // tabFor returns a tab for the look ctx describes: a kept seat page or a new

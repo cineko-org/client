@@ -247,7 +247,7 @@ func (runtimes *userRuntimes) start(runtime *userRuntime) error {
 	runtime.app.setUserID(userID)
 	runtime.app.monitor = &desktopMonitorWorker{
 		store: runtime.store, server: server, scheduleChanged: runtime.scheduleChanged,
-		summary: shared.summary, hold: runtime.host.Hold,
+		summary: shared.summary, hold: runtime.host.Hold, canLook: runtime.host.canLook, siteQueued: runtime.host.siteQueued,
 		tabs: shared.tabs, tabLimit: shared.tabsPerUser,
 	}
 	runtime.app.startup(runtime.ctx, func(name string, _ ...any) { shared.changes.Emit(userID, name) }, func() {

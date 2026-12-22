@@ -35,7 +35,7 @@ func (adapter *Adapter) ResolveTheater(
 	if ref == nil {
 		return nil, errors.New("theater is required")
 	}
-	if err := adapter.selectCinemaTheater(ref.GetRegion(), ref.GetName()); err != nil {
+	if err := adapter.selectCinemaTheater(ctx, ref.GetRegion(), ref.GetName()); err != nil {
 		return nil, err
 	}
 	return proto.CloneOf(ref), nil
@@ -54,7 +54,7 @@ func (adapter *Adapter) DiscoverAuditoriums(
 	if theater == nil {
 		return nil, errors.New("theater is required")
 	}
-	if err := adapter.selectCinemaTheater(theater.GetRegion(), theater.GetName()); err != nil {
+	if err := adapter.selectCinemaTheater(ctx, theater.GetRegion(), theater.GetName()); err != nil {
 		return nil, err
 	}
 
@@ -116,7 +116,7 @@ func (adapter *Adapter) CaptureSchedules(
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	if err := adapter.selectCinemaTheater(theater.Region, theater.Name); err != nil {
+	if err := adapter.selectCinemaTheater(ctx, theater.Region, theater.Name); err != nil {
 		return nil, err
 	}
 	result := make([]domain.ScheduleCapture, 0, len(targetDates))
@@ -146,12 +146,14 @@ func (adapter *Adapter) CaptureSchedules(
 	return result, nil
 }
 
-func (adapter *Adapter) selectCinemaTheater(region, theater string) error {
+func (adapter *Adapter) selectCinemaTheater(ctx context.Context, region, theater string) error {
 	adapter.resetScheduleResponses()
 	if err := adapter.navigate(bookingCinemaURL); err != nil {
 		return fmt.Errorf("open CGV cinema booking: %w", err)
 	}
-	if err := adapter.selectCinemaControls(region, theater); err != nil {
+	if err := adapter.throughSiteQueue(ctx, func() error {
+		return adapter.selectCinemaControls(region, theater)
+	}); err != nil {
 		return err
 	}
 	if err := adapter.wait(200 * time.Millisecond); err != nil {
