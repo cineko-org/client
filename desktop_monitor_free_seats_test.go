@@ -180,3 +180,33 @@ func TestAnUrgentLookDoesNotMoveTheShowtimeInTheSweep(t *testing.T) {
 		}
 	}
 }
+
+func TestGrowthDuringASharedPauseWaitsForItsLook(t *testing.T) {
+	store := newMonitorExecutionStore(true, "one", "two")
+	showtime := store.catalog.GetShowtimes()[1]
+	paused := bookingHoldQueries
+	worker := &desktopMonitorWorker{store: store, server: monitorWakeServer{}, hold: func() string { return paused }}
+	runtime := &localMonitorRuntime{worker: worker, active: map[string]*localMonitorExecution{}}
+	runtime.refresh(t.Context())
+	showtime.SetAvailableSeats(5)
+	runtime.refresh(t.Context())
+	inventory, err := worker.inventory(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	target, late := inventory.targets[1], time.Now().Add(time.Hour)
+	if got := worker.mostFreedSeats(inventory.targets, late); got != 1 {
+		t.Fatalf("chose %d after the pause, want the showtime that freed seats during it", got)
+	}
+	// A look that meets the next pause has not read them either.
+	execution := &localMonitorExecution{target: target, freed: 5, grewAt: time.Now(), unread: true}
+	worker.markAttempt(target, time.Now())
+	worker.restoreFreedSeats(execution)
+	if !worker.urgent(target, late) {
+		t.Fatal("freed seats that no look read are forgotten")
+	}
+	worker.markAttempt(target, time.Now())
+	if worker.urgent(target, late) {
+		t.Fatal("the freed seats stay urgent after their look")
+	}
+}

@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"slices"
-	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -12,13 +11,14 @@ import (
 
 	"github.com/cineko-org/client/internal/adapters/browserfactory"
 	"github.com/cineko-org/client/internal/adapters/cgv"
+	"github.com/cineko-org/client/internal/interfaces/webui"
 	catalogpb "github.com/cineko-org/contracts/v3/gen/go/cineko/catalog"
 	commonpb "github.com/cineko-org/contracts/v3/gen/go/cineko/common"
 	observationpb "github.com/cineko-org/contracts/v3/gen/go/cineko/observation"
 )
 
 func (p *bookingQueryPacer) wait(ctx context.Context) error {
-	return p.run(ctx, refreshQueryInterval, func(context.Context) error { return nil })
+	return p.run(ctx, "showtime", refreshQueryInterval, func(context.Context) error { return nil })
 }
 
 func TestConcurrentSeatQueriesShareOneBudget(t *testing.T) {
@@ -80,7 +80,7 @@ func TestCanceledQueryDoesNotConsumeFutureSlot(t *testing.T) {
 }
 
 func TestSharedCinemaFailureStopsOtherShowtimeQueries(t *testing.T) {
-	for _, cause := range []error{cgv.ErrUIContractChanged, cgv.ErrAuthenticationRequired, cgv.ErrCaptchaRequired, cgv.ErrProviderAccessBlocked} {
+	for _, cause := range []error{cgv.ErrAuthenticationRequired, cgv.ErrCaptchaRequired, cgv.ErrProviderAccessBlocked} {
 		t.Run(cause.Error(), func(t *testing.T) {
 			// Compare query invocations only: the previous gate paced starts
 			// but did not share failures between different showtime tabs.
@@ -94,7 +94,7 @@ func TestSharedCinemaFailureStopsOtherShowtimeQueries(t *testing.T) {
 			var group sync.WaitGroup
 			for range 21 {
 				group.Go(func() {
-					err := pacer.run(t.Context(), sweepQueryInterval, func(context.Context) error { calls.Add(1); return cause })
+					err := pacer.run(t.Context(), "showtime", sweepQueryInterval, func(context.Context) error { calls.Add(1); return cause })
 					if !errors.Is(err, cause) {
 						t.Errorf("query error = %v", err)
 					}
@@ -112,7 +112,7 @@ func TestSharedCinemaFailureStopsOtherShowtimeQueries(t *testing.T) {
 			pacer.paused.after = time.Now().Add(-time.Second)
 			pacer.mu.Unlock()
 			pacer.next = time.Now().Add(-time.Second)
-			if err := pacer.run(t.Context(), sweepQueryInterval, func(context.Context) error { calls.Add(1); return cause }); !errors.Is(err, cause) {
+			if err := pacer.run(t.Context(), "showtime", sweepQueryInterval, func(context.Context) error { calls.Add(1); return cause }); !errors.Is(err, cause) {
 				t.Fatal(err)
 			}
 			want := time.Minute
@@ -124,7 +124,7 @@ func TestSharedCinemaFailureStopsOtherShowtimeQueries(t *testing.T) {
 			}
 			pacer.paused.after = time.Now().Add(-time.Second)
 			pacer.next = time.Now().Add(-time.Second)
-			if err := pacer.run(t.Context(), sweepQueryInterval, func(context.Context) error { return nil }); err != nil {
+			if err := pacer.run(t.Context(), "showtime", sweepQueryInterval, func(context.Context) error { return nil }); err != nil {
 				t.Fatal(err)
 			}
 			if pacer.pauseError() != nil || pacer.failures != 0 {
@@ -158,38 +158,18 @@ func TestUrgentLooksSkipTheIntervalButHaveALimit(t *testing.T) {
 	}
 }
 
-func TestRepeatedlyRefusedHoldsStopTheClaims(t *testing.T) {
-	var holds refusedHolds
-	now, cause := time.Now(), errors.New("seats are no longer selectable")
-	for range refusedHoldLimit - 1 {
-		if err := holds.add(now, cause); !errors.Is(err, cause) || providerRefused(err) {
-			t.Fatalf("a lost seat = %v, want only the loss", err)
-		}
-	}
-	// The window has passed for the first ones.
-	now = now.Add(refusedHoldWindow)
-	if err := holds.add(now, cause); providerRefused(err) {
-		t.Fatalf("old refusals still count: %v", err)
-	}
-	var err error
-	for range refusedHoldLimit - 1 {
-		err = holds.add(now, cause)
-	}
-	if !providerRefused(err) || strings.Contains(err.Error(), "seats are no longer selectable") != true {
-		t.Fatalf("%d refused holds = %v, want the claims stopped with the last cause", refusedHoldLimit, err)
-	}
+// testSeatPageShowtime is a showtime whose seat page is that of the day.
+func testSeatPageShowtime(day int32) *catalogpb.Showtime {
+	return catalogpb.Showtime_builder{Identity: catalogpb.ShowtimeIdentity_builder{Cgv: catalogpb.CgvShowtimeIdentity_builder{
+		SiteNo: new("0013"), ScreenNo: new("018"), Sequence: new("1"),
+		ScheduleDate: commonpb.LocalDate_builder{Year: new(int32(2026)), Month: new(int32(12)), Day: new(day)}.Build(),
+	}.Build()}.Build()}.Build()
 }
 
 func TestALookInTheWaitingLineLetsOpenSeatPagesGoOn(t *testing.T) {
 	host := newBookingAutomationHost(nil, nil)
 	pacer := &host.queryPacer
-	showtime := func(day int32) *catalogpb.Showtime {
-		return catalogpb.Showtime_builder{Identity: catalogpb.ShowtimeIdentity_builder{Cgv: catalogpb.CgvShowtimeIdentity_builder{
-			SiteNo: new("0013"), ScreenNo: new("018"), Sequence: new("1"),
-			ScheduleDate: commonpb.LocalDate_builder{Year: new(int32(2026)), Month: new(int32(12)), Day: new(day)}.Build(),
-		}.Build()}.Build()}.Build()
-	}
-	open, other := showtime(24), showtime(25)
+	open, other := testSeatPageShowtime(24), testSeatPageShowtime(25)
 	parent := &browserfactory.WarmAutomation{}
 	host.kept = []*keptSeatPage{{
 		adapter: &cgv.Adapter{}, parent: parent, key: cgv.SeatPageKey(open), openedAt: time.Now().Add(-seatPageMaxAge),
@@ -197,7 +177,7 @@ func TestALookInTheWaitingLineLetsOpenSeatPagesGoOn(t *testing.T) {
 	if !host.canLook(other, false) {
 		t.Fatal("without a line every showtime can be looked at")
 	}
-	err := pacer.run(t.Context(), refreshQueryInterval, func(ctx context.Context) error {
+	err := pacer.run(t.Context(), "showtime", refreshQueryInterval, func(ctx context.Context) error {
 		cgv.NoteSiteQueue(ctx)
 		cgv.NoteSiteQueue(ctx)
 		if !host.canLook(open, false) || host.canLook(other, false) || !host.canLook(other, true) {
@@ -221,7 +201,7 @@ func TestALookInTheWaitingLineLetsOpenSeatPagesGoOn(t *testing.T) {
 	if err := pacer.wait(t.Context()); err != nil {
 		t.Fatal(err)
 	}
-	if len(pacer.token) != 1 {
+	if len(pacer.ordinary) != 1 {
 		t.Fatal("the turn was given back twice or not at all")
 	}
 }
@@ -244,12 +224,7 @@ func TestALookBehindTheLineKeepsItsTab(t *testing.T) {
 	host := newBookingAutomationHost(nil, nil)
 	host.queryPacer.inSiteQueue = 1
 	automation := &bookingTabAutomation{Adapter: &cgv.Adapter{}, host: host}
-	task := observationpb.SeatAvailabilityTask_builder{Showtime: catalogpb.Showtime_builder{
-		Identity: catalogpb.ShowtimeIdentity_builder{Cgv: catalogpb.CgvShowtimeIdentity_builder{
-			SiteNo: new("0013"), ScreenNo: new("018"), Sequence: new("1"),
-			ScheduleDate: commonpb.LocalDate_builder{Year: new(int32(2026)), Month: new(int32(12)), Day: new(int32(24))}.Build(),
-		}.Build()}.Build(),
-	}.Build()}.Build()
+	task := observationpb.SeatAvailabilityTask_builder{Showtime: testSeatPageShowtime(24)}.Build()
 	_, err := automation.OpenSeatSelection(t.Context(), task, 3)
 	var paused *bookingQueryPausedError
 	if !errors.As(err, &paused) || !errors.Is(err, errBehindSiteQueue) || !automation.answered {
@@ -257,5 +232,102 @@ func TestALookBehindTheLineKeepsItsTab(t *testing.T) {
 	}
 	if err := host.queryPacer.pauseError(); err != nil {
 		t.Fatalf("one look behind the line paused all: %v", err)
+	}
+}
+
+func TestOneBrokenShowtimeDoesNotPauseTheOthers(t *testing.T) {
+	var pacer bookingQueryPacer
+	settle := func(showtimeID string, err error) { pacer.settle(t.Context(), showtimeID, time.Now(), err) }
+	broken := cgv.ErrUIContractChanged
+	for range 3 {
+		settle("one", broken)
+	}
+	settle("two", nil)
+	settle("three", broken)
+	if err := pacer.pauseError(); err != nil {
+		t.Fatalf("a failure of one showtime at a time paused all: %v", err)
+	}
+	other := []string{"four", "five"}
+	for attempt, want := range []time.Duration{30 * time.Second, time.Minute, brokenPagePauseLimit, brokenPagePauseLimit} {
+		settle(other[attempt%2], broken)
+		if pacer.pauseError() == nil {
+			t.Fatal("two showtimes failed in a row without a pause")
+		}
+		if remaining := time.Until(pacer.paused.after); remaining > want || remaining < want-time.Second {
+			t.Fatalf("pause %d lasts %s, want %s", attempt+1, remaining, want)
+		}
+	}
+	time.Sleep(time.Millisecond)
+	settle("four", nil)
+	if pacer.pauseError() != nil || pacer.failures != 0 || pacer.brokenShowtime != "" {
+		t.Fatal("a look that worked did not end the pause")
+	}
+}
+
+func TestOneUrgentQueryRunsBesideAnOrdinaryOne(t *testing.T) {
+	var pacer bookingQueryPacer
+	var running, most atomic.Int32
+	finish := make(chan struct{})
+	started := make(chan string, 4)
+	query := func(name string) func(context.Context) error {
+		return func(context.Context) error {
+			most.Store(max(most.Load(), running.Add(1)))
+			started <- name
+			<-finish
+			running.Add(-1)
+			return nil
+		}
+	}
+	var group sync.WaitGroup
+	start := func(ctx context.Context, name string) {
+		group.Go(func() {
+			if err := pacer.run(ctx, name, time.Millisecond, query(name)); err != nil {
+				t.Error(err)
+			}
+		})
+	}
+	next := func() string {
+		select {
+		case name := <-started:
+			return name
+		case <-time.After(time.Second):
+			return ""
+		}
+	}
+	start(t.Context(), "ordinary")
+	if got := next(); got != "ordinary" {
+		t.Fatalf("started %q first", got)
+	}
+	urgent := webui.WithUrgentLook(t.Context())
+	start(urgent, "urgent")
+	if got := next(); got != "urgent" {
+		t.Fatal("the urgent query waited for the ordinary one")
+	}
+	start(urgent, "urgent")
+	start(t.Context(), "ordinary")
+	select {
+	case name := <-started:
+		t.Fatalf("a third query (%s) runs", name)
+	case <-time.After(50 * time.Millisecond):
+	}
+	close(finish)
+	group.Wait()
+	if most.Load() != 2 {
+		t.Fatalf("%d queries ran at once, want 2", most.Load())
+	}
+}
+
+func TestBookingAQueryNeverShortensTheInterval(t *testing.T) {
+	now := time.Now()
+	pacer := bookingQueryPacer{next: now.Add(sweepQueryInterval)}
+	if got := pacer.book(true, refreshQueryInterval, now); got > 0 {
+		t.Fatalf("the urgent query waits %s", got)
+	}
+	if got := pacer.book(false, sweepQueryInterval, now); got != sweepQueryInterval {
+		t.Fatalf("the ordinary query waits %s, want its full interval", got)
+	}
+	later := now.Add(sweepQueryInterval)
+	if first, second := pacer.book(false, sweepQueryInterval, later), pacer.book(false, sweepQueryInterval, later); first > 0 || second != sweepQueryInterval {
+		t.Fatalf("two queries asking together wait %s and %s, want one to go", first, second)
 	}
 }

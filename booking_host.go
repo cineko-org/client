@@ -49,6 +49,8 @@ type bookingTabAutomation struct {
 	closed   bool
 	// answered is set while the latest look on the tab read its seats.
 	answered bool
+	// refused is set once the latest look had a hold refused.
+	refused bool
 	// release detaches the tab from its look. It reports false when the look
 	// was canceled first.
 	release func() bool
@@ -230,14 +232,15 @@ func (host *bookingAutomationHost) PreparePayment(
 	started := time.Now()
 	reservation, err := automation.Adapter.PreparePayment(ctx, showtime, labels)
 	if err != nil {
-		if errors.Is(err, cgv.ErrSeatHoldRefused) {
-			err = host.refusedHolds.add(time.Now(), err)
+		if errors.Is(err, cgv.ErrSeatHoldRefused) && automation.firstRefusal() {
+			err = host.refusedHolds.add(refusedHold{at: time.Now(), showtimeID: showtime.GetId(), labels: labels}, err)
 		}
 		if providerRefused(err) {
-			host.queryPacer.settle(ctx, started, err)
+			host.queryPacer.settle(ctx, showtime.GetId(), started, err)
 		}
 		return nil, err
 	}
+	host.refusedHolds.clear()
 	host.mu.Lock()
 	if !host.closed && host.parent == automation.parent {
 		host.winner = automation

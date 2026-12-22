@@ -12,8 +12,8 @@ import (
 	"sync"
 	"time"
 
-	"github.com/cineko-org/client/internal/adapters/cgv"
 	"github.com/cineko-org/client/internal/application"
+	"github.com/cineko-org/client/internal/domain"
 	"github.com/cineko-org/client/internal/interfaces/webui"
 	"github.com/cineko-org/client/internal/logging"
 	catalogpb "github.com/cineko-org/contracts/v3/gen/go/cineko/catalog"
@@ -142,10 +142,17 @@ type desktopMonitorWorker struct {
 	// tabLimit bounds this worker's own tabs; zero means bookingTabLimit.
 	tabLimit int
 
-	initializedMonitors map[string]struct{}
-	knownTargets        map[string]struct{}
-	newTargets          map[string]time.Time
-	lastAttempt         map[string]time.Time
+	// inventories counts the inventories so far, listings the showtimes they
+	// had, and monitorSeen the last one each monitor was active in.
+	inventories int
+	listings    map[string]*showtimeListing
+	monitorSeen map[string]int
+	// newTargets holds the newly opened showtimes whose seats nobody has read
+	// yet, with the time of their discovery.
+	newTargets map[string]time.Time
+	// contested holds the showtimes that just lost seats to someone faster.
+	contested   map[string]struct{}
+	lastAttempt map[string]time.Time
 	// lastTurn is when each showtime last had its turn in the sweep. Urgent
 	// looks leave it alone: they would pull showtimes out of their day's
 	// group, and every change of day costs ten times the requests.
@@ -178,8 +185,12 @@ type localMonitorExecution struct {
 	// urgent marks a showtime that just opened or freed seats.
 	urgent bool
 	// freed and grewAt say what made the showtime urgent.
-	freed     int
-	grewAt    time.Time
+	freed  int
+	grewAt time.Time
+	// unread is the trend's own: no look has read the freed seats so far.
+	unread bool
+	// openedAt is when a new schedule was discovered.
+	openedAt  time.Time
 	startedAt time.Time
 }
 
@@ -190,7 +201,12 @@ func (execution *localMonitorExecution) holdsTab() bool {
 
 type localMonitorInventory struct {
 	activeMonitorIDs []string
-	targets          []*localMonitorTarget
+	// unresolved names the active monitors whose preset could not be read.
+	unresolved map[string]bool
+	targets    []*localMonitorTarget
+	// listed holds every showtime of the catalog, whether a monitor matches
+	// it or not.
+	listed []*catalogpb.Showtime
 }
 
 func (worker *desktopMonitorWorker) Run(ctx context.Context) error {
@@ -242,20 +258,15 @@ type localMonitorRuntime struct {
 	waitSince    time.Time
 	waitReported bool
 	retries      map[string]localMonitorRetry
+	// contestedLooks holds when each showtime was sent back to the front.
+	contestedLooks map[string][]time.Time
 	// capacity is the most tabs open at once; zero means no limit.
 	capacity int
 }
 
-type localMonitorRetry struct {
-	after    time.Time
-	failures int
-}
-
 func (runtime *localMonitorRuntime) cancelAll() {
 	for key, execution := range runtime.active {
-		execution.cancel()
-		logMonitorCancellation(execution.target, "monitor_stopped_or_other_tab_won")
-		delete(runtime.active, key)
+		runtime.cancelExecution(key, execution, "monitor_stopped_or_other_tab_won")
 	}
 }
 
@@ -275,57 +286,35 @@ func (runtime *localMonitorRuntime) handleResult(ctx context.Context, result loc
 		runtime.cancelAll()
 		return
 	}
-	if errors.Is(result.err, context.Canceled) {
+	switch {
+	case errors.Is(result.err, context.Canceled):
 		logMonitorCancellation(result.execution.target, "execution_context_canceled")
-	} else {
-		if !errors.Is(result.err, application.ErrSeatUnavailable) && !errors.Is(result.err, application.ErrBookingNotOpen) {
-			runtime.worker.restoreFreedSeats(result.execution.target, result.execution.freed, result.execution.grewAt)
-		}
-		if runtime.recordSharedQueryPause(key, result) {
-			return
-		}
+		runtime.worker.restoreSignals(result.execution)
+		retry := runtime.retries[key]
+		retry.after, retry.since = time.Now().Add(canceledLookRetry), result.execution.startedAt
+		runtime.setRetry(key, retry)
+	case runtime.recordSharedQueryPause(key, result):
+	case errors.Is(result.err, application.ErrSeatsContested):
+		logLocalMonitorFailure(ctx, result)
+		runtime.lookAgain(ctx, key, result)
+	default:
 		logLocalMonitorFailure(ctx, result)
 		if roundEndedWithoutRetry(result) {
 			delete(runtime.retries, key)
 			return
 		}
-		if runtime.retries == nil {
-			runtime.retries = make(map[string]localMonitorRetry)
-		}
-		retry := runtime.retries[key]
-		retry.failures++
-		delay := min(30*time.Second*time.Duration(1<<min(retry.failures-1, 5)), 15*time.Minute)
-		retry.after = time.Now().Add(delay)
-		runtime.retries[key] = retry
-		// Infrastructure failures must not consume a newly opened schedule.
-		// A completed no-seat round remains one-shot when cancellation watching is off.
-		if result.signal == localMonitorSignalNewSchedule &&
-			!errors.Is(result.err, application.ErrSeatUnavailable) && !errors.Is(result.err, application.ErrBookingNotOpen) {
-			runtime.worker.ensureTargetState()
-			runtime.worker.newTargets[key] = time.Now()
-		}
-		logging.Info(ctx, "monitor.execution.retry.scheduled", "event", "monitor.execution.retry.scheduled",
-			"scenario", "booking_monitoring", "monitor_id", result.monitorID, "showtime_id", result.showtimeID,
-			"retry_at", retry.after, "retry_after_ms", delay.Milliseconds(), "failures", retry.failures)
-		if errors.Is(result.err, cgv.ErrAuthenticationRequired) {
-			if reporter, ok := runtime.worker.server.(interface{ NotifyBookingPreparationFailed(error, bool) }); ok {
-				reporter.NotifyBookingPreparationFailed(result.err, true)
-			}
-		}
+		runtime.backOff(ctx, key, result)
 	}
 }
 
 // roundEndedWithoutRetry reports whether a round that found no seats is
 // simply over. A rotating round goes back in line and is opened again when its
 // turn comes, except for a closed showtime, which keeps its backoff so it does
-// not cost a tab every turn. Without cancellation watching a round is one-shot.
+// not cost a tab every turn. Without cancellation watching a round is one-shot
+// once CGV takes bookings for the showtime.
 func roundEndedWithoutRetry(result localMonitorResult) bool {
-	unavailable := errors.Is(result.err, application.ErrSeatUnavailable)
-	notOpen := errors.Is(result.err, application.ErrBookingNotOpen)
-	if result.execution.rotating && unavailable && !notOpen {
-		return true
-	}
-	return !result.execution.target.watchCancellations && (unavailable || notOpen)
+	return errors.Is(result.err, application.ErrSeatUnavailable) && !errors.Is(result.err, application.ErrBookingNotOpen) &&
+		(result.execution.rotating || !result.execution.target.watchCancellations)
 }
 
 func (runtime *localMonitorRuntime) recordSharedQueryPause(key string, result localMonitorResult) bool {
@@ -333,19 +322,14 @@ func (runtime *localMonitorRuntime) recordSharedQueryPause(key string, result lo
 	if !errors.As(result.err, &paused) {
 		return false
 	}
-	if runtime.retries == nil {
-		runtime.retries = make(map[string]localMonitorRetry)
-	}
-	runtime.retries[key] = localMonitorRetry{after: paused.after}
-	if result.signal == localMonitorSignalNewSchedule {
-		runtime.worker.ensureTargetState()
-		runtime.worker.newTargets[key] = time.Now()
-	}
+	runtime.setRetry(key, localMonitorRetry{after: paused.after, since: result.execution.startedAt})
+	runtime.worker.restoreSignals(result.execution)
 	return true // The shared failure is already logged once by the query gate.
 }
 
 func logLocalMonitorFailure(ctx context.Context, result localMonitorResult) {
-	if errors.Is(result.err, application.ErrSeatUnavailable) || errors.Is(result.err, application.ErrBookingNotOpen) {
+	if errors.Is(result.err, application.ErrSeatUnavailable) || errors.Is(result.err, application.ErrBookingNotOpen) ||
+		errors.Is(result.err, application.ErrSeatsContested) {
 		logging.Info(ctx, "monitor.execution.completed",
 			"event", "monitor.execution.completed", "scenario", "booking_monitoring",
 			"operation", "watch_showtime_tab", "outcome", "unavailable",
@@ -365,7 +349,11 @@ func (runtime *localMonitorRuntime) refresh(ctx context.Context) {
 			"active monitors resolve against the local catalog", "target selection failed", err)
 		return
 	}
-	runtime.worker.observeInventory(ctx, inventory, time.Now())
+	now := time.Now()
+	runtime.worker.observeInventory(ctx, inventory, now)
+	if runtime.worker.hold != nil && runtime.worker.hold() == bookingHoldQueries {
+		runtime.worker.keepFreedSeats(now)
+	}
 	runtime.removeStaleExecutions(inventory.targets)
 	runtime.startExecutions(ctx, inventory.targets)
 }
@@ -382,9 +370,7 @@ func (runtime *localMonitorRuntime) removeStaleExecutions(targets []*localMonito
 		if keep && (target.watchCancellations || !execution.target.watchCancellations) {
 			continue
 		}
-		execution.cancel()
-		logMonitorCancellation(execution.target, "target_removed")
-		delete(runtime.active, key)
+		runtime.cancelExecution(key, execution, "target_removed")
 	}
 }
 
@@ -475,12 +461,13 @@ func (runtime *localMonitorRuntime) execute(ctx context.Context, execution *loca
 // startable lists the targets that could be opened now.
 func (runtime *localMonitorRuntime) startable(targets []*localMonitorTarget) []*localMonitorTarget {
 	candidates := make([]*localMonitorTarget, 0, len(targets))
+	now := time.Now()
 	for _, target := range targets {
 		key := localMonitorTargetKey(target)
 		if key == "" || runtime.active[key] != nil || !localMonitorTargetRunnable(target) {
 			continue
 		}
-		if time.Now().Before(runtime.retries[key].after) {
+		if runtime.waits(target, now) {
 			continue
 		}
 		candidates = append(candidates, target)
@@ -495,9 +482,9 @@ func (runtime *localMonitorRuntime) lookable(candidates []*localMonitorTarget) [
 	if worker.canLook == nil {
 		return candidates
 	}
+	now := time.Now()
 	return slices.DeleteFunc(candidates, func(target *localMonitorTarget) bool {
-		urgent := target.signal == localMonitorSignalNewSchedule || worker.freedSeats(target) > 0
-		return !worker.canLook(target.showtime, urgent)
+		return !worker.canLook(target.showtime, worker.urgent(target, now))
 	})
 }
 
@@ -527,11 +514,9 @@ func (runtime *localMonitorRuntime) releaseHeldTab() bool {
 		return false
 	}
 	execution := runtime.active[oldestKey]
-	execution.cancel()
 	runtime.worker.markAttempt(execution.target, time.Now())
 	runtime.worker.lastTurn[oldestKey] = time.Now()
-	logMonitorCancellation(execution.target, "tab_released_for_rotation")
-	delete(runtime.active, oldestKey)
+	runtime.cancelExecution(oldestKey, execution, "tab_released_for_rotation")
 	return true
 }
 
@@ -552,23 +537,32 @@ func (runtime *localMonitorRuntime) sweepFull(capacity int) bool {
 }
 
 // nextCandidate picks the target to open next and reports whether it is
-// urgent. A newly opened schedule goes first, then a showtime whose free
-// seats just grew. The others follow in the order of their last turn, which
-// keeps the showtimes of one day together: they share a seat page, and
-// changing the day costs a longer way. It returns -1 when none is due.
+// urgent. A showtime that just lost seats to someone faster goes first, then a
+// newly opened schedule, then a showtime whose free seats just grew, and then
+// the openings that had a look already, so that waiting for CGV to take
+// bookings holds up nothing else. The others follow in the order of their last
+// turn, which keeps the showtimes of one day together: they share a seat page,
+// and changing the day costs a longer way. It returns -1 when none is due.
 func (runtime *localMonitorRuntime) nextCandidate(candidates []*localMonitorTarget, rotating bool) (index int, urgent bool) {
-	runtime.worker.ensureTargetState()
+	worker := runtime.worker
+	worker.ensureTargetState()
 	now := time.Now()
-	if index := leastRecent(candidates, runtime.worker.lastAttempt, func(target *localMonitorTarget) bool {
-		return target.signal == localMonitorSignalNewSchedule
-	}); index >= 0 {
-		return index, true
+	for _, choose := range []func() int{
+		func() int { return leastRecent(candidates, worker.lastAttempt, worker.lostSeats) },
+		func() int { return worker.firstOpening(candidates) },
+		func() int { return worker.mostFreedSeats(candidates, now) },
+		func() int {
+			return leastRecent(candidates, worker.lastAttempt, func(target *localMonitorTarget) bool {
+				return target.signal == localMonitorSignalNewSchedule
+			})
+		},
+	} {
+		if index := choose(); index >= 0 {
+			return index, true
+		}
 	}
-	if index := runtime.worker.mostFreedSeats(candidates, now); index >= 0 {
-		return index, true
-	}
-	return leastRecent(candidates, runtime.worker.lastTurn, func(target *localMonitorTarget) bool {
-		return !rotating || runtime.worker.sweepDue(target, now)
+	return leastRecent(candidates, worker.lastTurn, func(target *localMonitorTarget) bool {
+		return !rotating || worker.sweepDue(target, now)
 	}), false
 }
 
@@ -612,25 +606,28 @@ func (runtime *localMonitorRuntime) startExecution(
 	rotating, urgent bool,
 ) {
 	started := time.Now()
-	freed, grewAt := runtime.worker.freedSeats(target), time.Time{}
+	executionContext, cancel := context.WithCancel(ctx)
+	execution := &localMonitorExecution{target: target, cancel: cancel, rotating: rotating, urgent: urgent, startedAt: started}
+	execution.openedAt = started
+	if openedAt, opened := runtime.worker.newTargets[key]; opened {
+		execution.openedAt = openedAt
+	}
 	fields := []any{}
-	if freed > 0 {
-		grewAt = runtime.worker.freeSeats[key].grewAt
-		fields = append(fields, "freed_ms_ago", started.Sub(grewAt).Milliseconds())
+	if freed := runtime.worker.freedSeats(target); freed > 0 {
+		trend := runtime.worker.freeSeats[key]
+		execution.freed, execution.grewAt, execution.unread = freed, trend.grewAt, trend.unread
+		fields = append(fields, "freed_ms_ago", started.Sub(trend.grewAt).Milliseconds())
 	}
 	runtime.worker.markAttempt(target, started)
 	if !urgent {
 		runtime.worker.lastTurn[key] = started
 	}
-	executionContext, cancel := context.WithCancel(ctx)
-	execution := &localMonitorExecution{target: target, cancel: cancel, rotating: rotating, urgent: urgent,
-		freed: freed, grewAt: grewAt, startedAt: started}
 	runtime.active[key] = execution
 	logging.Info(ctx, "monitor.execution.started",
 		append([]any{"event", "monitor.execution.started", "scenario", "booking_monitoring",
 			"operation", "watch_showtime_tab", "outcome", "started",
 			"monitor_id", target.monitorID, "showtime_id", target.showtime.GetId(), "signal_kind", target.signal,
-			"active_executions", len(runtime.active), "rotating", rotating, "urgent", urgent, "freed_seats", freed}, fields...)...)
+			"active_executions", len(runtime.active), "rotating", rotating, "urgent", urgent, "freed_seats", execution.freed}, fields...)...)
 	go func() {
 		err := runtime.execute(executionContext, execution)
 		runtime.worker.tabs.release()
@@ -659,7 +656,9 @@ func (worker *desktopMonitorWorker) inventory(ctx context.Context) (*localMonito
 	if locationErr == nil {
 		now = now.In(location)
 	}
-	inventory := &localMonitorInventory{targets: make([]*localMonitorTarget, 0)}
+	inventory := &localMonitorInventory{
+		unresolved: make(map[string]bool), targets: make([]*localMonitorTarget, 0), listed: catalog.GetShowtimes(),
+	}
 	for _, resource := range monitors {
 		monitor := resource.GetMonitor()
 		if !localMonitorActive(monitor) {
@@ -667,6 +666,7 @@ func (worker *desktopMonitorWorker) inventory(ctx context.Context) (*localMonito
 		}
 		inventory.activeMonitorIDs = append(inventory.activeMonitorIDs, monitor.GetId())
 		presetResource, err := worker.store.GetPreset(ctx, monitor.GetPresetId())
+		inventory.unresolved[monitor.GetId()] = err != nil || presetResource.GetPreset() == nil
 		if err != nil {
 			logging.ErrorUnexpected(ctx, "monitor.preset.read.failed", "booking_monitoring", "resolve_monitor_preset",
 				"active monitor references an existing preset", "preset read failed", err,
@@ -706,32 +706,24 @@ func (worker *desktopMonitorWorker) observeInventory(
 	if inventory == nil {
 		return nil
 	}
-	wasInitialized := make(map[string]bool, len(inventory.activeMonitorIDs))
 	owner := ""
 	if worker.store != nil {
 		owner = worker.store.UserID()
 	}
 	worker.summary.inventoryFor(owner, inventory.activeMonitorIDs, discoveredAt)
 	worker.trackFreeSeats(inventory.targets, discoveredAt)
-	for _, monitorID := range inventory.activeMonitorIDs {
-		_, wasInitialized[monitorID] = worker.initializedMonitors[monitorID]
-		worker.initializedMonitors[monitorID] = struct{}{}
-	}
+	worker.trackListings(inventory, discoveredAt)
 	newTargets := make([]*localMonitorTarget, 0)
 	for _, target := range inventory.targets {
 		key := localMonitorTargetKey(target)
 		if key == "" {
 			continue
 		}
-		if _, known := worker.knownTargets[key]; known {
+		if !worker.openedSinceLastSeen(target) {
 			if _, newlyOpened := worker.newTargets[key]; newlyOpened {
 				target.signal = localMonitorSignalNewSchedule
 				newTargets = append(newTargets, target)
 			}
-			continue
-		}
-		worker.knownTargets[key] = struct{}{}
-		if !wasInitialized[target.monitorID] {
 			continue
 		}
 		worker.newTargets[key] = discoveredAt
@@ -744,6 +736,7 @@ func (worker *desktopMonitorWorker) observeInventory(
 			"monitor_id", target.monitorID, "showtime_id", target.showtime.GetId(),
 			"starts_at", target.showtime.GetStartsAt().AsTime(), "discovered_at", discoveredAt)
 	}
+	worker.noteMonitorsSeen(inventory)
 	return newTargets
 }
 
@@ -798,14 +791,18 @@ func (worker *desktopMonitorWorker) markAttempt(target *localMonitorTarget, atte
 	worker.lastAttempt[key] = attemptedAt
 	delete(worker.freeSeats, key)
 	delete(worker.newTargets, key)
+	delete(worker.contested, key)
 }
 
 func (worker *desktopMonitorWorker) ensureTargetState() {
-	if worker.initializedMonitors == nil {
-		worker.initializedMonitors = make(map[string]struct{})
+	if worker.listings == nil {
+		worker.listings = make(map[string]*showtimeListing)
 	}
-	if worker.knownTargets == nil {
-		worker.knownTargets = make(map[string]struct{})
+	if worker.monitorSeen == nil {
+		worker.monitorSeen = make(map[string]int)
+	}
+	if worker.contested == nil {
+		worker.contested = make(map[string]struct{})
 	}
 	if worker.newTargets == nil {
 		worker.newTargets = make(map[string]time.Time)
@@ -849,24 +846,8 @@ func localShowtimeMatches(
 	if !localShowtimeIdentityMatches(monitor, preset, showtime) || !showtime.GetStartsAt().AsTime().After(now) {
 		return false
 	}
-	startsAt := showtime.GetStartsAt().AsTime().In(now.Location())
-	if !localMonitorTimeMatches(monitor, startsAt) || !application.ShowtimeFarEnoughAhead(monitor, showtime, now) {
-		return false
-	}
-	weekdays := monitor.GetTargetWeekdays()
-	if len(weekdays) > 0 {
-		matched := false
-		for _, weekday := range weekdays {
-			if int64(startsAt.Weekday()) == int64(weekday) {
-				matched = true
-				break
-			}
-		}
-		if !matched {
-			return false
-		}
-	}
-	return true
+	return localMonitorTimeMatches(monitor, showtime.GetStartsAt().AsTime()) &&
+		application.ShowtimeFarEnoughAhead(monitor, showtime, now)
 }
 
 func localShowtimeIdentityMatches(monitor *clientpb.Monitor, preset *clientpb.Preset, showtime *catalogpb.Showtime) bool {
@@ -879,20 +860,23 @@ func localShowtimeIdentityMatches(monitor *clientpb.Monitor, preset *clientpb.Pr
 		preset.GetAuditoriumId() == showtime.GetAuditorium().GetId()
 }
 
+// localMonitorTimeMatches applies the monitor's weekdays and hours the way the
+// claim checks them again: the end is exclusive, and hours that cross midnight
+// belong to the weekday the showtime starts on.
 func localMonitorTimeMatches(monitor *clientpb.Monitor, startsAt time.Time) bool {
-	minute := startsAt.Hour()*60 + startsAt.Minute()
-	if earliest := localTimeMinute(monitor.GetEarliestTime()); earliest >= 0 && minute < earliest {
-		return false
+	weekdays := make([]int, 0, len(monitor.GetTargetWeekdays()))
+	for _, weekday := range monitor.GetTargetWeekdays() {
+		weekdays = append(weekdays, int(weekday))
 	}
-	if latest := localTimeMinute(monitor.GetLatestTime()); latest >= 0 && minute > latest {
-		return false
-	}
-	return true
+	startsAt = startsAt.In(domain.KoreaLocation)
+	return domain.ScheduleWindow{
+		Weekdays: weekdays, Earliest: localTimeClock(monitor.GetEarliestTime()), Latest: localTimeClock(monitor.GetLatestTime()),
+	}.Matches(startsAt.Format(time.DateOnly), startsAt.Format("15:04"))
 }
 
-func localTimeMinute(value *commonpb.LocalTime) int {
+func localTimeClock(value *commonpb.LocalTime) string {
 	if value == nil {
-		return -1
+		return ""
 	}
-	return int(value.GetHour())*60 + int(value.GetMinute())
+	return fmt.Sprintf("%02d:%02d", value.GetHour(), value.GetMinute())
 }
