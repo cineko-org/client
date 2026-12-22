@@ -32,7 +32,7 @@ jobs:
           cache: npm
           cache-dependency-path: frontend/package-lock.json
       - if: ${{ !startsWith(github.head_ref, 'release-please--') }}
-        run: npm install --global npm@12.0.2
+        run: npm install --global npm@12.2.3
       - name: Configure Ubuntu package mirror
         if: ${{ !startsWith(github.head_ref, 'release-please--') }}
         run: bash scripts/configure-ubuntu-mirror.sh
