@@ -132,3 +132,47 @@ func TestSeatHoldEndsAtOnceWhenCGVRaisesAnAlertInstead(t *testing.T) {
 		t.Fatalf("the alert %q still covers the seats", text)
 	}
 }
+
+// The page asks for the price first. When CGV refuses the browser there, the
+// page sends no hold, and other seats would only meet the same refusal.
+func TestARefusedPriceQueryIsNotReadAsLostSeats(t *testing.T) {
+	const pricePath = "/api/v1/content/searchMovAtktSeatPrcList"
+	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		if request.URL.Path == pricePath {
+			writer.Header().Set("cf-mitigated", "challenge")
+			writer.WriteHeader(http.StatusForbidden)
+			return
+		}
+		writer.Header().Set("Content-Type", "text/html; charset=utf-8")
+		_, _ = fmt.Fprintf(writer, `<button onclick="fetch('%s', {method: 'POST'})">선택완료</button>`, pricePath)
+	}))
+	defer server.Close()
+	root, err := NewAdapter(t.Context(), localBrowserTestConfig(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer root.Close()
+	if err := root.navigate(server.URL); err != nil {
+		t.Fatal(err)
+	}
+	root.resetSeatHoldResponses()
+	if err := root.confirmSeatSelection(); err != nil {
+		t.Fatal(err)
+	}
+	started := time.Now()
+	err = root.verifySeatHold(t.Context(), "showtime", []string{"D3"})
+	if !errors.Is(err, ErrCaptchaRequired) || strings.Contains(err.Error(), "no longer selectable") {
+		t.Fatalf("verifySeatHold() error = %v, want the security check", err)
+	}
+	if elapsed := time.Since(started); elapsed >= seatHoldResponseTimeout {
+		t.Fatalf("the refusal was noticed after %s", elapsed)
+	}
+	// Outside a confirmation the same refusal says nothing about seats.
+	root.noteRefusalBeforeHold(seatHoldResponse{httpStatus: http.StatusForbidden})
+	root.resetSeatHoldResponses()
+	root.seatHoldSentAt = time.Now()
+	root.noteRefusalBeforeHold(seatHoldResponse{httpStatus: http.StatusForbidden})
+	if root.seatHoldRefusal != nil {
+		t.Fatal("a refusal after the hold request hides its answer")
+	}
+}

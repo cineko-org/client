@@ -34,8 +34,9 @@ type bookingAutomationHost struct {
 	kept      []*keptSeatPage
 	keepLimit int
 
-	attemptMu  sync.Mutex
-	queryPacer bookingQueryPacer
+	attemptMu    sync.Mutex
+	refusedHolds refusedHolds
+	queryPacer   bookingQueryPacer
 }
 
 type bookingTabAutomation struct {
@@ -229,6 +230,9 @@ func (host *bookingAutomationHost) PreparePayment(
 	started := time.Now()
 	reservation, err := automation.Adapter.PreparePayment(ctx, showtime, labels)
 	if err != nil {
+		if errors.Is(err, cgv.ErrSeatHoldRefused) {
+			err = host.refusedHolds.add(time.Now(), err)
+		}
 		if providerRefused(err) {
 			host.queryPacer.settle(ctx, started, err)
 		}

@@ -2,9 +2,21 @@ package main
 
 import "time"
 
+const (
+	// freedSeatsFresh is how long freed seats are worth an urgent look. Good
+	// ones are taken again within seconds. It also keeps the growth gathered
+	// during a pause from becoming a burst of looks when the pause ends.
+	freedSeatsFresh = time.Minute
+	// soldOutRecheck is how often the sweep still opens a showtime that the
+	// scan reports with fewer free seats than the party needs. The scan sees
+	// such a showtime fill up again long before the sweep would; these looks
+	// only guard against totals that leave seats out.
+	soldOutRecheck = 30 * time.Minute
+)
+
 // freeSeatTrend follows the free seats the schedule scan reports for one
 // showtime between two looks at its seat page. The scan covers every date
-// about twice a minute, while a turn of the rotation takes minutes, so growth
+// several times a minute, while a turn of the rotation takes minutes, so growth
 // here is the earliest sign of a cancellation.
 type freeSeatTrend struct {
 	// lowest is the fewest free seats reported since the last look, so seats
@@ -70,12 +82,18 @@ func (worker *desktopMonitorWorker) restoreFreedSeats(target *localMonitorTarget
 	}
 }
 
+// sweepDue reports whether a showtime takes its turn in the sweep.
+func (worker *desktopMonitorWorker) sweepDue(target *localMonitorTarget, now time.Time) bool {
+	return int(target.showtime.GetAvailableSeats()) >= target.seatCount ||
+		now.Sub(worker.lastAttempt[localMonitorTargetKey(target)]) >= soldOutRecheck
+}
+
 // mostFreedSeats returns the candidate to open for its freed seats, or -1
-// when none has any. A showtime that freed enough seats for the whole party
+// when none just freed any or has room for the party. A showtime that freed enough seats for the whole party
 // goes first, and among equals the latest one, because freed seats are taken
 // again quickly. Fewer freed seats still count: they can complete a group with
 // seats that were already free.
-func (worker *desktopMonitorWorker) mostFreedSeats(candidates []*localMonitorTarget) int {
+func (worker *desktopMonitorWorker) mostFreedSeats(candidates []*localMonitorTarget, now time.Time) int {
 	chosen, chosenFreed := -1, 0
 	var chosenAt time.Time
 	for index, candidate := range candidates {
@@ -83,7 +101,11 @@ func (worker *desktopMonitorWorker) mostFreedSeats(candidates []*localMonitorTar
 		if freed <= 0 {
 			continue
 		}
-		grewAt := worker.freeSeats[localMonitorTargetKey(candidate)].grewAt
+		trend := worker.freeSeats[localMonitorTargetKey(candidate)]
+		grewAt := trend.grewAt
+		if trend.latest < candidate.seatCount || now.Sub(grewAt) >= freedSeatsFresh {
+			continue
+		}
 		if freed > chosenFreed || freed == chosenFreed && grewAt.After(chosenAt) {
 			chosen, chosenFreed, chosenAt = index, freed, grewAt
 		}

@@ -87,6 +87,7 @@ func rotationTargets(count int) []*localMonitorTarget {
 		target := testLocalMonitorTarget(fmt.Sprintf("show-%02d", index), time.Now().Add(time.Duration(index+1)*time.Hour))
 		target.watchCancellations = true
 		target.seatCount = 3
+		target.showtime.SetAvailableSeats(40)
 		targets = append(targets, target)
 	}
 	return targets
@@ -133,7 +134,7 @@ func TestMonitorKeepsOneTabFreeForFreedSeats(t *testing.T) {
 		}
 	}
 	for _, target := range targets[20:22] {
-		target.showtime.SetAvailableSeats(3)
+		target.showtime.SetAvailableSeats(43)
 	}
 	runtime.worker.trackFreeSeats(targets, time.Now())
 	for range 5 {

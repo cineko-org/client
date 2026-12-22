@@ -153,7 +153,11 @@ type Adapter struct {
 	seatHoldMu         sync.Mutex
 	seatHoldResponses  []seatHoldResponse
 	// seatHoldSentAt is when the page asked CGV to hold the pressed seats.
-	seatHoldSentAt     time.Time
+	seatHoldSentAt time.Time
+	// seatHoldPending is set from the confirmation press until its answer, and
+	// seatHoldRefusal is CGV's refusal of a request the page makes in between.
+	seatHoldPending    bool
+	seatHoldRefusal    *seatHoldResponse
 	networkStarts      sync.Map
 	networkCompleted   sync.Map
 	networkCapture     *networkcapture.Store

@@ -168,8 +168,8 @@ func (adapter *Adapter) verifySeatHold(ctx context.Context, showtimeID string, s
 		return providerHTTPError(response.httpStatus)
 	}
 	if response.httpStatus < 200 || response.httpStatus > 299 {
-		return fmt.Errorf("seats %s are no longer selectable: CGV refused the hold with HTTP %d",
-			strings.Join(seatLabels, ","), response.httpStatus)
+		return fmt.Errorf("seats %s are no longer selectable: %w with HTTP %d",
+			strings.Join(seatLabels, ","), ErrSeatHoldRefused, response.httpStatus)
 	}
 	// An accepted hold answers with status code 0, like CGV's other booking
 	// requests. -1001 is their code for a session that is no longer logged in.
@@ -179,8 +179,8 @@ func (adapter *Adapter) verifySeatHold(ctx context.Context, showtimeID string, s
 	case response.code == "-1001":
 		return ErrAuthenticationRequired
 	default:
-		return fmt.Errorf("seats %s are no longer selectable: CGV refused the hold with code %s %q",
-			strings.Join(seatLabels, ","), response.code, response.message)
+		return fmt.Errorf("seats %s are no longer selectable: %w with code %s %q",
+			strings.Join(seatLabels, ","), ErrSeatHoldRefused, response.code, response.message)
 	}
 }
 

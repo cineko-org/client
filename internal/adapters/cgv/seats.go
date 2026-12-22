@@ -58,12 +58,14 @@ func (adapter *Adapter) OpenSeatSelection(
 		return nil, err
 	}
 	snapshot := seatSnapshotProto(selection.snapshot, showtime.AuditoriumID)
-	logging.Debug(ctx, "cgv.seat_selection.open.completed",
+	logging.Info(ctx, "cgv.seat_selection.open.completed",
 		"event", "cgv.seat_selection.open.completed", "scenario", "seat_selection",
 		"operation", "open_seat_selection", "outcome", "succeeded",
 		"showtime_id", showtime.ID, "auditorium_id", showtime.AuditoriumID,
 		"seat_path", adapter.seatPath,
-		"seat_count", len(selection.snapshot.Seats), "available_count", availableLiveSeatCount(selection.live))
+		"seat_count", len(selection.snapshot.Seats), "available_count", availableLiveSeatCount(selection.live),
+		// What the schedule scan said last, to tell what its totals leave out.
+		"scheduled_available", task.GetShowtime().GetAvailableSeats())
 	return liveSeatObservationProto(snapshot, showtime.ID, selection.live), nil
 }
 
@@ -226,7 +228,11 @@ func (adapter *Adapter) seatsOf(ctx context.Context, showtime domain.Showtime) (
 			adapter.seatPath = seatPathSameSite
 			snapshot, err = adapter.openSeatPage(ctx, showtime, true)
 		}
-		if err == nil || !seatPageLost(err) {
+		// The kept site's list of dates is as old as its page. A date CGV
+		// opened since then is missing there, so only a fresh list can say
+		// that the showtime is closed.
+		staleDates := !listed && errors.Is(err, ErrShowtimeClosed)
+		if err == nil || !seatPageLost(err) && !staleDates {
 			return snapshot, err
 		}
 		logging.Info(ctx, "cgv.seat_page.reopened",
@@ -489,8 +495,8 @@ func (adapter *Adapter) configureSeatSelection(showtime domain.Showtime, seatCou
 }
 
 // validatedSeatNodes reads the rendered seat buttons once they match the
-// provider snapshot. CGV draws several hundred buttons after the party size
-// is chosen, which takes longer than a fixed pause on a slow or busy host, so
+// provider snapshot. CGV draws several hundred buttons, with or without a
+// chosen party size, which takes longer than a fixed pause on a slow or busy host, so
 // an incomplete map is read again until seatRenderTimeout.
 func (adapter *Adapter) validatedSeatNodes(seatCount int) ([]rawSeat, error) {
 	deadline := time.Now().Add(seatRenderTimeout)

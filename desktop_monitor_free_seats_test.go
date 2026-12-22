@@ -53,7 +53,7 @@ func TestMonitorPrefersEnoughFreedSeatsThenTheLatest(t *testing.T) {
 		runtime.worker.trackFreeSeats(targets, start.Add(time.Duration(index+1)*time.Second))
 	}
 	// Four freed seats are worth no more to a party of three than three.
-	if got := runtime.worker.mostFreedSeats(targets); got != 2 {
+	if got := runtime.worker.mostFreedSeats(targets, start.Add(4*time.Second)); got != 2 {
 		t.Fatalf("chose target %d, want 2: enough for the party and freed later than target 1", got)
 	}
 }
@@ -118,5 +118,65 @@ func TestABrokenLookKeepsTheFreedSeatsInFront(t *testing.T) {
 	clear(runtime.retries)
 	if got := openNext(t, server, runtime, targets); got != targets[4].showtime.GetId() {
 		t.Fatalf("opened %s, want the showtime whose freed seats were never read", got)
+	}
+}
+
+func TestOnlyFreshGrowthWithRoomForThePartyIsUrgent(t *testing.T) {
+	_, runtime, targets := freeSeatRuntime(3)
+	start := time.Now()
+	for _, target := range targets {
+		target.showtime.SetAvailableSeats(0)
+	}
+	runtime.worker.trackFreeSeats(targets, start)
+	targets[1].showtime.SetAvailableSeats(2)
+	runtime.worker.trackFreeSeats(targets, start)
+	if got := runtime.worker.mostFreedSeats(targets, start); got != -1 {
+		t.Fatalf("chose target %d for two free seats, although the party is three", got)
+	}
+	targets[2].showtime.SetAvailableSeats(3)
+	runtime.worker.trackFreeSeats(targets, start)
+	if got := runtime.worker.mostFreedSeats(targets, start); got != 2 {
+		t.Fatalf("chose target %d, want the one with room for the party", got)
+	}
+	if got := runtime.worker.mostFreedSeats(targets, start.Add(freedSeatsFresh)); got != -1 {
+		t.Fatalf("chose target %d for seats freed a minute ago", got)
+	}
+}
+
+func TestTheSweepLeavesSoldOutShowtimesToTheScan(t *testing.T) {
+	server, runtime, targets := freeSeatRuntime(4)
+	targets[0].showtime.SetAvailableSeats(2)
+	for range 8 { // the first turn covers all, the second only those with room
+		openNext(t, server, runtime, targets)
+	}
+	rounds := make(map[string]int)
+	for _, showtime := range server.openedShowtimes() {
+		rounds[showtime]++
+	}
+	if rounds[targets[0].showtime.GetId()] != 1 {
+		t.Fatalf("looks per showtime = %v, want one at the sold-out showtime", rounds)
+	}
+	runtime.worker.lastAttempt[localMonitorTargetKey(targets[0])] = time.Now().Add(-soldOutRecheck)
+	if !runtime.worker.sweepDue(targets[0], time.Now()) {
+		t.Fatal("a sold-out showtime is never looked at again")
+	}
+	for _, target := range targets {
+		target.showtime.SetAvailableSeats(0)
+		runtime.worker.markAttempt(target, time.Now())
+	}
+	if index, _ := runtime.nextCandidate(targets, true); index != -1 {
+		t.Fatalf("chose target %d although every showtime is sold out", index)
+	}
+}
+
+func TestAnUrgentLookDoesNotMoveTheShowtimeInTheSweep(t *testing.T) {
+	server, runtime, targets := freeSeatRuntime(4)
+	openNext(t, server, runtime, targets)
+	targets[2].showtime.SetAvailableSeats(43)
+	runtime.worker.trackFreeSeats(targets, time.Now())
+	for turn, want := range []int{2, 1, 2, 3, 0} {
+		if got := openNext(t, server, runtime, targets); got != targets[want].showtime.GetId() {
+			t.Fatalf("look %d opened %s, want %s: the urgent look, then the days in order", turn, got, targets[want].showtime.GetId())
+		}
 	}
 }

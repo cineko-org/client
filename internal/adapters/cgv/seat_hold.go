@@ -2,6 +2,8 @@ package cgv
 
 import (
 	"encoding/json"
+	"errors"
+	"net/http"
 	"net/url"
 	"strings"
 	"time"
@@ -15,7 +17,12 @@ const (
 	// hold lapse.
 	seatHoldPath            = "/api/v1/content/seatTemp/seatTempPrmp"
 	seatHoldResponseTimeout = 4 * time.Second
+	// providerAPIPath starts the path of every booking request of the page.
+	providerAPIPath = "/api/"
 )
+
+// ErrSeatHoldRefused reports that CGV answered a hold request with a refusal.
+var ErrSeatHoldRefused = errors.New("CGV refused the hold")
 
 // seatHoldResponse is CGV's answer to a hold request.
 type seatHoldResponse struct {
@@ -52,10 +59,16 @@ func (adapter *Adapter) captureSeatHoldResponse(response playwright.Response) {
 		return
 	}
 	parsed, err := url.Parse(response.URL())
-	if err != nil || parsed.Path != seatHoldPath {
+	if err != nil {
 		return
 	}
 	captured := seatHoldResponse{httpStatus: response.Status(), challenged: challengedResponse(response)}
+	if parsed.Path != seatHoldPath {
+		if captured.refusesBrowser() && strings.HasPrefix(parsed.Path, providerAPIPath) {
+			adapter.noteRefusalBeforeHold(captured)
+		}
+		return
+	}
 	go func() {
 		if body, err := response.Body(); err == nil {
 			captured.known, captured.code, captured.message = seatHoldEnvelope(body)
@@ -64,6 +77,27 @@ func (adapter *Adapter) captureSeatHoldResponse(response playwright.Response) {
 		adapter.seatHoldResponses = append(adapter.seatHoldResponses, captured)
 		adapter.seatHoldMu.Unlock()
 	}()
+}
+
+// refusesBrowser reports whether CGV turned the browser or its login away
+// instead of answering the request.
+func (response seatHoldResponse) refusesBrowser() bool {
+	switch response.httpStatus {
+	case http.StatusUnauthorized, http.StatusForbidden, http.StatusTooManyRequests:
+		return true
+	}
+	return response.challenged
+}
+
+// noteRefusalBeforeHold takes a refusal of another booking request, such as
+// the price query, for the answer to a confirmed choice: the page then sends
+// no hold request. Once that is out, only its own answer counts.
+func (adapter *Adapter) noteRefusalBeforeHold(refusal seatHoldResponse) {
+	adapter.seatHoldMu.Lock()
+	defer adapter.seatHoldMu.Unlock()
+	if adapter.seatHoldPending && adapter.seatHoldSentAt.IsZero() {
+		adapter.seatHoldRefusal = &refusal
+	}
 }
 
 func seatHoldEnvelope(body []byte) (known bool, code, message string) {
@@ -81,6 +115,8 @@ func (adapter *Adapter) resetSeatHoldResponses() {
 	adapter.seatHoldMu.Lock()
 	adapter.seatHoldResponses = nil
 	adapter.seatHoldSentAt = time.Time{}
+	adapter.seatHoldRefusal = nil
+	adapter.seatHoldPending = true
 	adapter.seatHoldMu.Unlock()
 }
 
@@ -90,6 +126,11 @@ func (adapter *Adapter) resetSeatHoldResponses() {
 // text is returned. Once the request is out only its answer counts: giving up
 // earlier could leave seats held that nobody pays for.
 func (adapter *Adapter) awaitSeatHoldResponse() (response seatHoldResponse, answered bool, alert string) {
+	defer func() {
+		adapter.seatHoldMu.Lock()
+		adapter.seatHoldPending = false
+		adapter.seatHoldMu.Unlock()
+	}()
 	deadline := time.Now().Add(seatHoldResponseTimeout)
 	for {
 		adapter.seatHoldMu.Lock()
@@ -97,6 +138,8 @@ func (adapter *Adapter) awaitSeatHoldResponse() (response seatHoldResponse, answ
 		var latest seatHoldResponse
 		if count > 0 {
 			latest = adapter.seatHoldResponses[count-1]
+		} else if refusal := adapter.seatHoldRefusal; refusal != nil && adapter.seatHoldSentAt.IsZero() {
+			latest, count = *refusal, 1
 		}
 		adapter.seatHoldMu.Unlock()
 		if count > 0 {

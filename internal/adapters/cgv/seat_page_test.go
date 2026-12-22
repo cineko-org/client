@@ -116,10 +116,10 @@ func (fake *fakeCGV) answer(route playwright.Route) {
 	case bookingCinemaPath:
 		fake.mu.Lock()
 		fake.loads++
-		status := fake.loadCode
+		status, dates := fake.loadCode, fake.dates
 		fake.mu.Unlock()
-		quoted := make([]string, len(fake.dates))
-		for index, date := range fake.dates {
+		quoted := make([]string, len(dates))
+		for index, date := range dates {
 			quoted[index] = fmt.Sprintf("'%s'", date)
 		}
 		_ = route.Fulfill(playwright.RouteFulfillOptions{Status: playwright.Int(status),
@@ -158,6 +158,12 @@ func (fake *fakeCGV) set(date int, sequence string, answer fakeSeatAnswer) {
 	fake.mu.Lock()
 	defer fake.mu.Unlock()
 	fake.answers[fake.dates[date]+"/"+sequence] = answer
+}
+
+func (fake *fakeCGV) setDates(dates []string) {
+	fake.mu.Lock()
+	defer fake.mu.Unlock()
+	fake.dates = dates
 }
 
 func (fake *fakeCGV) counts() (loads int, asked []string) {
@@ -340,4 +346,21 @@ func TestARefusedBrowserStopsInsteadOfLoadingAgain(t *testing.T) {
 			t.Fatalf("error = %v, want %v", err, ErrProviderAccessBlocked)
 		}
 	})
+}
+
+// A kept page lists the dates CGV offered when it was loaded.
+func TestADateOpenedAfterThePageWasLoadedIsFoundByLoadingAgain(t *testing.T) {
+	fake, root := newFakeCGV(t)
+	opened := fake.dates[1]
+	fake.setDates(fake.dates[:1])
+	if _, err := root.openSeats(t.Context(), fake.showtime(t, 0, "1"), 3); err != nil {
+		t.Fatal(err)
+	}
+	fake.setDates(append(slices.Clone(fake.dates), opened))
+	if _, err := root.openSeats(t.Context(), fake.showtime(t, 1, "1"), 3); err != nil {
+		t.Fatal(err)
+	}
+	if loads, _ := fake.counts(); loads != 2 || root.seatPath != seatPathNewLoad {
+		t.Fatalf("site loads = %d by %s, want a second load", loads, root.seatPath)
+	}
 }

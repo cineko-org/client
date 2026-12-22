@@ -2,12 +2,16 @@ package main
 
 import (
 	"context"
+	"errors"
+	"fmt"
+	"slices"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/cineko-org/client/internal/interfaces/webui"
 	"github.com/cineko-org/client/internal/logging"
+	"github.com/cineko-org/probe/v2/probe"
 )
 
 func TestScheduleCycleDoesNotReplayMissedTicks(t *testing.T) {
@@ -16,7 +20,7 @@ func TestScheduleCycleDoesNotReplayMissedTicks(t *testing.T) {
 		{14 * time.Second, 2 * time.Second}, {15 * time.Second, 2 * time.Second},
 		{time.Hour, 2 * time.Second}, {-time.Second, 15 * time.Second},
 	} {
-		if got := nextScheduleCycleDelay(localScheduleInterval, test.elapsed); got != test.want {
+		if got := nextScheduleCycleDelay(test.elapsed); got != test.want {
 			t.Fatalf("elapsed %v: got %v, want %v", test.elapsed, got, test.want)
 		}
 	}
@@ -28,8 +32,8 @@ func TestScheduleCycleWarnsOnlyWhenLateCyclesRepeat(t *testing.T) {
 	defer restore()
 	embedded := &embeddedProbe{}
 	late, onTime := localScheduleInterval+time.Second, localScheduleInterval
-	embedded.noteScheduleCycle(context.Background(), localScheduleInterval, late, 1)
-	embedded.noteScheduleCycle(context.Background(), localScheduleInterval, onTime, 1)
+	embedded.noteScheduleCycle(context.Background(), late, 1)
+	embedded.noteScheduleCycle(context.Background(), onTime, 1)
 	if strings.Contains(output.String(), `"level":"WARN"`) || strings.Count(output.String(), `"msg":"scanner.schedule.cycle.late"`) != 1 {
 		t.Fatalf("one late cycle is recorded, not warned about: %s", output.String())
 	}
@@ -37,12 +41,12 @@ func TestScheduleCycleWarnsOnlyWhenLateCyclesRepeat(t *testing.T) {
 		t.Fatalf("nothing to recover from after one late cycle: %s", output.String())
 	}
 	for range 4 {
-		embedded.noteScheduleCycle(context.Background(), localScheduleInterval, late, 2)
+		embedded.noteScheduleCycle(context.Background(), late, 2)
 	}
 	if strings.Count(output.String(), `"level":"WARN"`) != 1 || !strings.Contains(output.String(), `"late_cycles":2`) {
 		t.Fatalf("repeated late cycles must be reported once: %s", output.String())
 	}
-	embedded.noteScheduleCycle(context.Background(), localScheduleInterval, onTime, 2)
+	embedded.noteScheduleCycle(context.Background(), onTime, 2)
 	if strings.Count(output.String(), `"msg":"scanner.schedule.cycle.recovered"`) != 1 || embedded.lateScheduleCycles != 0 {
 		t.Fatalf("recovery not recorded: %s", output.String())
 	}
@@ -116,5 +120,41 @@ func TestSingleScheduleMovieDoesNotFanOut(t *testing.T) {
 				t.Fatalf("scope = %q, want %q", got, test.want)
 			}
 		})
+	}
+}
+
+func TestARefusedScannerStopsLongerEachTime(t *testing.T) {
+	restore := logging.SetOutput(&strings.Builder{})
+	defer restore()
+	embedded := &embeddedProbe{}
+	scan := func(result error) { _ = embedded.withScan(t.Context(), func(context.Context) error { return result }) }
+	scan(errors.New("the page did not load"))
+	if embedded.pauseLeft() != 0 {
+		t.Fatal("a broken scan paused the scanner")
+	}
+	for _, want := range []time.Duration{15 * time.Minute, 30 * time.Minute, time.Hour, time.Hour} {
+		scan(fmt.Errorf("read the schedule: %w", probe.ErrProviderAccessBlocked))
+		if left := embedded.pauseLeft(); left > want || left < want-time.Second {
+			t.Fatalf("pause = %s, want %s", left, want)
+		}
+	}
+	embedded.pausedUntil = time.Time{}
+	scan(nil)
+	scan(probe.ErrProviderThrottled)
+	if left := embedded.pauseLeft(); left > scannerRefusedPause || left < scannerRefusedPause-time.Second {
+		t.Fatalf("pause after an answered scan = %s, want %s", left, scannerRefusedPause)
+	}
+}
+
+func TestNewDatesAreReadFirst(t *testing.T) {
+	embedded := &embeddedProbe{}
+	first := []string{"2026-12-23", "2026-12-24"}
+	if got := newDatesFirst(first, embedded.listedDates["yongsan"]); !slices.Equal(got, first) {
+		t.Fatalf("first scan = %v, want CGV's order", got)
+	}
+	embedded.rememberListedDates("yongsan", first)
+	got := newDatesFirst([]string{"2026-12-24", "2026-12-25", "2026-12-26"}, embedded.listedDates["yongsan"])
+	if want := []string{"2026-12-25", "2026-12-26", "2026-12-24"}; !slices.Equal(got, want) {
+		t.Fatalf("dates = %v, want %v", got, want)
 	}
 }

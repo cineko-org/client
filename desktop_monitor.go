@@ -141,7 +141,11 @@ type desktopMonitorWorker struct {
 	knownTargets        map[string]struct{}
 	newTargets          map[string]time.Time
 	lastAttempt         map[string]time.Time
-	freeSeats           map[string]*freeSeatTrend
+	// lastTurn is when each showtime last had its turn in the sweep. Urgent
+	// looks leave it alone: they would pull showtimes out of their day's
+	// group, and every change of day costs ten times the requests.
+	lastTurn  map[string]time.Time
+	freeSeats map[string]*freeSeatTrend
 }
 
 type localMonitorTarget struct {
@@ -394,8 +398,8 @@ func (runtime *localMonitorRuntime) startExecutions(ctx context.Context, targets
 			waiting = true
 			break
 		}
-		index, urgent := runtime.nextCandidate(candidates)
-		if runtime.capacity > 0 && len(runtime.active) >= runtime.capacity || rotating && !urgent && runtime.sweepFull() {
+		index, urgent := runtime.nextCandidate(candidates, rotating)
+		if index < 0 || runtime.capacity > 0 && len(runtime.active) >= runtime.capacity || rotating && !urgent && runtime.sweepFull() {
 			break
 		}
 		if !runtime.worker.tabs.tryAcquire() {
@@ -496,6 +500,7 @@ func (runtime *localMonitorRuntime) releaseHeldTab() bool {
 	execution := runtime.active[oldestKey]
 	execution.cancel()
 	runtime.worker.markAttempt(execution.target, time.Now())
+	runtime.worker.lastTurn[oldestKey] = time.Now()
 	logMonitorCancellation(execution.target, "tab_released_for_rotation")
 	delete(runtime.active, oldestKey)
 	return true
@@ -518,37 +523,45 @@ func (runtime *localMonitorRuntime) sweepFull() bool {
 }
 
 // nextCandidate picks the target to open next and reports whether it is
-// urgent. A newly opened schedule goes first, then the showtime whose free
-// seats grew since it was last opened. The others follow in
-// least-recently-opened order, which keeps the showtimes of one day together:
-// they share a seat page, and changing the day costs a longer way.
-func (runtime *localMonitorRuntime) nextCandidate(candidates []*localMonitorTarget) (index int, urgent bool) {
+// urgent. A newly opened schedule goes first, then a showtime whose free
+// seats just grew. The others follow in the order of their last turn, which
+// keeps the showtimes of one day together: they share a seat page, and
+// changing the day costs a longer way. It returns -1 when none is due.
+func (runtime *localMonitorRuntime) nextCandidate(candidates []*localMonitorTarget, rotating bool) (index int, urgent bool) {
 	runtime.worker.ensureTargetState()
-	best := func(include func(*localMonitorTarget) bool) int {
-		chosen := -1
-		for index, candidate := range candidates {
-			if include(candidate) && (chosen < 0 || runtime.openedBefore(candidate, candidates[chosen])) {
-				chosen = index
-			}
-		}
-		return chosen
-	}
-	if index := best(func(target *localMonitorTarget) bool {
+	now := time.Now()
+	if index := leastRecent(candidates, runtime.worker.lastAttempt, func(target *localMonitorTarget) bool {
 		return target.signal == localMonitorSignalNewSchedule
 	}); index >= 0 {
 		return index, true
 	}
-	if index := runtime.worker.mostFreedSeats(candidates); index >= 0 {
+	if index := runtime.worker.mostFreedSeats(candidates, now); index >= 0 {
 		return index, true
 	}
-	return best(func(*localMonitorTarget) bool { return true }), false
+	return leastRecent(candidates, runtime.worker.lastTurn, func(target *localMonitorTarget) bool {
+		return !rotating || runtime.worker.sweepDue(target, now)
+	}), false
 }
 
-func (runtime *localMonitorRuntime) openedBefore(left, right *localMonitorTarget) bool {
-	leftAttempt := runtime.worker.lastAttempt[localMonitorTargetKey(left)]
-	rightAttempt := runtime.worker.lastAttempt[localMonitorTargetKey(right)]
-	if !leftAttempt.Equal(rightAttempt) {
-		return leftAttempt.Before(rightAttempt)
+// leastRecent returns the included candidate that seen names the longest ago,
+// or -1 when none is included.
+func leastRecent(candidates []*localMonitorTarget, seen map[string]time.Time, include func(*localMonitorTarget) bool) int {
+	chosen := -1
+	for index, candidate := range candidates {
+		if !include(candidate) {
+			continue
+		}
+		if chosen < 0 || seenBefore(seen, candidate, candidates[chosen]) {
+			chosen = index
+		}
+	}
+	return chosen
+}
+
+func seenBefore(seen map[string]time.Time, left, right *localMonitorTarget) bool {
+	leftAt, rightAt := seen[localMonitorTargetKey(left)], seen[localMonitorTargetKey(right)]
+	if !leftAt.Equal(rightAt) {
+		return leftAt.Before(rightAt)
 	}
 	return localMonitorTargetLess(left, right)
 }
@@ -577,6 +590,9 @@ func (runtime *localMonitorRuntime) startExecution(
 		fields = append(fields, "freed_ms_ago", started.Sub(grewAt).Milliseconds())
 	}
 	runtime.worker.markAttempt(target, started)
+	if !urgent {
+		runtime.worker.lastTurn[key] = started
+	}
 	executionContext, cancel := context.WithCancel(ctx)
 	execution := &localMonitorExecution{target: target, cancel: cancel, rotating: rotating, urgent: urgent,
 		freed: freed, grewAt: grewAt, startedAt: started}
@@ -767,6 +783,9 @@ func (worker *desktopMonitorWorker) ensureTargetState() {
 	}
 	if worker.lastAttempt == nil {
 		worker.lastAttempt = make(map[string]time.Time)
+	}
+	if worker.lastTurn == nil {
+		worker.lastTurn = make(map[string]time.Time)
 	}
 }
 

@@ -120,10 +120,10 @@ func TestUrgentQueryDoesNotWaitForTheInterval(t *testing.T) {
 		t.Fatal(err)
 	}
 	urgent := time.Now()
-	if waited := urgent.Sub(started); waited > bookingQueryInterval/4 {
+	if waited := urgent.Sub(started); waited > refreshQueryInterval/4 {
 		t.Fatalf("the urgent query waited %s", waited)
 	}
-	if later := (<-ordinary).Sub(urgent); later < bookingQueryInterval-50*time.Millisecond {
+	if later := (<-ordinary).Sub(urgent); later < refreshQueryInterval-50*time.Millisecond {
 		t.Fatalf("the ordinary query followed after %s, want a full interval", later)
 	}
 }
