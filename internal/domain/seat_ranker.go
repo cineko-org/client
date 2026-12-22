@@ -30,23 +30,7 @@ func (SeatRanker) Rank(
 	if !preference.Adjacency.Valid() {
 		return nil, errors.New("seat adjacency policy must require adjacent seats")
 	}
-	available := make(map[string]bool, len(liveSeats))
-	for _, live := range liveSeats {
-		available[live.Label] = live.Available
-	}
-	candidates := make(map[string]struct{}, len(preference.CandidateSeats))
-	for _, label := range preference.CandidateSeats {
-		candidates[label] = struct{}{}
-	}
-	rows := make(map[string][]Seat)
-	eligible := make(map[string][]Seat)
-	for _, seat := range seatMap.Seats {
-		rows[seat.Row] = append(rows[seat.Row], seat)
-		_, candidate := candidates[seat.Label]
-		if available[seat.Label] && (len(candidates) == 0 || candidate) {
-			eligible[seat.Row] = append(eligible[seat.Row], seat)
-		}
-	}
+	rows, eligible, available := seatRows(seatMap, liveSeats, preference)
 
 	var groups []SeatGroup
 	for name, row := range eligible {
@@ -68,6 +52,51 @@ func (SeatRanker) Rank(
 	}
 	sortGroups(groups)
 	return groups, nil
+}
+
+// seatRows groups the seats by row: every seat, and the free seats the
+// preference allows.
+func seatRows(
+	seatMap SeatMap,
+	liveSeats []LiveSeat,
+	preference SeatPreference,
+) (rows, eligible map[string][]Seat, available map[string]bool) {
+	available = make(map[string]bool, len(liveSeats))
+	for _, live := range liveSeats {
+		available[live.Label] = live.Available
+	}
+	candidates := make(map[string]struct{}, len(preference.CandidateSeats))
+	for _, label := range preference.CandidateSeats {
+		candidates[label] = struct{}{}
+	}
+	rows, eligible = make(map[string][]Seat), make(map[string][]Seat)
+	for _, seat := range seatMap.Seats {
+		rows[seat.Row] = append(rows[seat.Row], seat)
+		_, candidate := candidates[seat.Label]
+		if available[seat.Label] && (len(candidates) == 0 || candidate) {
+			eligible[seat.Row] = append(eligible[seat.Row], seat)
+		}
+	}
+	return rows, eligible, available
+}
+
+// FreeChosenSeats counts the free seats the preference allows and the most of
+// them that sit next to each other.
+func FreeChosenSeats(seatMap SeatMap, liveSeats []LiveSeat, preference SeatPreference) (free, together int) {
+	_, eligible, _ := seatRows(seatMap, liveSeats, preference)
+	for _, row := range eligible {
+		sortByNumber(row)
+		run := 0
+		for index := range row {
+			if index == 0 || !adjacent(row[index-1], row[index]) {
+				run = 0
+			}
+			run++
+			together = max(together, run)
+		}
+		free += len(row)
+	}
+	return free, together
 }
 
 func sortByNumber(seats []Seat) {
