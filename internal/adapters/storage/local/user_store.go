@@ -126,10 +126,6 @@ func (view *UserStore) DeleteAppEventsBefore(ctx context.Context, cutoff time.Ti
 	return view.store.deleteAppEventsBefore(ctx, cutoff, view.userID)
 }
 
-func (*UserStore) RecoverInterruptedWork(context.Context, time.Time) ([]*clientpb.Resource, error) {
-	return nil, nil
-}
-
 func (view *UserStore) list(ctx context.Context, kind, userID string) ([]*clientpb.Resource, error) {
 	if !view.owns(userID) {
 		return nil, application.ErrNotFound

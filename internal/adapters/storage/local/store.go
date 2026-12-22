@@ -769,10 +769,6 @@ func (store *Store) deleteAppEventsBefore(ctx context.Context, cutoff time.Time,
 	return nil
 }
 
-func (*Store) RecoverInterruptedWork(context.Context, time.Time) ([]*clientpb.Resource, error) {
-	return nil, nil
-}
-
 // ListAllMonitors lists every person's monitors, for the shared schedule
 // scanner, which reads the theaters all of them watch.
 func (store *Store) ListAllMonitors(ctx context.Context) ([]*clientpb.Resource, error) {
@@ -785,7 +781,8 @@ func (store *Store) ListAllPresets(ctx context.Context) ([]*clientpb.Resource, e
 }
 
 // ActiveMonitorOwners lists, sorted, the people with a monitor that is
-// waiting for or watching a showtime.
+// waiting for or watching a showtime, or whose held seats wait for a payment.
+// After a restart the latter lost their payment window and must be settled.
 func (store *Store) ActiveMonitorOwners(context.Context) []string {
 	store.mu.RLock()
 	defer store.mu.RUnlock()
@@ -793,7 +790,8 @@ func (store *Store) ActiveMonitorOwners(context.Context) []string {
 	for _, value := range store.resources["monitors"] {
 		state := value.GetMonitor().GetState()
 		owner := resourceOwner(value)
-		if owner == "" || owner == LegacyUserID || state.GetPending() == nil && state.GetRunning() == nil {
+		if owner == "" || owner == LegacyUserID ||
+			state.GetPending() == nil && state.GetRunning() == nil && state.GetTriggered() == nil {
 			continue
 		}
 		owners[owner] = struct{}{}
