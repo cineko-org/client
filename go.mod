@@ -8,7 +8,7 @@ require (
 	buf.build/go/protovalidate v1.4.1
 	github.com/cineko-org/contracts/v3 v3.8.0
 	github.com/cineko-org/probe/v2 v2.9.0
-	github.com/mxschmitt/playwright-go v0.6201.1
+	github.com/mxschmitt/playwright-go v0.6401.0
 	golang.org/x/sys v0.51.0
 	google.golang.org/protobuf v1.36.12
 )
