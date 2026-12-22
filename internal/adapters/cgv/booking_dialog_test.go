@@ -60,10 +60,10 @@ func TestClassifyBookingDialog(t *testing.T) {
 			kind: "captcha", err: ErrCaptchaRequired,
 		},
 		{
-			name: "optional non-member choice",
+			name: "booking without login",
 			dialog: bookingDialog{Visible: true,
 				Text: "예매 방식을 선택해 주세요.", Buttons: []string{"로그인", "비회원 예매"}},
-			kind: "non-member-booking", button: "비회원 예매",
+			kind: "non-member-booking", err: ErrAuthenticationRequired,
 		},
 		{
 			name: "theater list left open behind the showtime click",
@@ -164,5 +164,44 @@ func TestWaitForSeatSelectionPageAllowsOptionalPopup(t *testing.T) {
 			}
 			t.Logf("optional popup=%t settled in %s", test.wantHandled, elapsed)
 		})
+	}
+}
+
+// A booking browser that lost its login could still read seats as a guest and
+// would fail only when it holds them.
+func TestWaitForSeatSelectionPageStopsWhenCGVOffersABookingWithoutLogin(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		writer.Header().Set("Content-Type", "text/html; charset=utf-8")
+		_, _ = fmt.Fprint(writer, map[string]string{
+			"/login":                `<button>로그인</button><button>비회원 예매</button>`,
+			"/cnm/selectVisitorCnt": `<button>새로고침</button><button>2</button><button>비회원 예매</button>`,
+			"/dialog":               `<div role="dialog">예매 방식을 선택해 주세요.<button>로그인</button><button>비회원 예매</button></div>`,
+			// Only what is on the screen counts, and not before the cinema page is left.
+			"/cnm/selectVisitorCnt/hidden": `<button>새로고침</button><button>2</button><button style="display:none">비회원 예매</button>`,
+			bookingCinemaPath:              `<button>비회원 예매</button>`,
+		}[request.URL.Path])
+	}))
+	defer server.Close()
+	root, err := NewAdapter(t.Context(), localBrowserTestConfig(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer root.Close()
+	for _, path := range []string{"/login", "/cnm/selectVisitorCnt", "/dialog"} {
+		if err := root.navigate(server.URL + path); err != nil {
+			t.Fatal(err)
+		}
+		started := time.Now()
+		if err := root.waitForSeatSelectionPage(t.Context()); !errors.Is(err, ErrAuthenticationRequired) || time.Since(started) > 2*time.Second {
+			t.Errorf("%s: error = %v after %s, want the missing login at once", path, err, time.Since(started))
+		}
+	}
+	for _, path := range []string{"/cnm/selectVisitorCnt/hidden", bookingCinemaPath} {
+		if err := root.navigate(server.URL + path); err != nil {
+			t.Fatal(err)
+		}
+		if state, err := root.inspectSeatSelectionPage(); err != nil || state.Guest {
+			t.Errorf("%s: guest = %t, %v; want no guest booking", path, state.Guest, err)
+		}
 	}
 }

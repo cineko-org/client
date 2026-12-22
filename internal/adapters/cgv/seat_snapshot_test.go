@@ -133,40 +133,29 @@ func TestParseSeatSnapshotDoesNotTreatBookingCapacityAsPhysicalSeatCount(t *test
 	}
 }
 
-func TestIntersectAvailabilityTrustsADisabledButtonOnlyForOneOrTwoSeats(t *testing.T) {
+// CGV's seat page keeps these sale forms disabled whatever their status.
+func TestSeatsCGVDoesNotSellAreNotAvailable(t *testing.T) {
 	t.Parallel()
-
-	live := []domain.LiveSeat{
-		{Label: "D3", Available: true},
-		{Label: "D5", Available: true},  // middle of five free seats, disabled until an end pair is chosen
-		{Label: "D8", Available: false}, // sold
-		{Label: "D9", Available: true},  // offered by the snapshot, absent from the seat map
-	}
-	raw := []rawSeat{
-		{Label: "D3", Disabled: false},
-		{Label: "D5", Disabled: true},
-		{Label: "D8", Disabled: true},
-	}
-	for partySize, want := range map[int]struct{ available, source string }{
-		1: {"D3", "cgv-seat-snapshot+enabled-button"},
-		2: {"D3", "cgv-seat-snapshot+enabled-button"},
-		3: {"D3,D5", "cgv-seat-snapshot+seat-button"},
-		4: {"D3,D5", "cgv-seat-snapshot+seat-button"},
+	free := seatDataSeat{SaleYN: "Y", StatusCode: "00", SaleForm: "01"}
+	for name, test := range map[string]struct {
+		change func(*seatDataSeat)
+		want   bool
+	}{
+		"free":             {func(*seatDataSeat) {}, true},
+		"wheelchair place": {func(seat *seatDataSeat) { seat.SaleForm = "04" }, true},
+		"sold":             {func(seat *seatDataSeat) { seat.StatusCode = "01" }, false},
+		"not on sale":      {func(seat *seatDataSeat) { seat.SaleYN = "N" }, false},
+		"sale form 03":     {func(seat *seatDataSeat) { seat.SaleForm = "03" }, false},
+		"sale form 17":     {func(seat *seatDataSeat) { seat.SaleForm = "17" }, false},
+		"sale form 18":     {func(seat *seatDataSeat) { seat.SaleForm = "18" }, false},
 	} {
-		result := intersectAvailability(live, raw, partySize)
-		var available []string
-		for _, seat := range result {
-			if seat.Available {
-				available = append(available, seat.Label)
+		t.Run(name, func(t *testing.T) {
+			seat := free
+			test.change(&seat)
+			if got := seat.forSale(); got != test.want {
+				t.Fatalf("forSale() = %t, want %t", got, test.want)
 			}
-		}
-		if strings.Join(available, ",") != want.available || result[0].Source != want.source {
-			t.Fatalf("party of %d: available = %v from %q, want %s from %q",
-				partySize, available, result[0].Source, want.available, want.source)
-		}
-	}
-	if live[1].Source != "" {
-		t.Fatal("the snapshot's own seats were modified")
+		})
 	}
 }
 

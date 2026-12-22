@@ -10,6 +10,7 @@ import (
 const (
 	seatPressSettleTimeout = 500 * time.Millisecond
 	seatPressPollInterval  = 40 * time.Millisecond
+	seatDialogCloseTimeout = 500 * time.Millisecond
 )
 
 // seatChoiceState is what CGV's seat map shows between two presses.
@@ -58,7 +59,7 @@ func (adapter *Adapter) chooseSeats(targets []string) error {
 		}
 		if state.Dialog != "" {
 			adapter.dismissSeatDialog()
-			return fmt.Errorf("seats %s are no longer selectable: CGV answered %q", requested, state.Dialog)
+			return fmt.Errorf("seats %s are %w: CGV answered %q", requested, errNotSelectable, state.Dialog)
 		}
 		stray := firstSeatOutside(state.Selected, targets)
 		missing := seatsMissing(targets, state.Selected)
@@ -66,8 +67,8 @@ func (adapter *Adapter) chooseSeats(targets []string) error {
 			return nil
 		}
 		if presses >= 4*len(targets)+6 {
-			return fmt.Errorf("seats %s are no longer selectable: CGV shows %d of them chosen after %d presses",
-				requested, len(targets)-len(missing), presses)
+			return fmt.Errorf("seats %s are %w: CGV shows %d of them chosen after %d presses",
+				requested, errNotSelectable, len(targets)-len(missing), presses)
 		}
 		next := stray
 		if next == "" {
@@ -76,7 +77,7 @@ func (adapter *Adapter) chooseSeats(targets []string) error {
 				if len(state.Selected) > 0 {
 					offered += " with " + strings.Join(state.Selected, ",") + " chosen"
 				}
-				return fmt.Errorf("seats %s are no longer selectable: %s", requested, offered)
+				return fmt.Errorf("seats %s are %w: %s", requested, errNotSelectable, offered)
 			}
 		}
 		var after seatChoiceState
@@ -114,13 +115,19 @@ func (adapter *Adapter) pressSeat(label string, before seatChoiceState) (seatCho
 	}
 }
 
-// clearSeatChoice releases every chosen seat. It is best effort: the caller
-// is already reporting why the seats could not be chosen.
+// clearSeatChoice closes an alert and releases every chosen seat. It is best
+// effort: the caller is already reporting why the seats could not be chosen.
+// The alert goes first and also when no seat is chosen: CGV clears the choice
+// itself when it refuses a hold, and an alert left open would be read as the
+// answer to the next seats.
 func (adapter *Adapter) clearSeatChoice() {
 	state, err := adapter.readSeatChoice()
-	for presses := 0; err == nil && len(state.Selected) > 0 && presses < 8; presses++ {
+	for presses := 0; err == nil && presses < 8; presses++ {
 		if state.Dialog != "" {
 			adapter.dismissSeatDialog()
+		}
+		if len(state.Selected) == 0 {
+			return
 		}
 		state, err = adapter.pressSeat(state.Selected[0], state)
 	}
@@ -185,24 +192,35 @@ func (adapter *Adapter) seatAlertText() string {
 	return text
 }
 
-// dismissSeatDialog closes the alert so it does not cover the next attempt.
+// dismissSeatDialog closes the alert so it does not cover the next attempt. It
+// returns once the alert is gone or did not go within its time.
 func (adapter *Adapter) dismissSeatDialog() {
 	const expression = `(() => {
 		const normalize = value => (value || '').replace(/\s+/g, ' ').trim();` + visibleDialogScript + `
 		const dialog = visibleDialog();
-		if (!dialog) return false;
+		if (!dialog) return '';
 		const buttons = window.__cinekoQueryAll('button', dialog).filter(button => !button.disabled);
 		for (const label of ['확인', '닫기', '취소']) {
 			const button = buttons.find(candidate => normalize(candidate.innerText || candidate.textContent) === label);
 			if (button) {
+				const text = normalize(dialog.innerText || dialog.textContent).slice(0, 300);
 				button.click();
-				return true;
+				return text;
 			}
 		}
-		return false;
+		return '';
 	})()`
-	_ = adapter.evaluate(expression, new(bool))
-	_ = adapter.wait(seatPressPollInterval)
+	var closed string
+	if adapter.evaluate(expression, &closed) != nil || closed == "" {
+		return
+	}
+	// The button is pressed once only: CGV can reload the seats on it.
+	deadline := time.Now().Add(seatDialogCloseTimeout)
+	for time.Now().Before(deadline) && adapter.seatDialogText() == closed {
+		if adapter.wait(seatPressPollInterval) != nil {
+			return
+		}
+	}
 }
 
 func firstSeatOutside(selected, targets []string) string {

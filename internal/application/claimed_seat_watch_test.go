@@ -292,13 +292,13 @@ func TestAttemptClaimedShowtimeFailureBoundaries(t *testing.T) {
 			exactShowtimeGateway: &exactShowtimeGateway{workerGateway: &workerGateway{
 				live: []domain.LiveSeat{{Label: "H10", Available: true}},
 			}},
-			err: errors.New("seat is no longer selectable"),
+			err: &seatRefusalFake{lost: true},
 		}
 		worker := claimedSeatWatchWorker(base, gateway, now)
 		worker.claimedWatch = ClaimedSeatWatchPolicy{}
 		_, err := runClaimedShowtime(t.Context(), worker, base, claimedSeatWatchShowtime())
-		if !errors.Is(err, ErrSeatUnavailable) {
-			t.Fatalf("error = %v, want seat unavailable", err)
+		if !errors.Is(err, ErrSeatUnavailable) || !errors.Is(err, ErrSeatsContested) {
+			t.Fatalf("error = %v, want contested seats", err)
 		}
 	})
 }
