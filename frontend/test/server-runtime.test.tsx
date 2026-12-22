@@ -39,6 +39,20 @@ afterEach(() => {
 	vi.unstubAllGlobals();
 });
 
+const shell = (onOpenBrowserView?: () => void) => (
+	<MantineProvider theme={cinekoTheme}>
+		<AppShellView
+			activeSection="home" loading={false}
+			connection={{ status: 'ready', message: '', lastSuccessfulAt: '', retrying: false }}
+			account={unauthenticatedAccount} soxyStatus="ready" userName="" operator={false} unreadNotices={0} feedback={null}
+			onNavigate={noop} onOpenNotifications={noop} onOpenSettings={noop}
+			onDismissFeedback={noop} onRetryConnection={noop} onOpenBrowserView={onOpenBrowserView}
+		>
+			<div>본문</div>
+		</AppShellView>
+	</MantineProvider>
+);
+
 describe('server settings bridge', () => {
 	it('is the settings bridge of the page', () => {
 		expect(settingsBridge()).toBe(serverBridge());
@@ -270,19 +284,6 @@ describe('server screens', () => {
 
 	it('shows the remote browser action in the header only when it can open', () => {
 		const openBrowserView = vi.fn<() => void>();
-		const shell = (onOpenBrowserView?: () => void) => (
-			<MantineProvider theme={cinekoTheme}>
-				<AppShellView
-					activeSection="home" loading={false}
-					connection={{ status: 'ready', message: '', lastSuccessfulAt: '', retrying: false }}
-					account={unauthenticatedAccount} soxyStatus="ready" userName="" operator={false} unreadNotices={0} feedback={null}
-					onNavigate={noop} onOpenNotifications={noop} onOpenSettings={noop}
-					onDismissFeedback={noop} onRetryConnection={noop} onOpenBrowserView={onOpenBrowserView}
-				>
-					<div>본문</div>
-				</AppShellView>
-			</MantineProvider>
-		);
 		const { rerender } = render(shell());
 		expect(screen.queryByRole('button', { name: '원격 브라우저' })).toBeNull();
 		rerender(shell(openBrowserView));

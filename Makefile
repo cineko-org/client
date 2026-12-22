@@ -8,9 +8,9 @@ PLAYWRIGHT_DRIVER_DIR ?= $(PLAYWRIGHT_ROOT)/driver/$(PLAYWRIGHT_DRIVER_VERSION)
 PLAYWRIGHT_BROWSERS_DIR ?= $(PLAYWRIGHT_ROOT)/browsers
 CINEKO_TMP_DIR ?= $(CINEKO_LOCAL_DATA_DIR)/tmp
 GOLANGCI_LINT_VERSION ?= v2.16.0
-GOVULNCHECK_VERSION ?= v1.6.0
-ACTIONLINT_VERSION ?= v1.7.10
-NPM ?= npx --yes npm@12.0.2
+GOVULNCHECK_VERSION ?= v1.11.0
+ACTIONLINT_VERSION ?= v1.7.12
+NPM ?= npx --yes npm@12.2.3
 VERSION ?= $(shell cat VERSION)
 GO_FILES := $(shell find . -maxdepth 1 -name '*.go' -type f) $(shell find internal -name '*.go' -type f)
 

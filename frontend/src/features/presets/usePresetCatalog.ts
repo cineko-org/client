@@ -20,6 +20,7 @@ function waitForDiscovery(signal: AbortSignal): Promise<void> {
 
 export function usePresetCatalog(state: WebUIState, notify: Notify) {
   const [catalog, dispatch] = useReducer(catalogReducer, emptyCatalogState);
+  const theaters = state.catalog?.theaters;
   const activeRequest = useRef<AbortController | null>(null);
   const activeWatch = useRef<(() => void) | null>(null);
   const cancel = useCallback(() => {
@@ -38,7 +39,7 @@ export function usePresetCatalog(state: WebUIState, notify: Notify) {
   const setRegion = useCallback((region: string) => { cancel(); dispatch({ type: 'reset', region }); }, [cancel]);
   const setTheater = useCallback(async (name: string) => {
     const request = begin();
-    const theater = state.catalog?.theaters.find((item) => item.region === catalog.region && item.name === name);
+    const theater = theaters?.find((item) => item.region === catalog.region && item.name === name);
     dispatch({ type: 'reset', region: catalog.region, theaterId: theater?.id, phase: theater ? 'discovering' : 'idle' });
     if (!theater) return;
     try {
@@ -60,7 +61,7 @@ export function usePresetCatalog(state: WebUIState, notify: Notify) {
         notify(errorMessage(error), { tone: 'error' });
       }
     }
-  }, [begin, catalog.region, notify, state.catalog?.theaters]);
+  }, [begin, catalog.region, notify, theaters]);
 
   const loadSeatMap = useCallback(async (id: string, existingRequest?: AbortController) => {
     const request = existingRequest ?? begin();
@@ -120,7 +121,7 @@ export function usePresetCatalog(state: WebUIState, notify: Notify) {
 
   const loadPreset = useCallback((preset: Preset) => {
     const request = begin();
-    const theater = state.catalog?.theaters.find((item) => item.id === preset.theaterId);
+    const theater = theaters?.find((item) => item.id === preset.theaterId);
     dispatch({ type: 'reset', region: theater?.region, theaterId: preset.theaterId, auditoriumId: preset.auditoriumId, seats: [...(preset.seatPreference?.explicitSeats ?? [])], phase: 'discovering' });
     void (async () => {
       try {
@@ -135,11 +136,11 @@ export function usePresetCatalog(state: WebUIState, notify: Notify) {
         }
       }
     })();
-  }, [begin, loadSeatMap, notify, state.catalog?.theaters]);
+  }, [begin, loadSeatMap, notify, theaters]);
   const toggleSeat = useCallback((label: string) => dispatch({ type: 'toggle', label }), []);
   const clearSeats = useCallback(() => dispatch({ type: 'clearSeats' }), []);
   return { region: catalog.region, setRegion,
-    theater: state.catalog?.theaters.find((item) => item.id === catalog.theaterId)?.name ?? '', setTheater,
+    theater: theaters?.find((item) => item.id === catalog.theaterId)?.name ?? '', setTheater,
     activeTheaterId: catalog.theaterId, auditoriumId: catalog.auditoriumId, setAuditorium: loadSeatMap,
     auditoriums: catalog.auditoriums, seatMap: catalog.result.snapshot, pickedSeats: catalog.pickedSeats,
     toggleSeat, clearSeats, ...catalogPresentation(catalog), reset, loadPreset };

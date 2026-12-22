@@ -21,6 +21,13 @@ const monitor = create(MonitorSchema, {
   state: create(MonitorStateSchema, { state: { case: 'pending', value: {} } }),
 });
 
+const renderStopped = (reason: string) => render(<MantineProvider><MonitorListView
+  runtime={{ state: 'ready', reason: '' }}
+  monitors={[create(MonitorSchema, { ...monitor, state: { state: { case: 'stopped', value: { reason } } } })]}
+  mutationId={null} deleteId={null} onOpen={vi.fn<() => void>()} onDelete={vi.fn<() => void>()} onDeleteRequest={vi.fn<() => void>()}
+  onStop={vi.fn<() => void>()} onRetry={vi.fn<() => void>()} onEdit={vi.fn<() => void>()} onToggleCancellationWatch={vi.fn<() => void>()}
+/></MantineProvider>);
+
 describe('actual monitoring status', () => {
   it.each(['stopped', 'checking', 'login_required', 'preparation_failed', 'scan_failed', 'rate_limited', 'unavailable'] as const)('does not show enabled intent as active while %s', (state) => {
     const display = monitorPresentation(monitor, { state, reason: 'blocked' });
@@ -67,15 +74,9 @@ describe('actual monitoring status', () => {
   });
 
   it('says why a monitor stopped after holds nobody paid for', () => {
-    const list = (reason: string) => render(<MantineProvider><MonitorListView
-      runtime={{ state: 'ready', reason: '' }}
-      monitors={[create(MonitorSchema, { ...monitor, state: { state: { case: 'stopped', value: { reason } } } })]}
-      mutationId={null} deleteId={null} onOpen={vi.fn<() => void>()} onDelete={vi.fn<() => void>()} onDeleteRequest={vi.fn<() => void>()}
-      onStop={vi.fn<() => void>()} onRetry={vi.fn<() => void>()} onEdit={vi.fn<() => void>()} onToggleCancellationWatch={vi.fn<() => void>()}
-    /></MantineProvider>);
-    expect(list('payment_unattended').getByText('좌석을 잡았지만 결제하지 않아 멈췄습니다 · 켜면 다시 찾습니다')).toBeTruthy();
+    expect(renderStopped('payment_unattended').getByText('좌석을 잡았지만 결제하지 않아 멈췄습니다 · 켜면 다시 찾습니다')).toBeTruthy();
     cleanup();
-    expect(list('user_disabled').getByText('켜면 감시를 시작합니다')).toBeTruthy();
+    expect(renderStopped('user_disabled').getByText('켜면 감시를 시작합니다')).toBeTruthy();
   });
 
   it('reads only the local snapshot and fails closed if the response is invalid', async () => {

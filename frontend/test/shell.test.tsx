@@ -53,10 +53,11 @@ describe('application shell', () => {
 		expect(screen.getByRole('button', { name: '알림' })).not.toBeNull();
 		expect(screen.getByRole('button', { name: '설정' })).not.toBeNull();
 		expect(container.querySelector('footer')?.classList.contains('mantine-hidden-from-sm')).toBe(true);
-		expect(screen.getAllByRole('button', { name: '홈' })).toHaveLength(2);
-		expect(screen.getAllByRole('button', { name: '예매 찾기' })).toHaveLength(2);
-		expect(screen.getAllByRole('button', { name: '좌석 프리셋' })).toHaveLength(2);
-		expect(screen.getAllByRole('button', { name: '관제' })).toHaveLength(2);
+		// The sidebar and the phone footer; the stylesheet hides one of them by width.
+		expect(screen.getAllByRole('button', { name: '홈', hidden: true })).toHaveLength(2);
+		expect(screen.getAllByRole('button', { name: '예매 찾기', hidden: true })).toHaveLength(2);
+		expect(screen.getAllByRole('button', { name: '좌석 프리셋', hidden: true })).toHaveLength(2);
+		expect(screen.getAllByRole('button', { name: '관제', hidden: true })).toHaveLength(2);
 		expect(screen.getByRole('status', { name: '로그인: 김운영' })).not.toBeNull();
 	});
 
@@ -85,7 +86,7 @@ describe('application shell', () => {
 			</MantineProvider>,
 		);
 		expect(screen.queryByRole('button', { name: '관제' })).toBeNull();
-		expect(screen.getAllByRole('button', { name: '오픈 통계' })).toHaveLength(2);
+		expect(screen.getAllByRole('button', { name: '오픈 통계', hidden: true })).toHaveLength(2);
 		expect(screen.queryByRole('status', { name: /^로그인:/ })).toBeNull();
 	});
 
