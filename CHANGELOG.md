@@ -1,5 +1,29 @@
 # Changelog
 
+## [2.10.0](https://github.com/cineko-org/client/compare/v2.9.0...v2.10.0) (2026-12-25)
+
+
+### Features
+
+* keep seat history in PostgreSQL ([#91](https://github.com/cineko-org/client/issues/91)) ([5ceec3b](https://github.com/cineko-org/client/commit/5ceec3b1d910edeaa897498a967fe1b60abb4ee0))
+* look at showtimes on open seat pages and react to freed seats first ([#89](https://github.com/cineko-org/client/issues/89)) ([00bfa57](https://github.com/cineko-org/client/commit/00bfa57e6f90d53c10158cadb52985230d266f0d))
+* open showtimes that just freed seats before the rotation ([#86](https://github.com/cineko-org/client/issues/86)) ([b729ebe](https://github.com/cineko-org/client/commit/b729ebee99f27aec24845ea1261ad6f159f3c691))
+* serve several signed-in people from one server ([#79](https://github.com/cineko-org/client/issues/79)) ([f2ff346](https://github.com/cineko-org/client/commit/f2ff346794178219d9a43bfd177d7dbdc970459a))
+* take operators from the operate permission and add sign-out ([#83](https://github.com/cineko-org/client/issues/83)) ([cbfcf0e](https://github.com/cineko-org/client/commit/cbfcf0e80d795efe7f12541d58295e4351f1c20a))
+
+
+### Bug Fixes
+
+* keep asking for dates that CGV lists before it sells them ([#94](https://github.com/cineko-org/client/issues/94)) ([6d1a6a9](https://github.com/cineko-org/client/commit/6d1a6a9f5bee7125a79a75a40503f9bf5a54a5a8))
+* keep CGV token refreshes out of the network error list ([#77](https://github.com/cineko-org/client/issues/77)) ([02dc633](https://github.com/cineko-org/client/commit/02dc633ca8687884aaf2e8c0b60493bd5708ae1d))
+* keep client.log below a fixed size ([#90](https://github.com/cineko-org/client/issues/90)) ([770ec0a](https://github.com/cineko-org/client/commit/770ec0abc51f0782363ea71f156d1eac65e1e2c0))
+* keep the showtime opening baseline across restarts ([#85](https://github.com/cineko-org/client/issues/85)) ([ccacae3](https://github.com/cineko-org/client/commit/ccacae3ce71d2d394ecc4c9ced01fc4181751303))
+* show how many preset seats the summary leaves out ([#81](https://github.com/cineko-org/client/issues/81)) ([549e47f](https://github.com/cineko-org/client/commit/549e47fd61353225d27cb5b49e06a634efbcf0cc))
+* stop a failing page load from saving notices in a loop ([#80](https://github.com/cineko-org/client/issues/80)) ([27e6d83](https://github.com/cineko-org/client/commit/27e6d83a88973c420810656b08ba385e6d12304c))
+* stop pages from rereading the whole catalog on every scanner change ([#82](https://github.com/cineko-org/client/issues/82)) ([bd45be2](https://github.com/cineko-org/client/commit/bd45be265ac7726e546c7ca49304c59b2bd957f5))
+* wait in CGV's line instead of loading the page again ([#92](https://github.com/cineko-org/client/issues/92)) ([f769855](https://github.com/cineko-org/client/commit/f769855467b9cbfb304ddb13f9628084c63e4fd3))
+* win seats other people want too ([#93](https://github.com/cineko-org/client/issues/93)) ([6374cac](https://github.com/cineko-org/client/commit/6374cac2587b493d5c9313d2519f327897f21925))
+
 ## [2.9.0](https://github.com/cineko-org/client/compare/v2.8.10...v2.9.0) (2026-12-20)
 
 
