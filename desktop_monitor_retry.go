@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
+	"strings"
 	"time"
 
 	"github.com/cineko-org/client/internal/adapters/cgv"
@@ -12,12 +14,17 @@ import (
 )
 
 const (
-	// CGV lists a showtime shortly before it takes bookings for its date. One
-	// look asks for all openings of a date, and one every closedDateInterval
-	// for all dates of a person. After openingRetryWindow the date waits longer
-	// each time, like any other closed showtime.
+	// CGV lists a showtime before it takes bookings for its date, by minutes or
+	// by hours. One look asks for all openings of a date, and one every
+	// closedDateInterval for all dates of a person. After openingRetryWindow
+	// the looks go on every lateDateInterval, which costs CGV two loads a
+	// minute: the good seats go in the first minutes, whenever those come.
+	// After lateDateWindow the date waits longer each time, like any other
+	// closed showtime.
 	closedDateInterval = 15 * time.Second
 	openingRetryWindow = 10 * time.Minute
+	lateDateInterval   = 30 * time.Second
+	lateDateWindow     = 48 * time.Hour
 	// canceledLookRetry keeps a look whose browser went away from starting
 	// over and over while the browser is replaced.
 	canceledLookRetry = 5 * time.Second
@@ -156,8 +163,9 @@ func (runtime *localMonitorRuntime) backOff(ctx context.Context, key string, res
 	now := time.Now()
 	retry := runtime.retries[key]
 	retry.since, retry.closed = result.execution.startedAt, closedDate
-	delay := closedDateInterval
-	if !closedDate || now.Sub(result.execution.openedAt) >= openingRetryWindow {
+	listedFor := now.Sub(result.execution.openedAt)
+	delay := closedDateWait(listedFor)
+	if !closedDate || listedFor >= lateDateWindow {
 		retry.failures++
 		delay = min(30*time.Second*time.Duration(1<<min(retry.failures-1, 5)), 15*time.Minute)
 	}
@@ -169,6 +177,36 @@ func (runtime *localMonitorRuntime) backOff(ctx context.Context, key string, res
 			reporter.NotifyBookingPreparationFailed(result.err, true)
 		}
 	}
+}
+
+// closedDateWait is the time between two looks at a closed date whose showtime
+// was listed listedFor ago.
+func closedDateWait(listedFor time.Duration) time.Duration {
+	if listedFor < openingRetryWindow {
+		return closedDateInterval
+	}
+	return lateDateInterval
+}
+
+// closedDateDue reports whether a closed date may be asked for now, whichever
+// date the look before asked for.
+func (runtime *localMonitorRuntime) closedDateDue(target *localMonitorTarget, now time.Time) bool {
+	listedFor := now.Sub(runtime.worker.newTargets[localMonitorTargetKey(target)])
+	return now.Sub(runtime.closedDateAsked) >= closedDateWait(listedFor)
+}
+
+// datesOpened ends the wait of every closed date of the theater after a look
+// at target got as far as the seats: CGV opens the dates of a week together,
+// so the others are looked at as the openings they are.
+func (runtime *localMonitorRuntime) datesOpened(target *localMonitorTarget) {
+	date := openingDateKey(target)
+	if !runtime.retries[date].closed {
+		return
+	}
+	theater := date[:strings.LastIndex(date, "\x00")+1]
+	maps.DeleteFunc(runtime.retries, func(key string, _ localMonitorRetry) bool {
+		return strings.HasPrefix(key, theater)
+	})
 }
 
 // lookAgain has the showtime of a lost race looked at again after the next of

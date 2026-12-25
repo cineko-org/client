@@ -220,6 +220,41 @@ func TestOneLookAsksForAllOpeningsOfAClosedDate(t *testing.T) {
 	}
 }
 
+func TestADateThatOpensHoursLaterIsNoticedAtOnce(t *testing.T) {
+	runtime := newRotationRuntime(&roundServer{}, 2)
+	targets := rotationTargets(4)
+	runtime.worker.ensureTargetState()
+	for index, target := range targets {
+		target.showtime.SetIdentity(testSeatPageShowtime(int32(24 + index/2)).GetIdentity())
+		target.signal = localMonitorSignalNewSchedule
+		runtime.worker.newTargets[localMonitorTargetKey(target)] = time.Now().Add(-5 * time.Hour)
+	}
+	finishLook(t, runtime, targets[0], application.ErrBookingNotOpen)
+	finishLook(t, runtime, targets[2], application.ErrBookingNotOpen)
+	finishLook(t, runtime, targets[0], application.ErrBookingNotOpen)
+	// Two loads a minute for both dates together.
+	for _, test := range []struct {
+		asked time.Duration
+		want  bool
+	}{{lateDateInterval - time.Second, false}, {lateDateInterval, true}} {
+		for _, target := range targets {
+			date := runtime.retries[openingDateKey(target)]
+			date.after = time.Now()
+			runtime.setRetry(openingDateKey(target), date)
+		}
+		runtime.closedDateAsked = time.Now().Add(-test.asked)
+		if index, _ := runtime.nextCandidate(targets, true); index >= 0 != test.want {
+			t.Fatalf("candidate %d is asked for %s after the last closed date", index, test.asked)
+		}
+	}
+	finishLook(t, runtime, targets[2], application.ErrSeatUnavailable)
+	for index, target := range []*localMonitorTarget{targets[0], targets[1], targets[3]} {
+		if got := runtime.reason(target, time.Now()); got != lookOpening || runtime.waits(target, time.Now()) {
+			t.Fatalf("one date opened, and opening %d is looked at for reason %d", index, got)
+		}
+	}
+}
+
 func TestAnOpeningThatStaysClosedWaitsLonger(t *testing.T) {
 	runtime := newRotationRuntime(&roundServer{}, 1)
 	target := rotationTargets(1)[0]
@@ -227,7 +262,8 @@ func TestAnOpeningThatStaysClosedWaitsLonger(t *testing.T) {
 	key := localMonitorTargetKey(target)
 	for _, test := range []struct{ opened, want time.Duration }{
 		{openingRetryWindow - time.Minute, closedDateInterval}, {openingRetryWindow - time.Minute, closedDateInterval},
-		{openingRetryWindow, 30 * time.Second}, {openingRetryWindow, time.Minute},
+		{openingRetryWindow, lateDateInterval}, {lateDateWindow - time.Minute, lateDateInterval},
+		{lateDateWindow, 30 * time.Second}, {lateDateWindow, time.Minute},
 	} {
 		runtime.worker.ensureTargetState()
 		openedAt := time.Now().Add(-test.opened)

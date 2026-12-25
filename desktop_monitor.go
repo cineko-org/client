@@ -257,8 +257,8 @@ type localMonitorRuntime struct {
 	waitSince    time.Time
 	waitReported bool
 	retries      map[string]localMonitorRetry
-	// closedDateAfter is when a closed date may be asked for again.
-	closedDateAfter time.Time
+	// closedDateAsked is when a closed date was last asked for.
+	closedDateAsked time.Time
 	// capacity is the most tabs open at once; zero means no limit.
 	capacity int
 }
@@ -278,7 +278,7 @@ func (runtime *localMonitorRuntime) handleResult(ctx context.Context, result loc
 	delete(runtime.active, key)
 	if result.signal == localMonitorSignalNewSchedule && seatsAnswered(result.err) {
 		// The date takes bookings, so its other openings wait no longer.
-		delete(runtime.retries, openingDateKey(result.execution.target))
+		runtime.datesOpened(result.execution.target)
 	}
 	if result.err == nil {
 		delete(runtime.retries, key)
@@ -564,9 +564,9 @@ func (runtime *localMonitorRuntime) nextCandidate(candidates []*localMonitorTarg
 		case lookLostRace:
 			index = leastRecent(candidates, worker.lastAttempt, include)
 		case lookClosedDate:
-			if !now.Before(runtime.closedDateAfter) {
-				index = leastRecent(candidates, worker.lastAttempt, include)
-			}
+			index = leastRecent(candidates, worker.lastAttempt, func(target *localMonitorTarget) bool {
+				return include(target) && runtime.closedDateDue(target, now)
+			})
 		case lookMissed:
 			index = leastRecent(candidates, worker.lastTurn, include)
 		case lookSweep:
@@ -631,7 +631,7 @@ func (runtime *localMonitorRuntime) startExecution(
 		}
 	}
 	if runtime.reason(target, started) == lookClosedDate {
-		runtime.closedDateAfter = started.Add(closedDateInterval)
+		runtime.closedDateAsked = started
 	}
 	fields := []any{}
 	if freed := runtime.worker.freedSeats(target); freed > 0 {
