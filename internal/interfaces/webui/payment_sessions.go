@@ -18,6 +18,9 @@ const (
 	// unattendedHoldLimit is when a hold nobody has touched is given up. It lies
 	// past the longest hold measured, so CGV has released the seats.
 	unattendedHoldLimit = 7 * time.Minute
+	// seatHoldExtension is how much longer CGV holds the seats once its offer
+	// to extend the hold is accepted. It makes that offer once for each hold.
+	seatHoldExtension = 5 * time.Minute
 	// maxUnattendedHolds is how many holds in a row a monitor may lose to an
 	// absent person before it stops. Without the bound it would take the same
 	// seats again as soon as CGV frees them, for as long as nobody answers.
@@ -37,6 +40,9 @@ type paymentSession struct {
 	// touched is set once the durable note that nobody has used the payment
 	// window is gone. Only the page timer's goroutine uses it.
 	touched bool
+	// extended is set once CGV's offer to hold the seats longer has been
+	// accepted. Only the page timer's goroutine uses it.
+	extended bool
 }
 
 // SetPaymentAttendance tells the server how to learn whether a person has

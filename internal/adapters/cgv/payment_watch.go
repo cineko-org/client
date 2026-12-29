@@ -197,31 +197,79 @@ const paymentPageScript = `(() => {
 	];
 })()`
 
-// read inspects one of CGV's pages. A page that a dialog blocks, that does
-// not answer in time, or that belongs to a card provider shows nothing.
+// extendHoldScript accepts CGV's own offer to hold the seats for five more
+// minutes. The seat page makes it once for each hold, two minutes before the
+// time to pay is over (read from its scripts on 2026-12-29). The notice that
+// comes instead of a second offer has the same title and no such question.
+const extendHoldScript = `(() => {
+	if (location.pathname !== '/cnm/selectVisitorCnt') return false;
+	const text = element => (element.innerText || '').replace(/\s+/g, ' ').trim();
+	const visible = element => {
+		const rect = element.getBoundingClientRect();
+		return rect.width > 0 && rect.height > 0 && getComputedStyle(element).visibility !== 'hidden';
+	};
+	const buttons = root => Array.from(root.querySelectorAll('button')).filter(visible);
+	for (const button of buttons(document)) {
+		if (button.disabled || text(button) !== '확인') continue;
+		// The question must stand in a box around the button that holds no
+		// buttons but the dialog's own.
+		for (let box = button.parentElement; box && buttons(box).length <= 3; box = box.parentElement) {
+			if (!text(box).includes('5분 더 연장하시겠습니까?')) continue;
+			button.click();
+			return true;
+		}
+	}
+	return false;
+})()`
+
+// ExtendHold accepts CGV's offer to hold the seats longer, if the payment
+// window shows it. It reports that it accepted, which is not yet proof that
+// CGV went along: PaymentEvidence still tells when the seats are gone.
+func (adapter *Adapter) ExtendHold() bool {
+	root := adapter.rootAdapter()
+	if root == nil || root.browserContext == nil {
+		return false
+	}
+	for _, page := range root.browserContext.Pages() {
+		if root.payment.ask(page, extendHoldScript) == true {
+			return true
+		}
+	}
+	return false
+}
+
+// read inspects one of CGV's pages.
 func (watch *paymentWatch) read(page playwright.Page) paymentPageState {
-	address, err := url.Parse(page.URL())
-	if err != nil || !cgvPage(address) || !watch.beginRead(page) {
+	answers, _ := watch.ask(page, paymentPageScript).([]any)
+	if len(answers) != 2 {
 		return paymentPageState{}
 	}
-	result := make(chan paymentPageState, 1)
+	return paymentPageState{paid: answers[0] == true, lapsed: answers[1] == true}
+}
+
+// ask runs script on one of CGV's pages. A page that a dialog blocks, that
+// does not answer in time, or that belongs to a card provider answers nil.
+func (watch *paymentWatch) ask(page playwright.Page, script string) any {
+	address, err := url.Parse(page.URL())
+	if err != nil || !cgvPage(address) || !watch.beginRead(page) {
+		return nil
+	}
+	result := make(chan any, 1)
 	go func() {
 		defer watch.endRead(page)
-		value, err := page.Evaluate(paymentPageScript)
-		answers, _ := value.([]any)
-		if err != nil || len(answers) != 2 {
-			result <- paymentPageState{}
-			return
+		value, err := page.Evaluate(script)
+		if err != nil {
+			value = nil
 		}
-		result <- paymentPageState{paid: answers[0] == true, lapsed: answers[1] == true}
+		result <- value
 	}()
 	timer := time.NewTimer(paymentReadTimeout)
 	defer timer.Stop()
 	select {
-	case state := <-result:
-		return state
+	case value := <-result:
+		return value
 	case <-timer.C:
-		return paymentPageState{}
+		return nil
 	}
 }
 

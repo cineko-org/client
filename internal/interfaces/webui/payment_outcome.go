@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/cineko-org/client/internal/domain"
 	clientpb "github.com/cineko-org/contracts/v3/gen/go/cineko/client"
 )
 
@@ -53,6 +54,7 @@ func (server *Server) followPayment(monitorID string, session *paymentSession) {
 		return
 	}
 	server.noteAttendance(monitorID, session)
+	server.extendHold(monitorID, session)
 	server.paymentMu.Lock()
 	defer server.paymentMu.Unlock()
 	if server.paymentSessions[monitorID] == session && session.pageTimer != nil {
@@ -115,6 +117,31 @@ func (server *Server) endHold(monitorID string, expected *paymentSession, eviden
 	server.forgetUntouchedHold(monitorID)
 	state, event := server.holdOutcome(monitorID, session.userID, evidence, untouched)
 	server.settleHold(ctx, monitorID, session, state, event)
+}
+
+type holdExtender interface {
+	ExtendHold() bool
+}
+
+// extendHold accepts CGV's offer to hold the seats longer, and gives a person
+// who has not come yet that much more time before the hold is given up.
+func (server *Server) extendHold(monitorID string, session *paymentSession) {
+	extender, ok := session.automation.(holdExtender)
+	if !ok || session.extended || !extender.ExtendHold() {
+		return
+	}
+	session.extended = true
+	now := server.clock.Now()
+	server.paymentMu.Lock()
+	if server.paymentSessions[monitorID] == session && session.holdTimer != nil {
+		session.holdTimer.Reset(session.heldAt.Add(unattendedHoldLimit + seatHoldExtension).Sub(now))
+	}
+	server.paymentMu.Unlock()
+	// Whether CGV counts the five minutes from now or from the end of the
+	// first hold has not been measured, so the earlier end is announced.
+	server.addEvent(appSuccessEvent(session.userID, seatsHeldEventKind, fmt.Sprintf(
+		"잡아 둔 좌석의 시간을 CGV에 5분 연장 요청했습니다. 연장은 한 번뿐이니 %s 전에 결제를 마치세요.",
+		now.Add(seatHoldExtension).In(domain.KoreaLocation).Format("15:04"))))
 }
 
 // settleHold stores the outcome of a hold and tells the person about it.

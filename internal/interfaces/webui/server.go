@@ -124,6 +124,11 @@ func (automation *lifetimeAutomation) PaymentPresentationError() error {
 	return nil
 }
 
+func (automation *lifetimeAutomation) ExtendHold() bool {
+	extender, ok := automation.Automation.(holdExtender)
+	return ok && extender.ExtendHold()
+}
+
 func (automation *lifetimeAutomation) PaymentEvidence() (paid, lapsed, leftBooking bool) {
 	evidence := readPaymentEvidence(automation.Automation)
 	return evidence.paid, evidence.lapsed, evidence.leftBooking

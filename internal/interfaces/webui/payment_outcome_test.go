@@ -8,6 +8,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	localstore "github.com/cineko-org/client/internal/adapters/storage/local"
@@ -20,6 +21,17 @@ type evidentAutomation struct {
 	*webPaymentAutomation
 	evidence paymentEvidence
 	failure  chan struct{}
+	// offered is whether the page offers to hold the seats longer.
+	offered  atomic.Bool
+	accepted atomic.Int32
+}
+
+func (automation *evidentAutomation) ExtendHold() bool {
+	if !automation.offered.Load() {
+		return false
+	}
+	automation.accepted.Add(1)
+	return true
 }
 
 func (automation *evidentAutomation) PaymentEvidence() (paid, lapsed, leftBooking bool) {
@@ -172,6 +184,35 @@ func TestATouchedHoldResumesOnlyWhenNothingCanHaveBeenPaid(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestAnExtendedHoldWaitsLongerForThePerson(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		held := holdSeats(t)
+		pass := func(duration time.Duration) {
+			held.clock.pass(duration)
+			time.Sleep(duration)
+			synctest.Wait()
+		}
+		pass(3 * time.Minute)
+		if held.browser.accepted.Load() != 0 || len(held.published.events) != 0 {
+			t.Fatal("a hold was extended without an offer")
+		}
+		held.browser.offered.Store(true)
+		pass(10 * time.Second)
+		held.wantEvent(t, "monitor.completed", "12:08 전에 결제를 마치세요")
+		// The page keeps being read, past the end of a hold that was not
+		// extended.
+		pass(unattendedHoldLimit + seatHoldExtension - 3*time.Minute - 20*time.Second)
+		if held.browser.accepted.Load() != 1 || held.session() == nil {
+			t.Fatalf("accepted %d offers, want one that keeps the hold", held.browser.accepted.Load())
+		}
+		held.wantEvent(t, "monitor.completed", "")
+		pass(20 * time.Second)
+		if held.session() != nil || held.monitor(t).GetState().GetPending() == nil {
+			t.Fatal("an ignored hold outlasted its extension")
+		}
+	})
 }
 
 func TestAFinishedPaymentBooksTheMonitorAtOnce(t *testing.T) {
