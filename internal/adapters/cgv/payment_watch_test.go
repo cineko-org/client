@@ -16,6 +16,7 @@ import (
 var _ interface {
 	HandOverPayment()
 	PaymentEvidence() (paid, lapsed, leftBooking bool)
+	ExtendHold() bool
 } = (*Adapter)(nil)
 
 // paymentBrowser opens a payment tab whose every request is answered from
@@ -246,6 +247,49 @@ func TestPaymentEvidenceReadsOnlyWhatCGVShows(t *testing.T) {
 		t.Fatal(err)
 	}
 	check("back on the seat page", false, false, true)
+}
+
+func TestExtendHoldAcceptsOnlyCGVsOffer(t *testing.T) {
+	root, tab := paymentBrowser(t)
+	show := func(message, buttons string) {
+		t.Helper()
+		if _, err := tab.page.Evaluate(`([message, buttons]) => {
+			window.pressed = [];
+			document.body.innerHTML = '<main>' + '<button>1</button>'.repeat(4) + '<button>42,000원 결제하기</button><button>확인</button></main>' +
+				(message && '<div><strong>결제 가능 시간 안내</strong><p>' + message + '</p><div>' + buttons + '</div></div>');
+			document.querySelectorAll('button').forEach(button => button.addEventListener('click', () => {
+				window.pressed.push((button.closest('main') ? 'page:' : 'dialog:') + button.innerText);
+			}));
+		}`, []any{message, buttons}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	check := func(step string, want bool, wantPressed string) {
+		t.Helper()
+		if got := root.ExtendHold(); got != want {
+			t.Fatalf("%s: ExtendHold() = %t, want %t", step, got, want)
+		}
+		if pressed, err := tab.page.Evaluate(`window.pressed.join()`); err != nil || pressed != wantPressed {
+			t.Fatalf("%s: pressed %q, %v; want %q", step, pressed, err, wantPressed)
+		}
+	}
+	const offer = "결제 가능 시간이 2분 남았습니다.<br>5분 더 연장하시겠습니까?"
+	const choice = "<button>취소</button><button>확인</button>"
+	show(offer, choice)
+	check("before the hand-over", false, "")
+	root.HandOverPayment()
+	check("the offer", true, "dialog:확인")
+	show("", "")
+	check("no dialog", false, "")
+	show("결제 가능 시간이 2분 남았습니다. 시간 경과 후에는 좌석 선택화면으로 되돌아가니 서둘러주세요.", "<button>확인</button>")
+	check("the last notice", false, "")
+	show(offer, `<button>취소</button><button style="display:none">확인</button>`)
+	check("an offer without a visible answer", false, "")
+	if _, err := tab.page.Goto("https://cgv.co.kr/mpy/main"); err != nil {
+		t.Fatal(err)
+	}
+	show(offer, choice)
+	check("another page", false, "")
 }
 
 func TestOnBookingPages(t *testing.T) {

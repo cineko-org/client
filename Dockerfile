@@ -57,6 +57,15 @@ RUN apt-get update \
 RUN sed -i 's#</applications>#  <application role="pop-up"><maximized>true</maximized></application>\n</applications>#' /etc/xdg/openbox/rc.xml \
  && grep -q 'role="pop-up"' /etc/xdg/openbox/rc.xml
 
+# Openbox starts with four desktops, and the mouse wheel on the empty
+# background switches between them. The payment window opens on the first one,
+# so a person who scrolled while the view was black never saw it. One desktop
+# leaves nothing to switch to, and the menu can no longer add another.
+RUN sed -i -e 's#<number>4</number>#<number>1</number>#' \
+      -e 's#<manageDesktops>yes</manageDesktops>#<manageDesktops>no</manageDesktops>#' /etc/xdg/openbox/rc.xml \
+ && grep -q '<number>1</number>' /etc/xdg/openbox/rc.xml \
+ && grep -q '<manageDesktops>no</manageDesktops>' /etc/xdg/openbox/rc.xml
+
 # UID 1000 matches the usual first user on a Linux host, which keeps a
 # bind-mounted token file readable. The base image's own UID 1000 user goes.
 RUN (userdel --remove ubuntu 2>/dev/null || true) \
