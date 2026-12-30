@@ -22,7 +22,7 @@
   "dependencies": {
     "@bufbuild/protobuf": "2.17.0",
     "@cineko/contracts": "https://github.com/cineko-org/contracts/archive/2032fd64c09a4ae4a35d840db753249e7f74bed3.tar.gz",
-    "@mantine/core": "9.9.1",
+    "@mantine/core": "9.9.2",
     "@mantine/dates": "9.9.1",
     "@mantine/hooks": "9.9.1",
     "@tabler/icons-react": "3.61.0",
